@@ -1,4 +1,23 @@
 #import "renderer/SceneResources.h"
+#include "renderer/LoadMemoryLog.h"
+
+namespace {
+uint64_t LoadMemoryDeviceBytes(MTLDeviceHandle device) {
+    return device ? static_cast<uint64_t>(device.currentAllocatedSize) : UINT64_MAX;
+}
+
+// Builds whose shaders trace in software on a hardware run beyond the hardware debug fallbacks (the general megakernel
+// pipeline, explicit ReSTIR DI visibility) build the software BVH on first use; the others never need it.
+#if PT_DEBUG_TOOLS || PT_MNEE_SWRT_RAYS || PT_MNEE_OCCLUSION_PARITY
+constexpr bool kSoftwareFallbackBvhOnFirstUse = true;
+constexpr const char* kSoftwareFallbackBvhSkippedStatus = "skipped (no pass traced in software; built on first use)";
+#else
+constexpr bool kSoftwareFallbackBvhOnFirstUse = false;
+constexpr const char* kSoftwareFallbackBvhSkippedStatus =
+    "skipped (this build reads it only for the hardware debug fallbacks)";
+#endif
+}  // namespace
+
 #import "renderer/MetalContext.h"
 #import "renderer/SceneAccel.h"
 #import "renderer/EnvImportanceSampler.h"
@@ -4858,6 +4877,7 @@ void SceneResources::setForceSoftwareBvh(bool force) {
     m_sceneAccel = CreateSceneAccel(accelConfig);
 
     m_intersectionProvider = IntersectionProvider{};
+    m_softwareFallbackBvhStatus.clear();
     m_meshInfoBuffer = nil;
     m_triangleBuffer = nil;
     m_dirty = true;
@@ -5240,6 +5260,7 @@ void SceneResources::clear() {
     m_meshIndexBuffer = nil;
     m_emissivePrimitivesBuffer = nil;
     m_intersectionProvider = IntersectionProvider{};
+    m_softwareFallbackBvhStatus.clear();
     m_assetPipelineReport = AssetPipelineReport{};
     for (auto& mesh : m_meshes) {
         mesh.vertexBuffer = nil;
@@ -5564,6 +5585,79 @@ void SceneResources::populateSceneAccelBuildInput(SceneAccelBuildInput& buildInp
     buildInput.meshCount = static_cast<uint32_t>(meshInputs.size());
 }
 
+void SceneResources::ensureSoftwareFallbackBvh(const char* reason) const {
+    if (!kSoftwareFallbackBvhOnFirstUse || !m_sceneAccel || m_accelBuildInProgress ||
+        m_intersectionProvider.mode != PathTracerShaderTypes::IntersectionMode::HardwareRayTracing ||
+        m_sceneAccel->softwareFallbackBuilt()) {
+        return;
+    }
+    const char* why = (reason && reason[0] != '\0') ? reason : "unnamed pass";
+    const CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+    SceneAccelBuildInput buildInput{};
+    std::vector<SceneAccelMeshInput> meshInputs;
+    populateSceneAccelBuildInput(buildInput, meshInputs);
+    // The hardware build releases the per-mesh vertex and index buffers it read. Stage shared copies of the CPU
+    // arrays for this build, one per geometry key as the load-time upload shares them, so the software BVH gets the
+    // same instance sharing and the same nodes as one built at load. The copies are released on return.
+    std::unordered_map<std::string, std::pair<MTLBufferHandle, MTLBufferHandle>> stagedByGeometryKey;
+    uint64_t stagedBytes = 0u;
+    for (size_t meshIndex = 0; meshIndex < m_meshes.size() && meshIndex < meshInputs.size(); ++meshIndex) {
+        const Mesh& mesh = m_meshes[meshIndex];
+        SceneAccelMeshInput& meshInput = meshInputs[meshIndex];
+        if (meshInput.vertexBuffer && meshInput.indexBuffer) {
+            continue;
+        }
+        if (!mesh.geometryCacheKey.empty()) {
+            auto sharedIt = stagedByGeometryKey.find(mesh.geometryCacheKey);
+            if (sharedIt != stagedByGeometryKey.end()) {
+                meshInput.vertexBuffer = sharedIt->second.first;
+                meshInput.indexBuffer = sharedIt->second.second;
+                continue;
+            }
+        }
+        const NSUInteger vertexBytes = static_cast<NSUInteger>(mesh.vertices.size()) * sizeof(MeshVertex);
+        const NSUInteger indexBytes = static_cast<NSUInteger>(mesh.indices.size()) * sizeof(uint32_t);
+        meshInput.vertexBuffer = vertexBytes > 0
+                                     ? [m_device newBufferWithBytes:mesh.vertices.data()
+                                                             length:vertexBytes
+                                                            options:MTLResourceStorageModeShared]
+                                     : nil;
+        meshInput.indexBuffer = indexBytes > 0
+                                    ? [m_device newBufferWithBytes:mesh.indices.data()
+                                                            length:indexBytes
+                                                           options:MTLResourceStorageModeShared]
+                                    : nil;
+        stagedBytes += static_cast<uint64_t>(vertexBytes) + static_cast<uint64_t>(indexBytes);
+        if (!mesh.geometryCacheKey.empty()) {
+            stagedByGeometryKey.emplace(mesh.geometryCacheKey,
+                                        std::make_pair(meshInput.vertexBuffer, meshInput.indexBuffer));
+        }
+    }
+    if (!m_sceneAccel->buildSoftwareFallback(buildInput, m_intersectionProvider)) {
+        const std::string failed = std::string("failed (") + why + ")";
+        if (m_softwareFallbackBvhStatus != failed) {
+            m_softwareFallbackBvhStatus = failed;
+            NSLog(@"[Accel] warning: software fallback BVH: %s; the pass reads empty software buffers",
+                  m_softwareFallbackBvhStatus.c_str());
+        }
+        return;
+    }
+    const SoftwareBvhResources& software = m_intersectionProvider.software;
+    const double bvhMiB =
+        (static_cast<double>(software.tlasNodeCount + software.blasNodeCount) *
+             sizeof(PathTracerShaderTypes::BvhNode) +
+         static_cast<double>(software.tlasPrimitiveCount + software.blasPrimitiveCount) * sizeof(uint32_t) +
+         static_cast<double>(software.instanceCount) * sizeof(PathTracerShaderTypes::SoftwareInstanceInfo)) /
+        (1024.0 * 1024.0);
+    m_softwareFallbackBvhStatus = std::string("built (") + why + ")";
+    NSLog(@"[Accel] software fallback BVH: %s; %.0f ms, %.1f MiB of BVH buffers, %.1f MiB of geometry staged for "
+          @"the build",
+          m_softwareFallbackBvhStatus.c_str(),
+          (CFAbsoluteTimeGetCurrent() - start) * 1000.0,
+          bvhMiB,
+          static_cast<double>(stagedBytes) / (1024.0 * 1024.0));
+}
+
 void SceneResources::buildCPUPackedSceneData() {
     buildPackedSceneCpuData();
 }
@@ -5821,6 +5915,19 @@ void SceneResources::uploadEmissivePrimitiveBuffer() {
 }
 
 void SceneResources::buildPackedSceneCpuData() {
+    if (PathTracerLoadMemory::Enabled()) {
+        uint64_t meshBytes = 0u;
+        std::unordered_set<const void*> seen;
+        for (const auto& mesh : m_meshes) {
+            if (seen.insert(mesh.vertices.data()).second) {
+                meshBytes += mesh.vertices.size() * sizeof(MeshVertex) + mesh.indices.size() * sizeof(uint32_t);
+            }
+        }
+        char detail[160];
+        std::snprintf(detail, sizeof(detail), "meshes %zu, distinct mesh vertex+index arrays %.2f GB",
+                      m_meshes.size(), static_cast<double>(meshBytes) / 1073741824.0);
+        PathTracerLoadMemory::Log("packing start (scene parsed)", LoadMemoryDeviceBytes(m_device), detail);
+    }
     m_packedMeshInfos.clear();
     m_packedTriangleData.clear();
     m_packedSceneVertices.clear();
@@ -5972,10 +6079,19 @@ void SceneResources::buildPackedSceneCpuData() {
     }
 
     m_triangleCount = triangleOffset;
+    if (PathTracerLoadMemory::Enabled()) {
+        char detail[200];
+        std::snprintf(detail, sizeof(detail), "TriangleData %.2f GB, SceneVertex %.2f GB, packed indices %.2f GB",
+                      static_cast<double>(m_packedTriangleData.size() * sizeof(PathTracerShaderTypes::TriangleData)) / 1073741824.0,
+                      static_cast<double>(m_packedSceneVertices.size() * sizeof(PathTracerShaderTypes::SceneVertex)) / 1073741824.0,
+                      static_cast<double>(m_packedSceneIndices.size() * sizeof(simd::uint3)) / 1073741824.0);
+        PathTracerLoadMemory::Log("packed CPU data built", LoadMemoryDeviceBytes(m_device), detail);
+    }
     rebuildEmissivePrimitiveInventory();
 }
 
 void SceneResources::uploadPackedSceneBuffers(bool includeTriangleData) {
+    PathTracerLoadMemory::Log("packed upload start (per-mesh buffers uploaded)", LoadMemoryDeviceBytes(m_device));
     if (!m_device) {
         return;
     }
@@ -6377,6 +6493,7 @@ bool SceneResources::stepIncrementalUpload(bool* outComplete) {
 }
 
 bool SceneResources::beginAccelerationStructureBuild(uint32_t* outBlasBatchesTotal) {
+    PathTracerLoadMemory::Log("accel build begin", LoadMemoryDeviceBytes(m_device));
     if (!m_dirty) {
         if (outBlasBatchesTotal) {
             *outBlasBatchesTotal = 0u;
@@ -6501,6 +6618,15 @@ bool SceneResources::stepAccelerationStructureBuild(uint32_t* outBlasBatchesDone
     }
 
     if (progress.complete) {
+        PathTracerLoadMemory::Log("accel build complete", LoadMemoryDeviceBytes(m_device));
+        if (m_intersectionProvider.mode == PathTracerShaderTypes::IntersectionMode::HardwareRayTracing) {
+            m_softwareFallbackBvhStatus = m_sceneAccel->softwareFallbackBuilt()
+                                              ? "built (hardware debug fallback)"
+                                              : kSoftwareFallbackBvhSkippedStatus;
+            NSLog(@"[Accel] software fallback BVH: %s", m_softwareFallbackBvhStatus.c_str());
+        } else {
+            m_softwareFallbackBvhStatus.clear();
+        }
         if (m_sceneAccel->mode() == PathTracerShaderTypes::IntersectionMode::SoftwareBVH &&
             m_triangleBuffer == nil &&
             !m_packedTriangleData.empty()) {
@@ -6558,6 +6684,7 @@ void SceneResources::rebuildAccelerationStructures() {
         }
     } else {
         m_intersectionProvider = IntersectionProvider{};
+        m_softwareFallbackBvhStatus.clear();
         m_primitiveCount = m_rectangleCount;
         m_lastBuildStats = SceneAccelBuildStats{};
         m_dirty = false;

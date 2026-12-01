@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 #include <simd/simd.h>
 
 #include "renderer/MetalHandles.h"
@@ -98,8 +99,56 @@ public:
     virtual PathTracerShaderTypes::IntersectionMode mode() const = 0;
     virtual uint32_t primitiveCount() const = 0;
     virtual const SceneAccelBuildStats& buildStats() const = 0;
+
+    // Hardware structures only: builds the software BVH beside them, for passes that trace in software on a
+    // hardware run. It writes provider.software and keeps provider.mode and provider.hardware. Returns false when
+    // this accel keeps no software fallback or holds no finished hardware build.
+    virtual bool buildSoftwareFallback(const SceneAccelBuildInput& input, IntersectionProvider& outProvider) {
+        (void)input;
+        (void)outProvider;
+        return false;
+    }
+    // True when the software BVH beside the current hardware build exists.
+    virtual bool softwareFallbackBuilt() const { return false; }
 };
 
 std::unique_ptr<SceneAccel> CreateSceneAccel(const SceneAccelConfig& config);
+
+// The last software BVH (TinyBVH BLAS) built in this process: the SWRT acceleration structure, or the debug BVH that
+// headless HWRT runs build next to the Metal one. An empty builder means no software BVH was built.
+struct SoftwareBvhReport {
+    std::string builder;
+    std::string buildQuality;        // standard | hq | hq_optimized (SoftwareBvhBuildQualityName)
+    std::string requestedBuildQuality;  // the build quality setting when this BVH was built
+    bool hardwareCompanion = false;  // built next to hardware tracing (always standard)
+    uint32_t blasCount = 0;          // unique BLAS packed (instances that share geometry share one)
+    uint64_t nodeCount = 0;          // packed BLAS nodes
+    uint64_t triangleCount = 0;      // triangles of the unique BLAS
+    uint64_t primIndexCount = 0;     // packed primitive indices: TinyBVH's idxCount, summed
+    std::string validation = "off";  // off | passed | failed
+    uint32_t maxLeafDepth = 0;       // deepest leaf, measured when validation runs or the build quality is hq*
+    bool depthChecked = false;       // maxLeafDepth was measured (validation on, or an hq or hq_optimized build)
+    std::vector<std::string> depthFallbacks;  // BLAS built at standard because the hq tree did not fit the stack
+};
+
+// Tree validation of each packed software BLAS (child indices, leaf ranges against the primitive index count,
+// primitive indices against the triangle count, depth against the traversal stack). On in debug builds or with
+// PT_VALIDATE_SOFTWARE_BVH=1; SetSoftwareBvhValidation (the headless flag --validateSoftwareBvh) overrides both.
+// A failed check logs the mesh and node and stops the process.
+void SetSoftwareBvhValidation(bool enabled);
+bool SoftwareBvhValidationEnabled();
+SoftwareBvhReport LastSoftwareBvhReport();
+
+// Build quality of the software BVH used for software tracing (SWRT). The debug BVH that MetalRtAccel builds next to
+// the hardware structures is always standard.
+// - standard: TinyBVH's scalar reference builder (1.6.7's trees). Default.
+// - hq: BuildHQ, the Bonsai builder with spatial splits; more primitive indices than triangles.
+// - hq_optimized: hq followed by TinyBVH's Optimize.
+// Set by PT_SOFTWARE_BVH_QUALITY or SetSoftwareBvhBuildQuality (the headless flag --softwareBvhQuality), which wins.
+enum class SoftwareBvhBuildQuality : int { Standard = 0, Hq = 1, HqOptimized = 2 };
+const char* SoftwareBvhBuildQualityName(SoftwareBvhBuildQuality quality);
+bool ParseSoftwareBvhBuildQuality(const std::string& text, SoftwareBvhBuildQuality& outQuality);
+void SetSoftwareBvhBuildQuality(SoftwareBvhBuildQuality quality);
+SoftwareBvhBuildQuality SoftwareBvhBuildQualitySetting();
 
 }  // namespace PathTracer

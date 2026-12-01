@@ -1490,16 +1490,15 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
         const uint kHardwareExcludeMaxAttempts = 4u;
         uint maxAttempts = min(max(uniforms.hardwareExcludeMaxAttempts, 1u),
                                kHardwareExcludeMaxAttempts);
-        Ray currentRay = ray;
+        // After a rejected hit the trace resumes just past that hit's t on the same ray, so no interval behind the
+        // rejected triangle is skipped. The returned t, the reach (tMax) and the sphere and rect tests that follow
+        // all stay in the traced ray's frame.
         float currentTMin = tMin;
-        // How far along the ray the origin has moved past rejected hits. The returned t, the reach (tMax) and the
-        // sphere and rect tests that follow stay in the original ray's frame, as Embree keeps them.
-        float tBase = 0.0f;
         for (uint attempt = 0u; attempt < maxAttempts; ++attempt) {
-            if (attempt > 0u && !(tMax - tBase > currentTMin)) {
-                break;  // the re-spawn passed the segment's end
+            if (attempt > 0u && !(tMax > currentTMin)) {
+                break;  // the resumed trace passed the segment's end
             }
-            raytracing::ray query(currentRay.origin, currentRay.direction, currentTMin, tMax - tBase);
+            raytracing::ray query(ray.origin, ray.direction, currentTMin, tMax);
             auto result = intersector.intersect(query, accel);
             if (shadowAudit != nullptr && attempt == 0u) {
                 shadowAudit->rawResultAvailable = true;
@@ -1510,7 +1509,7 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
             }
             if (result.type != intersection_type::none) {
                 hadCandidateDistance = true;
-                candidateDistance = result.distance + tBase;
+                candidateDistance = result.distance;
                 sawCandidate = true;
                 lastCandidateInstanceId = result.instance_id;
                 lastCandidatePrimitiveId = result.primitive_id;
@@ -1628,15 +1627,15 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
                 intersect_triangle_parametric(worldV0,
                                               worldV1,
                                               worldV2,
-                                              currentRay,
+                                              ray,
                                               currentTMin,
-                                              max(closest - tBase, currentTMin),
+                                              max(closest, currentTMin),
                                               resolvedT,
                                               bary);
 
-            float3 worldPoint = ray_at(currentRay, result.distance);
+            float3 worldPoint = ray_at(ray, result.distance);
             if (resolvedHit) {
-                worldPoint = ray_at(currentRay, resolvedT);
+                worldPoint = ray_at(ray, resolvedT);
             } else {
                 float4 localPoint4 = worldToLocal * float4(worldPoint, 1.0f);
                 float invW = (fabs(localPoint4.w) > 1.0e-8f) ? (1.0f / localPoint4.w) : 1.0f;
@@ -1672,7 +1671,7 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
                 break;
             }
 
-            float worldHitDistance = ray_segment_world_length(currentRay, resolvedT);
+            float worldHitDistance = ray_segment_world_length(ray, resolvedT);
             if (!isfinite(worldHitDistance)) {
                 worldHitDistance = kInfinity;
             }
@@ -1723,21 +1722,11 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
                     }
                 }
                 retriesUsed += 1u;
-                float3 dir = currentRay.direction;
-                float dirLenSq = dot(dir, dir);
-                float3 dirStep = float3(0.0f, 0.0f, 1.0f);
-                if (all(isfinite(dir)) && dirLenSq > 1.0e-12f) {
-                    dirStep = dir * rsqrt(dirLenSq);
-                }
-                if (preciseSpawn) {
-                    // Keep t in the original ray frame. Only the spawning triangle
-                    // is excluded; no finite world-space interval is discarded.
-                    currentTMin = nextafter(max(resolvedT, currentTMin), INFINITY);
-                } else {
-                    currentRay.origin = worldPoint + dirStep * kHardwareOcclusionEpsilon;
-                    currentTMin = 0.0f;
-                    tBase += resolvedT + kHardwareOcclusionEpsilon * rsqrt(max(dirLenSq, 1.0e-12f));
-                }
+                // Resume just past the rejected hit, in the same ray frame. The old rule re-spawned the ray
+                // kHardwareOcclusionEpsilon (5 mm) past it, which skipped any geometry in those 5 mm. Resume past
+                // the later of the software t and the hardware's distance, so the next query cannot report the
+                // same triangle again.
+                currentTMin = nextafter(max(max(resolvedT, result.distance), currentTMin), INFINITY);
                 if (excludeMeshOnly) {
                     excludeMesh = kInvalidIndex;
                 }
@@ -1762,7 +1751,7 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
                 }
             }
 
-            bool triangleFrontFacing = (dot(currentRay.direction, worldNormal) < 0.0f);
+            bool triangleFrontFacing = (dot(ray.direction, worldNormal) < 0.0f);
 #if __METAL_VERSION__ >= 310
             bool hardwareFrontFacing = result.triangle_front_facing;
             if (hardwareFrontFacing == triangleFrontFacing) {
@@ -1783,7 +1772,7 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
                 interpolatedNormal = worldNormal;
             }
 
-            hardwareRec.t = resolvedT + tBase;
+            hardwareRec.t = resolvedT;
             hardwareRec.point = worldPoint;
             uint materialIndex = info.materialIndex;
             if (uniforms.materialCount > 0u) {
@@ -1807,7 +1796,7 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
                 shadowAudit->resolvedPrimitiveIndex = triIndex;
                 shadowAudit->resolvedPrimitiveType = kPrimitiveTypeTriangle;
                 shadowAudit->resolvedFrontFace = triangleFrontFacing;
-                shadowAudit->resolvedDistance = resolvedT + tBase;
+                shadowAudit->resolvedDistance = resolvedT;
             }
             closest = hardwareRec.t;
             hardwareHit = true;

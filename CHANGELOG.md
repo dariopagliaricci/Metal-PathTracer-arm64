@@ -1,5 +1,509 @@
 # Changelog
 
+## v4.2.0 - Plastic Coat Layering, Re-spawn at the Rejected Hit and TinyBVH 1.9.2
+
+Released on 2026-12-01. Covers PRs #192 to #225 of the private line, merged
+after the v4.1.0 freeze. #215, #222 and #224 change only private
+development notes and are not listed. Scene names
+refer to the five bundled scenes (`ajax`, `ajax-other`, `ajax-glass`,
+`hygieia`, `hygieia-other`) or to scenes in the v4 asset pack. Each number is
+quoted with the scene or test it was measured on. Where a bullet says the
+Metal gate was IDENTICAL, it is the 18-row Metal gate (megakernel and
+wavefront rows), 18/18 IDENTICAL.
+
+Look changes on shipped presets (#197, #199): the presets with a
+`type=plastic` material render brighter, on Metal and Embree alike. On the
+car presets the studio floor seen near grazing roughly doubles, and frame
+means rise by +8.2 to +23.5%; `bitterli_staircase` +6.39%, `plastic` +5.98%,
+`lucy-plastic` +3.58%. See "Materials and Textures" and the upgrade notes.
+
+Defaults in this release: the firefly clamp stays on (#213); the window
+denoises with OIDN's Metal device, and `PT_GUI_OIDN_DEVICE=cpu` selects the
+CPU device (#216); `--embreeInstancing` stays `off` (#218);
+`--softwareBvhQuality` stays `standard` (#209).
+
+### Transport Correctness
+
+- Resumed a hardware or software trace just past a rejected hit, not 5 mm
+  past it (#201). `trace_scene_hardware` (`shaders/tracing/visibility.metal`)
+  resumes at `nextafter(max(resolved t, hardware distance, current tMin))`,
+  so the next query cannot report the same triangle again.
+  `trace_scene_software_with_exclusion` (`shaders/scene/material_access.metal`)
+  resumes at `nextafter(max(t, current tMin))`, the rule the
+  interface-precision path already used. Before, both re-spawned the ray 5 mm
+  (`kHardwareOcclusionEpsilon`) past the hit and skipped any geometry in
+  those 5 mm. The returned t, the reach and the sphere and rect tests stay in
+  the traced ray's frame. The rejection tests (`selfHit`, `excluded`,
+  `hwOnlyNearMeshHit`), the alpha-hole steps (5e-3 past at most 16 holes)
+  and the attempt cap of 4 do not change. The near-hit windows are now
+  measured from the traced ray's origin, so a same-mesh hit more than 5 mm
+  from the origin is no longer rejected after a retry. Megakernel, 480x270,
+  1024 spp, seed 42, no denoise, new/old frame mean, hardware / software:
+  `zero_day_measure_one` 1.00451 / 1.00464 (largest tile +2.65% at (10,6),
+  8 tiles over 1% on hardware: the two robots and the floor around them);
+  `zero_day_measure_seven` 1.00014 / 1.00019; `sponza` 0.99983 / 0.99992;
+  `bistro_full_sun_restir_alt` 0.99979 / 0.99998;
+  `san_miguel_balcony_sun_restir` 0.99977 / 0.99994. A rerun of the old
+  build on One (hardware) gives 1.00000 with every tile at 0.00%, so One's
+  move is real. SW/HW: One 0.99781 to 0.99795, Seven 0.99988 to 0.99993.
+  With the attempt cap at 16, One is 1.00000 of cap 4 on both tracers. The
+  18-row Metal gate DIFFERS on every row, as expected: a rejected hit now
+  resumes at another t and the rest of the path decorrelates (at 4 spp,
+  0.02% to 2.9% of pixels, mean error 3.5e-6 to 7.2e-4). Bitterli
+  wavefront: `kitchen` identical, `bathroom` and `living_room` 1 pixel. With
+  Embree's twin (#202), Embree/Metal hardware on One goes 0.99565 to 0.99596.
+  Zero Day One's local calibration was fitted under the 5 mm skip and may
+  need a check. One seed; tiles under 1% are not resolved.
+- Clamped Metal's world, path-guiding and radiance-cache cell coordinates to
+  +-2^29, as Embree's are (#223), and made the neighbouring-world-cell test
+  free of integer overflow. Before, a far-out or NaN hit gave a cell past
+  that range, and `world_reuse_cell_compatible` could call a +far and a -far
+  cell neighbours (`abs` of their difference wrapped). One helper in
+  `shaders/core/random_math.metal` serves `ris_world`, `ris_regir`, the
+  hybrid's cache cells, the radiance cache, path guiding and the debug views;
+  a NaN gives 0 through the GPU's saturating conversion, in default and safe
+  math. A probe of the branch's helpers against Embree's (far, infinite and
+  NaN inputs): 0 mismatches. The 18-row Metal gate is 18/18 IDENTICAL,
+  Bitterli wavefront 3/3 IDENTICAL; `ris_world` and `ris_regir` rows on
+  `living_room` and Bistro night (both executors, hardware and software):
+  15 IDENTICAL, 1 within hardware tracing's run-to-run noise. Sponza timing
+  within noise.
+
+### Materials and Textures
+
+- Gave every `type=plastic` coat lobe the exact dielectric Fresnel instead of
+  Schlick's approximation, on Metal (#192). Until then only the coat lobe of a
+  coated random-walk subsurface material had it (#186). The plastic closure's
+  diffuse term kept Schlick's (1 - F(i)) (1 - F(o)) and Favg in this PR, and
+  the coat/diffuse sampling probabilities did not change. Arnold check (kick
+  7.4.3.2), matched spheres with a black base, Metal/Arnold frame mean:
+  coatIOR 1.5, roughness 0.1: 0.7837 to 0.9999 (Arnold 0.9999); coatIOR 1.4,
+  roughness 0.32: 0.7877 to 1.0008 (Arnold 1.0002). On a coloured base this
+  PR alone was still 0.84 (grey, smooth) and 0.82 (car-like, rough) of
+  Arnold; #197 closes that. Frame mean against main, 480x270, 256 spp, seed
+  42: F1, Ferrari F1, Bugatti and Ferrari F14 (non-restir) +0.6 to +1.2%
+  (largest tile about 3%); the same presets as `restir_photoshoot` -0.08 to
+  +0.2%; vintage cars +0.04 to +0.08%; `bitterli_staircase` +0.64%;
+  `plastic` +0.24% and `lucy-plastic` +0.16%; `sss_marble_wax` and
+  `stanford-dragon` 1.00000. The Metal gate is 18/18 IDENTICAL. No gate
+  scene has a plastic material.
+- Layered `type=plastic`'s diffuse base under its coat by the coat's
+  directional albedo, as Arnold's standard_surface does, on Metal (#197).
+  Before, the diffuse term was (1 - F(cos_i)) (1 - F(cos_o)) (1 - Favg) T
+  base / pi with Schlick's terms. Now it is (1 - E_coat(wo) S) T base / pi,
+  where E_coat is the directional albedo of the coat lobe with the exact
+  Fresnel from #192 and no tint, and S is the coat tint the lobe carries. The
+  diffuse term is no longer reciprocal, as in Arnold; NEE and BSDF sampling
+  evaluate the same f(wo, wi). E_coat comes from a table in a new shared
+  header (`shaders/shared/plastic_coat_albedo.h`): 32 (sqrt roughness) x 32
+  (sqrt cos_o) x 16 ((IOR-1)/(IOR+1), IOR 1 to 3), trilinear, 64 KB. The
+  interpolation error is within 0.003 for roughness 0.1 and above, and
+  within 0.011 below it. The `shared_closures` CTest checks the table
+  against an independent 128 x 128 estimate at 12 off-node points: worst
+  0.00104, PASS. Lobe probabilities use E_coat(wo) S for the coat and the new
+  diffuse term for the base; they only choose the lobe. A coated random-walk
+  subsurface material uses the same probabilities for its coat/walk choice,
+  so its noise changes; its walk weight does not. A coat IOR above 3 logs a
+  `[Material] warning` at scene load and takes the IOR 3 albedo. No shipped
+  preset is above 1.7. Removed Metal's `plastic_coat_f0` and
+  `plastic_coat_fresnel_average`. Arnold check, Metal megakernel HW, 256x256,
+  2048 spp, frame mean against Arnold: black base, coatIOR 1.5, roughness
+  0.1: 0.9999 (Arnold 0.9999); black base, coatIOR 1.4, roughness 0.32:
+  1.0008 (Arnold 1.0002); grey base 0.5, smooth coat: 0.8416 to 0.9987
+  (Arnold 1.0000); grey base 0.5, rough coat (car-like): 0.8212 to 1.0000
+  (Arnold 1.0000). At grazing view on a rough coat, E_coat is about 0.33
+  and F about 0.74, so a weight built on F alone stays 3% low.
+  **Look change.** Frame mean against main, 480x270, 256 spp, seed 42,
+  tiles 16x9:
+  - F1, Ferrari F1, Bugatti and Ferrari F14, 19 non-restir presets: +11.5
+    to +19.8% (largest tile +66 to +95%);
+  - the same, 20 `restir_photoshoot` presets: +12.0 to +23.5% (largest
+    tile +66 to +101%);
+  - 5 vintage cars: +8.2 to +14.6% (largest tile +79 to +85%);
+  - `bitterli_staircase` +6.39% (+22%); `plastic` +5.98% (+26%);
+    `lucy-plastic` +3.58% (+24%; rendered on a later head against a later
+    main, because it was over the per-render memory cap before #195);
+  - `sss_marble_wax` -0.007% and `stanford-dragon` -0.002% (tiles under
+    0.8%, lobe-choice noise).
+  The large moves are the studio floor (albedo 0.16, coatIOR 1.40,
+  coatRoughness 0.32) seen and lit near grazing. There main kept about a
+  quarter of the diffuse light and Arnold's 1 - E(wo) keeps about two
+  thirds, so the floor near the horizon roughly doubles. The cars' own
+  materials are not plastic. The owner approved the change on 2026-11-26. The
+  18-row Metal gate is 18/18 IDENTICAL (one `sun_temple` megakernel row
+  differed in 17 pixels on its first run and was byte-equal on two reruns,
+  which is hardware run-to-run). The 64 KB table adds no measurable shader
+  compile time. Render time was not measured. The coated random walk keeps
+  its 1 - F_exact(cos_o) entry weight (0.9994 of Arnold); making the walk
+  use E_coat for rough coats is not done.
+
+### Embree CPU Reference Backend
+
+- Gave every Embree plastic coat lobe the exact dielectric Fresnel, as
+  Metal's has since #192 (#194). The diffuse term keeps Schlick's
+  (1 - F(i)) (1 - F(o)) and Favg, as on Metal at that point, and sampling
+  goes through the same eval. Removed `kMaterialFlagSubsurfaceCoatLobe`;
+  Embree was its last reader. Embree new/old frame mean, 256x256 spheres at
+  2048 spp, presets 480x270 at 256 spp, seed 42: black sphere coatIOR 1.5,
+  roughness 0.1: 1.2759 (Metal 1.2760); black sphere coatIOR 1.4, roughness
+  0.32: 1.2706 (Metal 1.2705); grey sphere 1.0630 (1.0628); car-paint-like
+  sphere 1.0487 (1.0487); `bugatti_chiron_top_edition_matchref` 1.0057
+  (1.0057); `f1_bulk_2019_haas_vf_19` 1.0123 (1.0122); `f1_ferrari_s1000`
+  1.0116 (1.0116); `ferrari_f14_t_2014_matchref` 1.0111 (1.0111);
+  `vintage_cars_1997_peugeot_205` 1.0008 (1.0008); `plastic` 1.0024
+  (1.0024). Embree/Metal stays where it was before #192 (0.9987 to 1.0009
+  before, 0.9988 to 1.0011 after). On the subsurface presets (480x270, 64
+  spp) `sss_marble_wax` differs in 70 pixels (0.05%, max 0.018) and
+  `stanford-dragon` in 298 (0.23%, max 0.033); frame means 1.0000. These
+  are vertices shaded as plain coated plastic with no walk.
+- Layered Embree's plastic diffuse base under its coat by the coat's
+  directional albedo, as Metal does since #197 (#199). Embree reads the same
+  shared table (`pt_shared::plastic_coat_albedo`), uses the same lobe
+  probabilities, and no longer uses `PlasticCoatFresnelAverage`. Embree
+  new/old frame mean against Metal's #197 change, spheres 256x256 at 2048 spp,
+  presets 480x270 at 256 spp, seed 42: `p2_grey` sphere 1.1861 (Metal
+  1.1866); `p3_car` sphere 1.2176 (1.2177);
+  `bugatti_chiron_top_edition_matchref` 1.1981 (1.1982);
+  `f1_bulk_2019_haas_vf_19` 1.1494 (1.1494);
+  `f1_ferrari_s1000` 1.1439 (1.1439); `ferrari_f14_t_2014_matchref` 1.1509
+  (1.1509); `vintage_cars_1971_lamborghini_miura_p400sv` 1.1322 (1.1327);
+  `vintage_cars_peugeot_3008` 1.1371 (1.1374); `bitterli_staircase` 1.0640
+  (1.0639); `plastic` 1.0598 (1.0598). The black spheres do not change
+  (1.0000). New/old is within 0.0005 of Metal's change on every row.
+  Embree/Metal stays where it was: 0.9988 to 1.0006 after, 0.9988 to 1.0011
+  before. `sss_marble_wax` and `stanford-dragon` change by 1.0001 on Embree,
+  because the coated walk's coat/walk choice uses the plastic lobe
+  probabilities; Embree/Metal is 1.0000 on both. `sponza` and `sun_temple`
+  (coat off, 480x270, 16 spp) are byte-identical. `SharedClosuresTest`
+  passes in the Embree build. Embree shipped looks change with Metal's, as
+  in #197.
+- Resumed Embree's excluded-hit trace one float past the skipped hit
+  instead of 5 mm past it (#202). In `IntersectSceneExcludingShaded` the
+  trace resumes at `nextafter(max(t, currentMinT))` on the original ray, so
+  the returned t and the reach stay in the original ray's frame. Before, a
+  re-spawn 5 mm past the hit skipped any geometry in those 5 mm. The
+  exclusion tests, the alpha-hole steps (5e-3 past at most 16 holes) and the
+  attempt cap of 4 do not change; the spawn window is now measured from the
+  ray's origin. A standalone probe (random triangles; rays from 0.1 to 100
+  units away, and rays spawned 1e-4 off a triangle and leaving through it)
+  hit the same target triangle again 0 times in 3.45M target hits.
+  Probe at 480x270, 1024 spp, seed 42, no denoise,
+  Embree new/old frame mean: `zero_day_measure_one` 1.00482 (largest tile
+  +2.88% at (5,6)); `zero_day_measure_seven` 1.00010 (+0.92%); `sponza`
+  0.99983 (-0.60%); `bistro_full_sun_restir_alt` 0.99976 (+0.31%);
+  `san_miguel_balcony_sun_restir` 0.99977 (-0.84%). Embree/Metal HW, main to
+  after: One 0.99565 to 0.99596, Seven 0.99990 to 0.99986, `sponza` 1.00061
+  to 1.00062, Bistro alt 1.00007 to 1.00003, balcony 0.99987 to 0.99986.
+  Those Embree/Metal figures use Metal with the matching rule (#201, under
+  Transport Correctness). At 1920x1080, 512
+  spp, seed 42, no denoise, new/old: `zero_day_measure_one` 1.00491 (+2.79%
+  at (5,6), +2.67% at (10,6), +2.15% at (5,7)); `zero_day_measure_seven`
+  1.00089 (+1.92% at (1,6), +1.14% at (10,4), +1.06% at (6,4)). On Seven,
+  tile (1,6), a thin strip shows in the floor reflection that the 5 mm skip
+  hid. Two departures from Metal stay: spheres and rects behind hits that
+  used up the attempts, and Metal's hardware-only near-mesh rejection. One
+  seed; tiles under 1% are not resolved.
+- Ran `ris_spatial`'s neighbour reuse on Embree as Metal's megakernel does
+  (#205). Before, Embree rendered this mode as plain RIS and logged a warning
+  (#163). At the primary vertex, up to 4 neighbours 1 pixel away
+  (`spatialReuseNeighborCount`) are re-traced through their pixel centres. A
+  neighbour is rejected when it is out of frame or misses, when its depth
+  differs by more than 10%, or when the dot product of the two shading
+  normals is below 0.9. Each neighbour builds a fresh reservoir at its own
+  hit with an RNG stream seeded as on Metal, and the winners merge by Metal's
+  pairwise MIS, with targets compared per unit light area. As on Metal, a
+  reuse mode leaves mesh emitters to the reservoir NEE and gives a BSDF hit
+  on one of them weight 0 (`mesh_emitter_nee_reuses_reservoirs`). Sun-plane
+  mesh probe (exact 2.33005), 320x180, 256 spp: Embree and Metal 2.33004.
+  `living_room` direct light (maxDepth 1), 640x360, 256 spp, seed 42,
+  Embree/Metal: 1.0000; full depth, 64 spp: 0.9994. 16 spp x 4 seeds against
+  a 4096 spp Metal `ris` reference: RMSE 0.07079, against 0.08847 for `ris`.
+  The README's two notes that the wavefront runs `ris_spatial` as plain RIS
+  were corrected; it runs the reuse since #179.
+- Ran `ris_world`'s world-cell candidate reuse on Embree (#206), through
+  #205's pairwise MIS. 4 candidates 2 pixels away are re-traced. In Metal's
+  order, a candidate is rejected when it is out of frame or misses, when its
+  world cell (`worldReuseCellSize`, at least 1e-4) is more than one cell
+  away on any axis, when its depth differs by more than 20%, or when the
+  dot product of the shading normals is below 0.85. Its RNG stream is seeded
+  from its world cell, as on Metal. Sun plane: 2.33004 on Embree and on
+  Metal with hardware and software tracing. `living_room` direct light,
+  Embree/Metal: 1.0000; full depth 0.9995. RMSE 0.07807.
+- Ran `ris_temporal`'s previous-frame reservoir merge on Embree (#207).
+  Embree's sample index plays the role of Metal's frame index. From the
+  second sample on, a valid reservoir at the primary vertex merges the
+  reservoir that Metal's previous frame draws at the same hit. That
+  reservoir is rebuilt at the current hit with Metal's seed (the fixed seed,
+  the pixel and the previous sample). The wSums add and M grows by the
+  previous reservoir's M (`CpuMergeReservoirWinner`, a port of Metal's
+  `merge_reservoir_winner`). Sun plane: 2.33004. `living_room` direct light,
+  Embree/Metal: 1.0001; full depth 1.0012. RMSE 0.07575.
+- Ran `ris_regir`'s cache-probe merge on Embree (#208). From the second
+  sample on, every RIS vertex draws twice the candidates (Metal's
+  `risTargetM`). At the primary vertex, up to 4 probe reservoirs are drawn at
+  the same hit, seeded as on Metal's ReGIR cache: the fixed seed, the hit's
+  world cell, the source sample (2 to 5 samples back, 1 back on the second
+  sample) and the probe index. They merge with the pixel's reservoir by plain
+  streaming; the pixel's reservoir enters with a fixed share, and M counts
+  every probe drawn. Sun plane: 2.33004. `living_room` direct light,
+  Embree/Metal: 1.0010, within noise (four 16 spp seeds give 0.9961 to
+  1.0030 of the reference); full depth 1.0007. RMSE 0.05860.
+- With #205 to #208, Embree runs the reuse of all four RIS reuse modes, and
+  no mode logs that it renders plain RIS. Each port after #205 renders the
+  previous port's mode byte-identically on the sun-plane probe and
+  `living_room` direct light. Metal does not change: in each PR, Embree-enabled builds of
+  main and the branch were IDENTICAL on the 18-row Metal gate and the three
+  Bitterli wavefront rows; the three Bitterli megakernel rows are refused by
+  both builds, as on main. No shipped preset uses these modes. Timing was not
+  measured.
+- Clamped Embree's float-to-int casts before the cast (#212, #217, #219). A
+  cast past the int range, or of a NaN, is undefined behaviour in C++, and a
+  far-out or NaN hit, a huge or NaN texture coordinate, or a NaN direction
+  reached such casts. `include/headless/EmbreeFloatToInt.h` clamps to
+  +-2^29 before the cast, and a NaN gives 0, the value the plain cast gave
+  on arm64. Inside that range nothing changes.
+  - #212: the world cells of `ris_world` and `ris_regir`, the path-guiding
+    cell hash and the radiance-cache key, through one helper; the
+    neighbouring-cell test can no longer overflow.
+  - #217: nine texture-lookup casts (texel picks in the material, emitter
+    and environment lookups, the mip level, the anisotropic tap count, the
+    environment pdf texel and the bump-map derivative's truncation).
+  - #219: the path-guiding direction bin and luminance quantization, the
+    spectral explicit-triplet flag and the rays-per-second log line.
+  - Checks: CTests `embree_world_cell` and `embree_float_to_int`, built with
+    the float-cast and signed-overflow sanitizers; Embree images
+    byte-identical to main on 6 (#212), 5 (#217) and 4 (#219) rows, among
+    them sponza, an HDR-environment scene, Bitterli scenes with nearest
+    filtering and bump maps, Zero Day Seven, path guiding and the radiance
+    cache. Metal follows the same rule since #223 (Transport Correctness).
+- Added `--embreeInstancing=off|shared`, default `off` (#218). With
+  `shared`, meshes whose vertex and index arrays are shared (the instances of
+  one glTF primitive) are traced as Embree instances of one object-space
+  scene each instead of world-space copies, when the meshes expand to at
+  least 8x their unique triangles. `barcelona_pavilion_day` (132.7x): peak
+  6.92 -> 0.88 GB and the BVH build 3.2-7.4 -> 0.8 s, but rendering 1.19x
+  slower (480x270, 256 spp, two interleaved pairs); Embree/Metal tile parity
+  PASS (megakernel 1.0006, wavefront 1.0004, 0 failing tiles). Emerald
+  (3.7x) and Bistro (1.0x) are below the gate, log why and render
+  byte-identically. Instanced hits round differently in object space, so
+  images with the flag on are not byte-identical. With the flag off, images
+  are byte-identical to main.
+
+### Importer
+
+- Kept a triangle that several Cinema 4D polygon selections share in the
+  earliest selection (#204). This extends #169: when two
+  `*_Polygon_Selection*` siblings under one parent hold the same triangle
+  with different materials, the earlier sibling in the file's connection
+  order keeps it and the later one drops it. Before, both were kept and
+  logged as unresolved, so each BVH picked a different surface.
+  Same-material duplicates were already dropped this way. Re-import of
+  `MEASURE_SEVEN.fbx` and `MEASURE_ONE.fbx`: `imported.bin` is
+  byte-identical to the "earlier wins" probe import. Seven: 67
+  different-material overlaps (4108 triangles) resolved, 0 left unresolved
+  (before, 59 overlaps and 3996 triangles unresolved). One: 6 overlaps (2280
+  triangles) resolved, 0 unresolved. Hardware, full depth, 480x270, 2 x 512
+  spp, against the installed pack: Seven frame 1.0001 with 0 changed tiles,
+  One 1.0000. Embree/HW: Seven 1.0001, One 0.9976. Cinema 4D's
+  material-tag order is not in these files (FBX 7300, rewritten by Maya), so
+  "earlier" matches Cinema 4D's look only if the tags were made in selection
+  order. The Zero Day packs are local-only and were not re-installed.
+
+### Headless
+
+- Corrected the headless help, which called the firefly clamp off by default
+  (#213). It is on: a scene without `fireflyClamp*` tokens gets luminance
+  mode, factor 32, floor 4, max contribution 1000 and throughput clamp 32.
+  The clamp is a bias. On `bistro_night_openfront_restir` at maxDepth 1 it
+  makes `baseline_emissive` 0.99846 +- 0.00022 of `ris`, and 1.00018 +-
+  0.00023 with `--firefly-clamp-mode=off` (16 paired seeds); Embree shows the
+  same gap. Each headless render now logs `[Beauty] fireflyClampEvents=N
+  paths=P eventsPerMillionPaths=R` on both backends, and Metal's count is the
+  render's total (it was the last frame's). No image changes.
+
+### GUI and Output
+
+- Kept Presentation Mode's resolution lock when a scene activates (#210).
+  Before, the activation copied the scene's size over the lock (1280 x 720,
+  or the full drawable, instead of the 1920 x 1080 lock), and leaving the mode
+  restored the size from before the load. Window resizes were correct before
+  and after. Headless does not change.
+- Fixed the window stop and the stuck switch when a scene switch meets a cold
+  source-pipeline load (#211). A cancelled load now posts its completion, so
+  the load queued behind it starts. A frame that needs one integrate variant
+  waits for that variant only (a cold start had waited 103 s through four
+  variants for a 4.2 s one). The source-feature pipelines build on a
+  background thread, and the window draws the UI until they are installed.
+  Headless images: 23 rows identical to main, 3 refused on both.
+- Ran the window's OIDN denoise on a worker thread (#214), then on OIDN's
+  Metal device (#216). Before, the default Interactive preset denoised on the
+  CPU every 8th frame on the window's thread (676 ms median at 1280 x 720),
+  and nothing was drawn meanwhile. Warm, path-trace frames/s: sponza 7.2 ->
+  22.3, testball 9.3 -> 45.6 with the worker (CPU device); the Metal device
+  shows a new denoised image 3-4x as often, one OIDN run 95 ms median on
+  sponza against 379 ms on the CPU. Metal and CPU denoises of the same inputs
+  agree within 0.07% (sponza) and 0.001% (testball) in frame mean.
+  `PT_GUI_OIDN_DEVICE=cpu` selects the CPU device. Save EXR and PPM export
+  denoise on the CPU device. Headless denoising does not change
+  (`--denoise=1` rows byte-identical).
+- Held a user-initiated activity while the window's pipelines build in the
+  background (#220), so App Nap no longer slows a hidden or occluded
+  window's compiles about 4x. Cold switch to `bitterli_material_testball`
+  with the screen locked: source build 136.8 -> 33.3 s.
+- Built the general wavefront shade pipelines on first use (#221), as #81's
+  integrate variants are. Cold GUI, screen locked: first path frame of the
+  shipped testball (wavefront) about 33.5 -> 23.0 s, a megakernel copy about
+  42 -> 15.7 s. Headless builds them only for a gates-on wavefront run,
+  inside the render timer. The 18-row gate plus Bitterli: 21 IDENTICAL, 3
+  refused on both.
+- Fixed three bugs in #221's window wait (#225). The wait for the general
+  wavefront shade pipeline now draws the UI and the compiling panel and
+  presents; before, the window froze on its last image for the compile
+  (42-50 s cold), and a Save EXR asked for meanwhile was dropped. A failed
+  general shade build logs `[Pipelines] Wavefront Shade failed to build;
+  stopping.` and exits instead of waiting forever. A variant whose function
+  fails to specialize is marked failed, so the background build moves on
+  instead of retrying it forever. Cold GUI check: 3352 UI-only frames during
+  a 41.8 s shade wait. The 18-row gate plus Bitterli: 21 IDENTICAL, 3
+  refused on both.
+
+### Build, Platform and Tests
+
+- Shared a scene mesh file's cached arrays among its mesh lines instead of
+  copying them per line (#193). A scene that names one OBJ or PLY file on
+  several `mesh` lines (`lucy-plastic` and `lucy-glass`: three lines on the
+  14M-vertex, 28M-triangle `lucy-scaled.ply`) copied the parsed vertices
+  and indices once per line. Each line now passes aliasing `shared_ptr`s into
+  the cached data, as the glTF loader does since #178. Footprint, before to
+  after, 320x180, 16 spp: Metal HW megakernel `lucy-plastic` 26.6 GB (stopped
+  by the 24 GB per-render guard) to about 23 GB, and it completes; Metal
+  `peakAllocatedMiB` stays 8951, so only CPU memory falls; Metal `lucy-glass`
+  about 19 GB after; a one-line Lucy probe on Metal 21 to 19 GB; Embree
+  `lucy-plastic` and `lucy-glass` 14.17 to 10.82 GB. Metal figures are `top`
+  footprint samples at 1 s; Embree figures are the peak footprint from
+  `time -l`. Images are byte-identical on all 31 shipped presets with an OBJ
+  or PLY mesh line, on the 18-row Metal gate, on 3 Bitterli wavefront rows
+  (3 megakernel rows refuse on both sides, as in v4.0.0) and on Embree
+  `lucy-plastic` and `lucy-glass`.
+- Built a hardware run's software fallback BVH at the first pass that traces
+  in software, not after every hardware build (#195). Headless hardware runs
+  (`PT_DEBUG_TOOLS=1`) built it whether or not any pass read it. At load it
+  is now built only for the hardware debug fallbacks (`enablePathDebug`,
+  `debugDirectLightAudit`, `parityAssertEnabled`). Otherwise
+  `SceneResources::ensureSoftwareFallbackBvh` builds it when a pass that reads
+  it is encoded: the general hardware megakernel pipeline, any software
+  traversal fallback on a hardware scene, or explicit ReSTIR DI visibility.
+  The lazy build stages shared copies of the CPU mesh arrays by geometry key
+  and releases them after the build. Each hardware load logs `[Accel]
+  software fallback BVH: skipped (no pass traced in software; built on first
+  use)` or `built (hardware debug fallback)`, a lazy build logs its reason,
+  time and sizes, and the headless metadata has a new field
+  `software_fallback_bvh`. GUI builds do not change. Two commits add opt-in
+  load-memory markers (`PT_LOAD_MEMORY_LOG=1`, off by default). Peak
+  footprint, Metal megakernel HW, 64x36, 1 spp, before to after:
+  `lucy-plastic` 23.94 GB to 16.50 GB (IDENTICAL); `emerald_square_day`
+  13.67 GB to 11.73 GB; `san_miguel_2_0` 5.86 GB to 5.14 GB;
+  `zero_day_measure_one` 5.82 GB to 5.01 GB; `zero_day_measure_seven` 5.53 GB
+  to 4.66 GB; `bistro_full_sun_restir_alt` 14.66 GB to 14.22 GB (IDENTICAL);
+  `barcelona_pavilion_day` 4.47 GB to 4.35 GB; `sun_temple` 3.67 GB to
+  3.63 GB. Emerald's hardware render is not reproducible from run to run
+  (two runs of the old build differ in 7 pixels; new and the second old run
+  differ in 2), so its pair is noise. Checks: 18-row Metal gate 18/18
+  IDENTICAL; Bitterli wavefront 3/3 IDENTICAL, megakernel refused on both
+  sides; general-pipeline rows (`sss_marble_wax`, `stanford-dragon`, sponza
+  with `--causticTransportMode=path_space`, sponza with `--enableMnee=1`, the
+  volume row) IDENTICAL on megakernel and wavefront, with lazy builds of
+  43-144 ms; all 31 presets with an OBJ or PLY mesh line, 320x180, 16 spp,
+  31/31 IDENTICAL (five build lazily). A general-pipeline run now counts the
+  lazy build in its first frame's time. On `lucy`, about 5.5 GB of host
+  memory stays live after the software rebuild returns; the cause is
+  suspected but not confirmed (deferred reclamation).
+- Vendored TinyBVH 1.9.2 and built every software BLAS with its scalar
+  reference builder (#200). `external/tinybvh` is upstream jbikker/tinybvh at
+  3dbdc2a (upstream has no tag), all six headers byte for byte, with
+  `UPSTREAM.txt` recording the hash and each header's SHA-256. One helper in
+  `src/renderer/SceneAccel.mm` builds every software BLAS with
+  `settings.useSIMDifavailable = false`, the algorithm of 1.6.7's `Build()`.
+  The log line `[SoftwareBVH] TinyBVH 1.9.2, reference builder` names it. Index
+  packing and tree validation follow in #203; the spatial-split option is not
+  in this PR.
+  1280x720, 64 spp, seed 42, megakernel and wavefront, no denoise, scenes
+  `ajax`, `bitterli_staircase`, `living_room`, `sponza` and `bistro_full`.
+  `STRICT=ON` Release build: 0 warnings; CTest 2/2 pass. Software ray
+  tracing (`--force-swrt=1`): 10/10 rows byte-identical, mean 1.000000.
+  Hardware ray tracing: `ajax`, `bitterli_staircase`, `living_room` and
+  `sponza` byte-identical; `bistro_full` differs between two runs of main
+  and the new build stays inside that spread (megakernel: main against main
+  10 px, max 7.6e-4, new against main 7 px, max 2.9e-4; wavefront: 8 px
+  and 6 px, same maxima). Since #195 a hardware run builds no software BVH, so
+  those rows run no TinyBVH code. The Metal gate is 18/18 IDENTICAL, Bitterli
+  wavefront 3/3 IDENTICAL, and Embree `ajax` and `sponza` are byte-identical.
+  Against 1.6.7 the primitive indices, depth and triangle-weighted SAH are
+  equal on all five scenes. 1.9.2's reference builder does not split nodes of
+  zero-area triangles: 502 fewer nodes on `bitterli_staircase` and 2 to 6
+  fewer on the others. Software BLAS memory: `bitterli_staircase` 326012 B
+  to 293884 B; the others -128 to -384 B or equal.
+- Every software BLAS copy site packs all `idxCount` primitive indices, not
+  `triCount`, and an optional check validates each packed tree (#203). The
+  check walks each BLAS from its root: child indices, leaf ranges against the
+  index count, primitive indices against the triangle count, and leaf depth
+  against the shader's traversal stack (128). A broken tree logs the BLAS and
+  the broken rule, then aborts. The check is on with
+  `--validateSoftwareBvh=1`, `PT_VALIDATE_SOFTWARE_BVH=1` or in debug builds,
+  and off by default in Release; the flag wins. The log line
+  `[SoftwareBVH] packed N BLAS: ...` gives the counts, and a headless run that
+  builds a software BVH writes a `software_bvh` metadata block. The reference
+  builder gives `idxCount == triCount`, so no image changes. New CTest
+  `software_blas_validation` (7 cases). Same five scenes and settings as
+  #200: software ray tracing 10/10 rows byte-identical, and a second run
+  byte-identical to the first; validation passed in all 20 runs, maximum
+  leaf depth 17 (`bitterli_staircase`) to 25 (`bistro_full`), at most 41 ms
+  (`bistro_full`, 3597 BLAS). Hardware ray tracing: four scenes
+  byte-identical, `bistro_full` inside main's run-to-run spread. The Metal
+  gate is 18/18 IDENTICAL, Bitterli wavefront 3/3 IDENTICAL. Embree has no
+  TinyBVH code and was not re-run.
+- Added a software BVH build quality setting (#209):
+  `--softwareBvhQuality=<standard|hq|hq_optimized>` (headless) or
+  `PT_SOFTWARE_BVH_QUALITY`; the flag wins. `standard`, the default, is #200's
+  reference builder, and its images do not change. `hq` builds with TinyBVH's
+  BuildHQ (the Bonsai builder with spatial splits); `hq_optimized` adds
+  `Optimize()`. The setting applies to software tracing only. The software
+  BVH built next to hardware tracing is always `standard`; an hq request on a
+  hardware or Embree run logs that it does not apply and records
+  `not_applied` in the `software_bvh` metadata. Every hq tree gets a
+  leaf-depth check against the 128-entry traversal stack, also in Release; a
+  BLAS whose hq tree is too deep is built again at `standard` and listed in
+  `depth_fallback_blas`. The `software_bvh` metadata block gains
+  `build_quality`, `requested_build_quality`, `hardware_companion`,
+  `depth_checked`, `depth_fallback_blas_count` and `depth_fallback_blas`.
+  Software tracing, 1280x720, 32 spp, ajax, `bitterli_staircase`,
+  `living_room`, sponza and `bistro_full`, median time per sample against
+  `standard`: `hq_optimized` 0.934 to 0.994 (`bistro_full` 0.950 megakernel,
+  0.934 wavefront); `hq` 0.945 to 1.024 (the 1.024 is inside that row's run
+  spread). BLAS build time: `hq` 17-25% less than `standard`,
+  `hq_optimized` 2.3-3.2x more (`bistro_full` 265, 211 and 858 ms). BLAS
+  memory +4.4 to +7.5%. At 64 spp, `hq` and `hq_optimized` keep the frame
+  mean (1.000000 per channel on 20 rows), but single pixels differ where the
+  new leaf order picks another hit and the path decorrelates (sponza: 297
+  near-black pixels over 1%). No depth fallback on the five scenes; maximum
+  leaf depth 34 of 128 (`bistro_full`, `hq_optimized`). With `standard`,
+  software tracing 10/10 rows byte-identical, the Metal gate 18/18
+  IDENTICAL, Bitterli wavefront 3/3 IDENTICAL. The default stays `standard`.
+  CTest `software_blas_validation`: 11 cases. Embree does not change.
+
+### Documentation
+
+- Carried the public v4.1.0 README, changelog entry and release notes back
+  into the private line (#196). The public README replaces the private one,
+  which still described v3.2.1. A second commit adds the README's 36 gallery
+  images (`Images/Gallery`); the badge exists only in the public repository. The README's
+  new "AI Disclosure" section and the corrected linked-assets note in the
+  changelog and the v4.1.0 notes are included. No code or image changes.
+- Dropped internal backlog numbers from four coated-subsurface shader
+  comments (#198). Comment-only change in `closures_eval.metal`,
+  `path_integrators.metal` and `kernels.metal`. The 18-row Metal gate is
+  18/18 IDENTICAL.
+
 ## v4.1.0 - Embree Parity, Software Tracing and Importer Fixes
 
 Covers PRs #144 to #191 of the private line, merged after the v4.0.0 freeze.

@@ -2090,7 +2090,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
         // the walk leaves the mesh; any other subsurface hit is shaded as its dense limit.
         bool subsurfaceExitVertex = false;
         if (material_is_subsurface(material)) {
-            // The material's normal map shapes only its coat (backlog #47, as in Arnold): where the mapped normal faces the
+            // The material's normal map shapes only its coat (as in Arnold): where the mapped normal faces the
             // view, the coat's lobe choice uses it, and a coat-lobe vertex is shaded at it. The walk's weights
             // and its entry use the unmapped hit.
             float3 coatNormal = shadingNormal;
@@ -6478,7 +6478,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
         // the walk leaves the mesh; any other subsurface hit is shaded as its dense limit.
         bool subsurfaceExitVertex = false;
         if (material_is_subsurface(material)) {
-            // The material's normal map shapes only its coat (backlog #47, as in Arnold): where the mapped normal faces the
+            // The material's normal map shapes only its coat (as in Arnold): where the mapped normal faces the
             // view, the coat's lobe choice uses it, and a coat-lobe vertex is shaded at it. The walk's weights
             // and its entry use the unmapped hit.
             float3 coatNormal = shadingNormal;

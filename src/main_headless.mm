@@ -35,6 +35,7 @@
 #include "renderer/Pipelines.h"
 #include "renderer/SceneManager.h"
 #include "renderer/SceneResources.h"
+#include "renderer/SceneAccel.h"
 
 namespace fs = std::filesystem;
 constexpr double kPi = 3.14159265358979323846;
@@ -153,6 +154,9 @@ struct CliOptions {
 
     uint32_t threads = 0;
     bool threadsSet = false;
+    // --embreeInstancing=shared (Embree only): trace meshes that share their arrays as instances.
+    bool embreeInstancingShared = false;
+    bool embreeInstancingSet = false;
 
     uint32_t seed = 0;
     bool seedSet = false;
@@ -398,6 +402,10 @@ struct CliOptions {
     bool forceHardwareRayTracingSet = false;
     bool forceSoftwareRayTracing = false;
     bool forceSoftwareRayTracingSet = false;
+    bool validateSoftwareBvh = false;
+    bool validateSoftwareBvhSet = false;
+    PathTracer::SoftwareBvhBuildQuality softwareBvhQuality = PathTracer::SoftwareBvhBuildQuality::Standard;
+    bool softwareBvhQualitySet = false;
 
     bool debugShowBaseColor = false;
     bool debugShowBaseColorSet = false;
@@ -458,10 +466,21 @@ void PrintUsage(const char* exe) {
               << "                                 Apply explicit production defaults before CLI overrides\n"
               << "  --maxDepth=<int>              Override max path depth\n"
               << "  --threads=<int>               Max worker threads (Embree only)\n"
+              << "  --embreeInstancing=off|shared Embree only: trace meshes that share their arrays as instances of\n"
+              << "                                one object-space scene each (default off). Applies only when the\n"
+              << "                                meshes expand to at least 8x their unique triangles. Less memory\n"
+              << "                                (barcelona_pavilion_day 6.9 -> 0.9 GB peak), slower rendering\n"
+              << "                                (1.19x there); images round differently from off.\n"
               << "  --seed=<int>                  RNG seed base (including 0)\n"
               << "  --enableSoftwareRayTracing[=0|1]  Force software tracing kernels\n"
               << "  --force-hwrt[=0|1]             Require Metal hardware ray tracing\n"
               << "  --force-swrt[=0|1]             Require Metal software BVH tracing\n"
+              << "  --validateSoftwareBvh[=0|1]    Check every software BVH tree after it is built; stop on a bad tree\n"
+              << "                                 (default: on in debug builds or with PT_VALIDATE_SOFTWARE_BVH=1)\n"
+              << "  --softwareBvhQuality=<standard|hq|hq_optimized>  Software BVH build for software tracing:\n"
+              << "                                 standard (reference builder, default), hq (spatial splits),\n"
+              << "                                 hq_optimized (hq + Optimize). Env PT_SOFTWARE_BVH_QUALITY. The BVH\n"
+              << "                                 built next to hardware tracing is always standard\n"
               << "  --executionMode=<megakernel|wavefront>  Select Metal execution path (default megakernel)\n"
               << "  --wavefront-policy=<preview|final|offline|research>  Wavefront scheduling policy\n"
               << "  --wavefront-compaction=<0|1>   Enable explicit wavefront queue compaction pass\n"
@@ -543,8 +562,13 @@ void PrintUsage(const char* exe) {
               << "  --exposure=<float>            Exposure in stops\n\n"
               << "Offline beauty controls:\n"
               << "  --firefly-clamp-mode=<off|luminance|maxcomponent>\n"
-              << "                                 Optional offline beauty clamp (default off)\n"
-              << "  --firefly-clamp-value=<float> Clamp threshold used when clamp mode is enabled\n\n"
+              << "                                 Overrides the per-sample firefly clamp. Without it, the scene's\n"
+              << "                                 fireflyClamp* tokens apply; a scene without them gets the default:\n"
+              << "                                 on, luminance, factor 32, floor 4, max contribution 1000, and\n"
+              << "                                 throughput clamp 32. The clamp darkens bright, noisy samples\n"
+              << "                                 (a bias). The [Beauty] lines give the settings and clamp count.\n"
+              << "  --firefly-clamp-value=<float> Required (> 0) with luminance or maxcomponent: the largest\n"
+              << "                                 contribution one sample keeps (factor and floor are set to 0)\n\n"
               << "Output controls:\n"
               << "  --output=<path>               Output filename\n"
               << "  --out=<path>                  Alias for --output\n"
@@ -1617,6 +1641,19 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
                 error = "Invalid integer for --threads";
                 return false;
             }
+        } else if (arg == "--embreeInstancing") {
+            if (!requireValue("--embreeInstancing")) {
+                return false;
+            }
+            if (value == "off") {
+                options.embreeInstancingShared = false;
+            } else if (value == "shared") {
+                options.embreeInstancingShared = true;
+            } else {
+                error = "Invalid value for --embreeInstancing (expected off or shared)";
+                return false;
+            }
+            options.embreeInstancingSet = true;
         } else if (arg == "--seed") {
             if (!requireValue("--seed")) {
                 return false;
@@ -1888,6 +1925,24 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
             }
             options.forceSoftwareRayTracing = flag;
             options.forceSoftwareRayTracingSet = true;
+        } else if (arg == "--softwareBvhQuality") {
+            if (!PathTracer::ParseSoftwareBvhBuildQuality(value, options.softwareBvhQuality)) {
+                error = "Invalid value for --softwareBvhQuality (use standard, hq or hq_optimized)";
+                return false;
+            }
+            options.softwareBvhQualitySet = true;
+        } else if (arg == "--validateSoftwareBvh") {
+            std::string boolValue = value;
+            if (!hasInlineValue) {
+                boolValue.clear();
+            }
+            bool flag = true;
+            if (!ParseBoolFlag(boolValue, true, flag)) {
+                error = "Invalid value for --validateSoftwareBvh";
+                return false;
+            }
+            options.validateSoftwareBvh = flag;
+            options.validateSoftwareBvhSet = true;
         } else if (arg == "--enableMnee") {
             std::string boolValue = value;
             if (!hasInlineValue) {
@@ -3234,6 +3289,10 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
     }
     if (options.threadsSet && options.backend != HeadlessBackend::Embree) {
         error = "--threads is supported only with --backend=embree";
+        return false;
+    }
+    if (options.embreeInstancingSet && options.backend != HeadlessBackend::Embree) {
+        error = "--embreeInstancing is supported only with --backend=embree";
         return false;
     }
     if (options.backend == HeadlessBackend::Embree && (explicitSwrt || explicitHwrt)) {
@@ -6160,6 +6219,22 @@ void PrintSssWalkLine(const HeadlessRenderOutput& output) {
     }
 }
 
+// Why a requested hq or hq_optimized software BVH build did not reach this run's tracing; empty when it did, or when
+// standard is requested. Read after the acceleration structures are built.
+std::string SoftwareBvhQualityNotAppliedReason(const CliOptions& options) {
+    if (PathTracer::SoftwareBvhBuildQualitySetting() == PathTracer::SoftwareBvhBuildQuality::Standard) {
+        return {};
+    }
+    if (options.backend == HeadlessBackend::Embree) {
+        return "the Embree backend builds its own BVH";
+    }
+    const PathTracer::SoftwareBvhReport bvh = PathTracer::LastSoftwareBvhReport();
+    if (bvh.builder.empty() || bvh.hardwareCompanion) {
+        return "this run traces in hardware and builds no software BVH for tracing";
+    }
+    return {};
+}
+
 std::string BuildOutputMetadataJson(const CliOptions& options,
                                     const PathTracer::RenderSettings& settings,
                                     const PathTracer::SceneResources& resources,
@@ -6211,6 +6286,11 @@ std::string BuildOutputMetadataJson(const CliOptions& options,
          << JsonEscape(output.performance.hardwareRaytracingFallbackReason) << "\",\n";
     json << "    \"megakernel_integrate_pipeline\": \""
          << JsonEscape(output.performance.megakernelIntegratePipeline) << "\",\n";
+    json << "    \"software_fallback_bvh\": \""
+         << JsonEscape(output.performance.softwareFallbackBvh) << "\",\n";
+    if (!output.performance.embreeInstancing.empty()) {
+        json << "    \"embree_instancing\": \"" << JsonEscape(output.performance.embreeInstancing) << "\",\n";
+    }
     json << "    \"shader_directory\": \""
          << JsonEscape(PathTracer::ResolvedShaderDirectory()) << "\",\n";
     WriteSssWalkJson(json, output);
@@ -6240,6 +6320,35 @@ std::string BuildOutputMetadataJson(const CliOptions& options,
     json << "    \"recommended_max_working_set_bytes\": " << memory.recommendedMaxWorkingSetSizeBytes << ",\n";
     json << "    \"budget_usage_percent\": " << memory.budgetUsagePercent << "\n";
     json << "  },\n";
+    if (const PathTracer::SoftwareBvhReport bvh = PathTracer::LastSoftwareBvhReport(); !bvh.builder.empty()) {
+        // The last software BVH built in this run: the SWRT one, or the debug BVH built next to HWRT.
+        json << "  \"software_bvh\": {\n";
+        json << "    \"builder\": \"" << JsonEscape(bvh.builder) << "\",\n";
+        json << "    \"build_quality\": \"" << JsonEscape(bvh.buildQuality) << "\",\n";
+        json << "    \"requested_build_quality\": \"" << JsonEscape(bvh.requestedBuildQuality) << "\",\n";
+        json << "    \"hardware_companion\": " << (bvh.hardwareCompanion ? "true" : "false") << ",\n";
+        json << "    \"blas_count\": " << bvh.blasCount << ",\n";
+        json << "    \"node_count\": " << bvh.nodeCount << ",\n";
+        json << "    \"triangle_count\": " << bvh.triangleCount << ",\n";
+        json << "    \"primitive_index_count\": " << bvh.primIndexCount << ",\n";
+        json << "    \"validation\": \"" << JsonEscape(bvh.validation) << "\",\n";
+        json << "    \"max_leaf_depth\": " << bvh.maxLeafDepth << ",\n";
+        json << "    \"depth_checked\": " << (bvh.depthChecked ? "true" : "false") << ",\n";
+        json << "    \"depth_fallback_blas_count\": " << bvh.depthFallbacks.size() << ",\n";
+        json << "    \"depth_fallback_blas\": [";
+        for (size_t i = 0; i < bvh.depthFallbacks.size(); ++i) {
+            json << (i ? ", " : "") << "\"" << JsonEscape(bvh.depthFallbacks[i]) << "\"";
+        }
+        json << "]\n";
+        json << "  },\n";
+    } else if (const std::string reason = SoftwareBvhQualityNotAppliedReason(options); !reason.empty()) {
+        // No software BVH was built, but hq or hq_optimized was requested: say that it did not apply, and why.
+        json << "  \"software_bvh\": {\n";
+        json << "    \"requested_build_quality\": \""
+             << PathTracer::SoftwareBvhBuildQualityName(PathTracer::SoftwareBvhBuildQualitySetting()) << "\",\n";
+        json << "    \"not_applied\": \"" << JsonEscape(reason) << "\"\n";
+        json << "  },\n";
+    }
     WriteAssetPipelineReportJson(json, resources);
     json << "  \"asset_pipeline_metadata_policy\": \"shared_scene_manifest_available_in_output_metadata_and_pbr_metrics\"\n";
     json << "}\n";
@@ -6998,6 +7107,11 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
             << JsonEscape(output.performance.hardwareRaytracingFallbackReason) << "\",\n";
     outFile << "    \"megakernel_integrate_pipeline\": \""
             << JsonEscape(output.performance.megakernelIntegratePipeline) << "\",\n";
+    outFile << "    \"software_fallback_bvh\": \""
+            << JsonEscape(output.performance.softwareFallbackBvh) << "\",\n";
+    if (!output.performance.embreeInstancing.empty()) {
+        outFile << "    \"embree_instancing\": \"" << JsonEscape(output.performance.embreeInstancing) << "\",\n";
+    }
     outFile << "    \"shader_directory\": \""
             << JsonEscape(PathTracer::ResolvedShaderDirectory()) << "\",\n";
     WriteSssWalkJson(outFile, output);
@@ -9428,6 +9542,12 @@ int main(int argc, const char** argv) {
             PrintUsage(argv[0]);
             return 1;
         }
+        if (options.validateSoftwareBvhSet) {
+            PathTracer::SetSoftwareBvhValidation(options.validateSoftwareBvh);
+        }
+        if (options.softwareBvhQualitySet) {
+            PathTracer::SetSoftwareBvhBuildQuality(options.softwareBvhQuality);
+        }
 
         if (options.backend == HeadlessBackend::Embree) {
 #if !defined(PATH_TRACER_ENABLE_EMBREE)
@@ -9897,6 +10017,11 @@ int main(int argc, const char** argv) {
         } else {
             PrintEmbreeCpuSceneReport(sceneResources);
         }
+        if (const std::string reason = SoftwareBvhQualityNotAppliedReason(options); !reason.empty()) {
+            std::cout << "[SoftwareBVH] build quality "
+                      << PathTracer::SoftwareBvhBuildQualityName(PathTracer::SoftwareBvhBuildQualitySetting())
+                      << " requested, but it does not apply: " << reason << std::endl;
+        }
 
         if (options.backend == HeadlessBackend::Metal) {
             const bool actualHardware =
@@ -10009,6 +10134,7 @@ int main(int argc, const char** argv) {
             if (options.threadsSet) {
                 embreeRenderer->setMaxThreads(options.threads);
             }
+            embreeRenderer->setInstancingShared(options.embreeInstancingShared);
             renderer = std::move(embreeRenderer);
 #else
             std::cerr << "Embree backend is not enabled. Rebuild with PATH_TRACER_ENABLE_EMBREE=ON." << std::endl;
@@ -10468,7 +10594,21 @@ int main(int argc, const char** argv) {
                       << " fireflyClampFactor=" << settings.fireflyClampFactor
                       << " fireflyClampFloor=" << settings.fireflyClampFloor
                       << " fireflyClampMaxContribution=" << settings.fireflyClampMaxContribution
+                      << " throughputClamp=" << (settings.fireflyClampEnabled ? settings.throughputClamp : 0.0f)
                       << std::endl;
+        }
+        // The clamp is a bias: name how often it cut a contribution or a path throughput, summed over every frame of
+        // this run (both backends count the same clamp calls).
+        if (settings.fireflyClampEnabled && output.pbrMetrics.available) {
+            const uint64_t paths = static_cast<uint64_t>(output.width) * static_cast<uint64_t>(output.height) *
+                                   static_cast<uint64_t>(output.samples);
+            std::ostringstream rate;  // a local stream, so std::cout's float format does not change
+            rate << std::fixed << std::setprecision(3)
+                 << (paths > 0 ? 1.0e6 * static_cast<double>(output.pbrMetrics.clampEventCount) /
+                                     static_cast<double>(paths)
+                               : 0.0);
+            std::cout << "[Beauty] fireflyClampEvents=" << output.pbrMetrics.clampEventCount << " paths=" << paths
+                      << " eventsPerMillionPaths=" << rate.str() << std::endl;
         }
 
         const std::vector<float>& beautyLinearRGB = output.linearRGB;

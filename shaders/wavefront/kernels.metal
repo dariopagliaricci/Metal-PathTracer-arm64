@@ -2578,7 +2578,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
     bool subsurfaceExitVertex = false;
     if (material_is_subsurface(material)) {
         float3 pathThroughput = state.throughput.xyz;
-        // The material's normal map shapes only its coat (backlog #47, as in Arnold): where the mapped normal faces the
+        // The material's normal map shapes only its coat (as in Arnold): where the mapped normal faces the
         // view, the coat's lobe choice uses it, and a coat-lobe vertex is shaded at it. The walk's weights
         // and its entry use the unmapped hit.
         float3 coatNormal = shadingNormal;

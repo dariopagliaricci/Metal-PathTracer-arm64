@@ -38,15 +38,14 @@
 
     const uint kMaxAttempts = 4u;
     uint maxAttempts = min(max(uniforms.hardwareExcludeMaxAttempts, 1u), kMaxAttempts);
-    Ray currentRay = ray;
     float currentTMin = tMin;
-    // How far along the ray the origin has moved past rejected hits. The returned t and the reach stay in the
-    // original ray's frame, as Embree's IntersectSceneExcludingShaded keeps them: callers read rec.t as the
-    // distance from the ray they traced (texture footprint, medium segments, shadow distances).
-    float tBase = 0.0f;
+    // After a hit on the excluded triangle the trace resumes just past that hit's t on the same ray, as
+    // trace_scene_hardware does, so no interval behind the triangle is skipped. The returned t and the reach stay in
+    // the traced ray's frame: callers read rec.t as the distance from the ray they traced (texture footprint, medium
+    // segments, shadow distances).
     for (uint attempt = 0u; attempt < maxAttempts; ++attempt) {
-        if (attempt > 0u && !(tMax - tBase > currentTMin)) {
-            return false;  // the re-spawn passed the segment's end
+        if (attempt > 0u && !(tMax > currentTMin)) {
+            return false;  // the resumed trace passed the segment's end
         }
         HitRecord tempRec = make_empty_hit_record();
         device PathtraceStats* attemptStats = (attempt == 0u) ? stats : nullptr;
@@ -62,9 +61,9 @@
                                   nodes,
                                   primitiveIndices,
                                   attemptStats,
-                                  currentRay,
+                                  ray,
                                   currentTMin,
-                                  tMax - tBase,
+                                  tMax,
                                   /*anyHitOnly=*/false,
                                   /*includeTriangles=*/true,
                                   tempRec)) {
@@ -76,26 +75,12 @@
                          tempRec.primitiveIndex == excludePrimitiveIndex);
         if (!excluded) {
             rec = tempRec;
-            rec.t += tBase;
             return true;
         }
 
-        if (is_interface_min_t(uniforms, tMin)) {
-            currentTMin = nextafter(max(tempRec.t, currentTMin), INFINITY);
-            continue;
-        }
-        // Resume kHardwareOcclusionEpsilon past the excluded hit with tMin 0, as trace_scene_hardware does after a
-        // rejected hit. The old resume (t + 5 mm, another 5 mm along the ray, then tMin 5 mm) skipped 15 mm past the
-        // hit, so a grazing bounce ray that re-crosses its own triangle skipped thin geometry the hardware path still
-        // reaches (Zero Day's light towers: SW/HW 0.957 on their tiles).
-        float3 dirStep = float3(0.0f, 0.0f, 1.0f);
-        const float dirLenSq = dot(currentRay.direction, currentRay.direction);
-        if (all(isfinite(currentRay.direction)) && dirLenSq > 1.0e-12f) {
-            dirStep = currentRay.direction * rsqrt(dirLenSq);
-        }
-        currentRay.origin = ray_at(currentRay, tempRec.t) + dirStep * kHardwareOcclusionEpsilon;
-        currentTMin = 0.0f;
-        tBase += tempRec.t + kHardwareOcclusionEpsilon * rsqrt(max(dirLenSq, 1.0e-12f));
+        // The old rule re-spawned the ray kHardwareOcclusionEpsilon (5 mm) past the excluded hit, which skipped any
+        // geometry in those 5 mm.
+        currentTMin = nextafter(max(tempRec.t, currentTMin), INFINITY);
     }
 
     return false;

@@ -74,7 +74,7 @@ inline uint radiance_cache_domain_key(constant PathtraceUniforms& uniforms,
                                       const uint materialType,
                                       const uint lobeType) {
     const float invCell = 1.0f / max(uniforms.radianceCacheCellSize, 1.0e-4f);
-    const int3 cell = int3(floor(position * invCell));
+    const int3 cell = cell_coordinate_floor(position * invCell);
     const uint hx = as_type<uint>(cell.x) * 73856093u;
     const uint hy = as_type<uint>(cell.y) * 19349663u;
     const uint hz = as_type<uint>(cell.z) * 83492791u;

@@ -345,6 +345,8 @@ private:
     uint32_t m_nextDenoiseAttemptFrame = 0;
     uint32_t m_denoiseFailureStreak = 0;
     bool m_hasDenoisedOutput = false;
+    // Counts history resets. A worker denoise started under another value is stale and is not shown.
+    uint64_t m_denoiseGeneration = 0;
     WavefrontResources m_wavefront{};
     RestirStateResources m_restirState{};
     MlBackendResources m_mlState{};
@@ -471,6 +473,15 @@ private:
                          Accumulation& accumulation,
                          const RenderSettings& settings,
                          uint32_t frameIndex);
+
+    /// The window's OIDN path: OIDN runs on the denoiser's worker thread (DenoiserContext::enableAsync).
+    void encodeDenoisingAsync(MTLCommandBufferHandle commandBuffer,
+                              Accumulation& accumulation,
+                              const RenderSettings& settings,
+                              uint32_t frameIndex);
+
+    /// Defers OIDN while Metal residency is near the recommended working set. True when this frame must not denoise.
+    bool deferDenoiseForMemoryPressure(uint32_t frameIndex, uint32_t frequency);
 
     void encodeSvgfDenoising(MTLCommandBufferHandle commandBuffer,
                              Accumulation& accumulation,

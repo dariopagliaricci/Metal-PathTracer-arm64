@@ -394,6 +394,11 @@ struct HeadlessRenderOutput {
         bool hardwareRaytracingFallbackActive = false;
         std::string hardwareRaytracingFallbackReason;
         std::string megakernelIntegratePipeline;
+        // A hardware run's software BVH beside the hardware structures: "built (<reason>)", "skipped (<reason>)" or
+        // "failed (<reason>)"; empty in software mode.
+        std::string softwareFallbackBvh;
+        // Embree only: --embreeInstancing's outcome, "off", "applied (...)" or "not applied (...)"; empty on Metal.
+        std::string embreeInstancing;
         // Random-walk subsurface over the whole render: walks, exits, absorbed, open mesh, step limit.
         uint64_t sssWalkStats[5] = {};
         // The same counts per material that walked, with the material's name and the render's step limit.

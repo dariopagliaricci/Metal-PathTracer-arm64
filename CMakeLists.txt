@@ -95,6 +95,33 @@ if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
     add_test(NAME shared_closures COMMAND SharedClosuresTest)
 endif()
 
+# Software BVH tree validation (include/renderer/SoftwareBlasPacking.h): a valid TinyBVH tree passes and deliberately
+# broken trees (truncated primitive index list, bad index, dropped child, too deep) fail with the node named.
+if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
+    add_executable(SoftwareBlasValidationTest
+        src/headless/SoftwareBlasValidationTest.cpp
+    )
+    target_include_directories(SoftwareBlasValidationTest PRIVATE include)
+    target_include_directories(SoftwareBlasValidationTest SYSTEM PRIVATE external/tinybvh)
+    add_test(NAME software_blas_validation COMMAND SoftwareBlasValidationTest)
+endif()
+
+# Embree cell indices (include/headless/EmbreeWorldCell.h) and the texture lookups' float-to-int conversions
+# (include/headless/EmbreeFloatToInt.h): in-range values equal the plain casts; far-out values and infinities clamp to
+# +-2^29, and a NaN gives 0. Built with the float-cast and signed-overflow sanitizers and no recovery, so an
+# overflowing cast, addition or subtraction stops the test.
+if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
+    foreach(_test EmbreeWorldCellTest EmbreeFloatToIntTest)
+        add_executable(${_test} src/headless/${_test}.cpp)
+        target_include_directories(${_test} PRIVATE include)
+        target_compile_options(${_test} PRIVATE
+            -fsanitize=float-cast-overflow,signed-integer-overflow -fno-sanitize-recover=all)
+        target_link_options(${_test} PRIVATE -fsanitize=float-cast-overflow,signed-integer-overflow)
+    endforeach()
+    add_test(NAME embree_world_cell COMMAND EmbreeWorldCellTest)
+    add_test(NAME embree_float_to_int COMMAND EmbreeFloatToIntTest)
+endif()
+
 # Host-side checks for hero-wavelength spectral mode: white balance, wavelength rotation, collapse expectation.
 if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY
    AND EXISTS "${CMAKE_SOURCE_DIR}/tests/tools/test_spectral_hero_wavelength.cpp")

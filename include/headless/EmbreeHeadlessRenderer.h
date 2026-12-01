@@ -5,6 +5,8 @@
 class EmbreeHeadlessRenderer : public IHeadlessRenderer {
 public:
     void setMaxThreads(uint32_t maxThreads);
+    // --embreeInstancing=shared: trace meshes that share their arrays as instances (BuildEmbreeScene). Default off.
+    void setInstancingShared(bool shared);
     bool render(const HeadlessScene& scene,
                 const HeadlessCamera& camera,
                 const PathTracer::RenderSettings& settings,
@@ -17,4 +19,5 @@ public:
 
 private:
     uint32_t maxThreads_ = 0;
+    bool instancingShared_ = false;
 };

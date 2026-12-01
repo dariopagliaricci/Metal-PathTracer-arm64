@@ -2747,6 +2747,12 @@ bool SceneManager::parseMaterial(const std::unordered_map<std::string, std::stri
     if (isPlastic && !iorExplicit) {
         ior = coatIorValue;
     }
+    // The plastic closure's coat-albedo table (shaders/shared/plastic_coat_albedo.h) covers coat IOR 1 to 3; above
+    // it the diffuse layering takes the IOR 3 value. A coated SSS material's dense limit is a plastic with coatIOR.
+    if (const float layerIor = isPlastic ? ior : coatIorValue; (isPlastic || isSubsurface) && layerIor > 3.0f) {
+        NSLog(@"[Material] warning: %s coat IOR %.3f is above 3; its plastic layering uses the coat albedo at IOR 3",
+              materialName.empty() ? "(unnamed)" : materialName.c_str(), layerIor);
+    }
 
     if (isCarPaint && !iorExplicit) {
         ior = 1.5f;
@@ -4216,10 +4222,12 @@ bool SceneManager::parseMesh(const std::unordered_map<std::string, std::string>&
         return false;
     }
 
-    resources.addMesh(meshData->vertices.data(),
-                      vertexCount,
-                      meshData->indices.data(),
-                      indexCount,
+    // Every mesh line that names the same file shares the cached arrays instead of copying them: the aliasing
+    // pointers keep the cached LoadedMeshData alive, and SceneResources never writes through them.
+    std::shared_ptr<const std::vector<SceneResources::MeshVertex>> sharedVertices(meshData, &meshData->vertices);
+    std::shared_ptr<const std::vector<uint32_t>> sharedIndices(meshData, &meshData->indices);
+    resources.addMesh(std::move(sharedVertices),
+                      std::move(sharedIndices),
                       localToWorld,
                       localToWorld,
                       materialIndex,

@@ -1,7 +1,14 @@
 #import "renderer/DenoiserContext.h"
 
-#include <sstream>
+#include <pthread.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
+#include <sstream>
+#include <thread>
 #include <vector>
 
 #ifndef PATH_TRACER_ENABLE_OIDN
@@ -259,6 +266,470 @@ namespace {
 
         return true;
     }
+}
+
+// Worker-thread denoise for the window (enableAsync). The window thread encodes copies of the inputs into its frame
+// command buffer (beginAsync). Once that command buffer completes, pollAsync hands the job to the worker, which runs
+// OIDN on its own Metal device (the window's default) or on the CPU device, into one of two shared output buffers.
+// A later frame takes the result (pollAsync) and encodes its copy into the denoised texture (encodeAsyncOutput).
+// The two output buffers alternate, and a job starts only when the last copy out of its buffer has completed, so the
+// worker never writes a buffer the GPU reads.
+struct DenoiserContext::AsyncState {
+    enum class Phase { Idle, WaitingForInputs, Queued, Running, Done };
+
+    mutable std::mutex mutex;
+    std::condition_variable cv;
+    std::thread worker;
+    bool stop = false;
+    std::atomic<bool> cancel{false};
+    Phase phase = Phase::Idle;
+
+    // The job. The window thread sets it in beginAsync; the worker reads it while Queued or Running.
+    id<MTLCommandBuffer> inputCopyCommandBuffer = nil;
+    uint64_t generation = 0;
+    uint32_t frameIndex = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool hasAlbedo = false;
+    bool hasNormal = false;
+    FilterType filterType = FilterType::RT;
+    uint32_t slot = 0;
+    uint32_t nextSlot = 0;
+
+    id<MTLBuffer> colorInput = nil;
+    id<MTLBuffer> albedoInput = nil;
+    id<MTLBuffer> normalInput = nil;
+    size_t colorInputBytes = 0;
+    size_t albedoInputBytes = 0;
+    size_t normalInputBytes = 0;
+    id<MTLBuffer> output[2] = {nil, nil};
+    size_t outputBytes[2] = {0, 0};
+    // The last command buffer that copied output[i] into the denoised texture.
+    id<MTLCommandBuffer> outputReader[2] = {nil, nil};
+
+    AsyncResult result;
+
+    // The worker's OIDN device: a Metal device it owns, on its own command queue, or the context's CPU device
+    // (borrowed). Set by enableAsync and constant after it. Only the worker uses the filter, except while it is idle
+    // under the mutex (releaseMetalStagingBuffers) and after it is joined (stopAsyncWorker).
+    OIDNDevice device = nullptr;
+    bool ownsDevice = false;
+    bool metal = false;
+    id<MTLCommandQueue> metalQueue = nil;
+    std::string deviceNote;
+    OIDNFilter filter = nullptr;
+    FilterType deviceFilterType = FilterType::RT;
+};
+
+namespace {
+    bool AsyncProgressMonitor(void* userPtr, double) {
+        const auto* cancel = static_cast<const std::atomic<bool>*>(userPtr);
+        return !cancel->load(std::memory_order_relaxed);
+    }
+
+    bool AsyncInputUsable(MTLTextureHandle texture, MTLTextureHandle color) {
+        return texture && texture.pixelFormat == MTLPixelFormatRGBA32Float && texture.width == color.width &&
+               texture.height == color.height;
+    }
+}  // namespace
+
+bool DenoiserContext::enableAsync(AsyncDevice preferredDevice) {
+    if (!isReady()) {
+        return false;
+    }
+    if (m_async) {
+        return true;
+    }
+    auto state = std::make_unique<AsyncState>();
+    if (preferredDevice == AsyncDevice::Metal) {
+        id<MTLDevice> metalDevice = m_metalDevice;
+        if (!metalDevice || !oidnIsMetalDeviceSupported(metalDevice)) {
+            state->deviceNote = "OIDN does not support this Metal device";
+        } else if (id<MTLCommandQueue> queue = [metalDevice newCommandQueue]) {
+            queue.label = @"OIDN Metal Denoise";
+            MTLCommandQueue_id queues[1] = {queue};
+            OIDNDevice device = oidnNewMetalDevice(queues, 1);
+            const char* errorMsg = nullptr;
+            if (device) {
+                oidnCommitDevice(device);
+                if (oidnGetDeviceError(device, &errorMsg) != OIDN_ERROR_NONE) {
+                    state->deviceNote = std::string("OIDN Metal device setup failed: ") + (errorMsg ? errorMsg : "");
+                    oidnReleaseDevice(device);
+                    device = nullptr;
+                }
+            } else {
+                oidnGetDeviceError(nullptr, &errorMsg);
+                state->deviceNote = std::string("oidnNewMetalDevice failed: ") + (errorMsg ? errorMsg : "");
+            }
+            if (device) {
+                state->device = device;
+                state->ownsDevice = true;
+                state->metal = true;
+                state->metalQueue = queue;
+            }
+        } else {
+            state->deviceNote = "Failed to create a command queue for the OIDN Metal device";
+        }
+    }
+    if (!state->device) {
+        state->device = (OIDNDevice)m_device;
+        state->ownsDevice = false;
+        state->metal = false;
+    }
+    m_async = std::move(state);
+    m_async->worker = std::thread([this] { asyncWorkerMain(); });
+    return true;
+}
+
+bool DenoiserContext::asyncUsesMetal() const {
+    return m_async && m_async->metal;
+}
+
+std::string DenoiserContext::asyncDeviceNote() const {
+    return m_async ? m_async->deviceNote : std::string();
+}
+
+bool DenoiserContext::asyncIdle() const {
+    if (!m_async) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(m_async->mutex);
+    return m_async->phase == AsyncState::Phase::Idle;
+}
+
+bool DenoiserContext::beginAsync(MTLCommandBufferHandle commandBuffer,
+                                 MTLTextureHandle colorInput,
+                                 MTLTextureHandle albedoInput,
+                                 MTLTextureHandle normalInput,
+                                 FilterType filterType,
+                                 uint64_t generation,
+                                 uint32_t frameIndex) {
+    if (!m_async || !isReady()) {
+        m_lastError = "Worker denoise is not enabled";
+        return false;
+    }
+    if (!commandBuffer || !colorInput) {
+        m_lastError = "Invalid command buffer or color texture";
+        return false;
+    }
+    if (colorInput.pixelFormat != MTLPixelFormatRGBA32Float) {
+        m_lastError = "Worker denoise needs an RGBA32Float color texture";
+        return false;
+    }
+    if (albedoInput && !AsyncInputUsable(albedoInput, colorInput)) {
+        NSLog(@"[OIDN] Warning: Albedo texture does not match the color texture; ignoring albedo AOV");
+        albedoInput = nil;
+    }
+    if (normalInput && !AsyncInputUsable(normalInput, colorInput)) {
+        NSLog(@"[OIDN] Warning: Normal texture does not match the color texture; ignoring normal AOV");
+        normalInput = nil;
+    }
+
+    AsyncState& s = *m_async;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase != AsyncState::Phase::Idle) {
+        m_lastError = "A worker denoise is already in flight";
+        return false;
+    }
+
+    const size_t width = colorInput.width;
+    const size_t height = colorInput.height;
+    const size_t bytesPerRow = width * 16u;
+    const size_t bytes = bytesPerRow * height;
+    const uint32_t slot = s.nextSlot;
+    id<MTLDevice> device = colorInput.device;
+    if (!ensureStagingBuffer(device, s.colorInput, s.colorInputBytes, bytes, "worker color input", m_lastError) ||
+        (albedoInput &&
+         !ensureStagingBuffer(device, s.albedoInput, s.albedoInputBytes, bytes, "worker albedo input", m_lastError)) ||
+        (normalInput &&
+         !ensureStagingBuffer(device, s.normalInput, s.normalInputBytes, bytes, "worker normal input", m_lastError)) ||
+        !ensureStagingBuffer(device, s.output[slot], s.outputBytes[slot], bytes, "worker output", m_lastError)) {
+        return false;
+    }
+
+    id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+    if (!blit) {
+        m_lastError = "Failed to create blit encoder for the worker denoise inputs";
+        return false;
+    }
+    blit.label = @"OIDN Worker Input Copy";
+    const MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    const MTLSize size = MTLSizeMake(width, height, 1);
+    auto copyInput = [&](MTLTextureHandle texture, id<MTLBuffer> buffer) {
+        [blit copyFromTexture:texture
+                     sourceSlice:0
+                     sourceLevel:0
+                    sourceOrigin:origin
+                      sourceSize:size
+                        toBuffer:buffer
+               destinationOffset:0
+          destinationBytesPerRow:bytesPerRow
+        destinationBytesPerImage:bytes];
+    };
+    copyInput(colorInput, s.colorInput);
+    if (albedoInput) {
+        copyInput(albedoInput, s.albedoInput);
+    }
+    if (normalInput) {
+        copyInput(normalInput, s.normalInput);
+    }
+    [blit endEncoding];
+
+    s.inputCopyCommandBuffer = commandBuffer;
+    s.generation = generation;
+    s.frameIndex = frameIndex;
+    s.width = static_cast<uint32_t>(width);
+    s.height = static_cast<uint32_t>(height);
+    s.hasAlbedo = albedoInput != nil;
+    s.hasNormal = normalInput != nil;
+    s.filterType = filterType;
+    s.slot = slot;
+    s.nextSlot = slot ^ 1u;
+    s.cancel.store(false, std::memory_order_relaxed);
+    s.phase = AsyncState::Phase::WaitingForInputs;
+    return true;
+}
+
+bool DenoiserContext::pollAsync(AsyncResult& outResult) {
+    if (!m_async) {
+        return false;
+    }
+    AsyncState& s = *m_async;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase == AsyncState::Phase::WaitingForInputs) {
+        const MTLCommandBufferStatus status = s.inputCopyCommandBuffer.status;
+        if (status == MTLCommandBufferStatusError) {
+            s.inputCopyCommandBuffer = nil;
+            s.phase = AsyncState::Phase::Idle;
+            outResult = AsyncResult{};
+            outResult.error = "The command buffer that copies the denoise inputs failed";
+            outResult.generation = s.generation;
+            outResult.frameIndex = s.frameIndex;
+            return true;
+        }
+        id<MTLCommandBuffer> reader = s.outputReader[s.slot];
+        if (status == MTLCommandBufferStatusCompleted &&
+            (!reader || reader.status >= MTLCommandBufferStatusCompleted)) {
+            s.inputCopyCommandBuffer = nil;
+            s.outputReader[s.slot] = nil;
+            s.phase = AsyncState::Phase::Queued;
+            s.cv.notify_all();
+        }
+        return false;
+    }
+    if (s.phase == AsyncState::Phase::Done) {
+        outResult = s.result;
+        s.result = AsyncResult{};
+        s.phase = AsyncState::Phase::Idle;
+        return true;
+    }
+    return false;
+}
+
+bool DenoiserContext::encodeAsyncOutput(MTLCommandBufferHandle commandBuffer,
+                                        const AsyncResult& result,
+                                        MTLTextureHandle colorOutput) {
+    if (!m_async || !commandBuffer || !colorOutput || !result.ok) {
+        return false;
+    }
+    if (colorOutput.pixelFormat != MTLPixelFormatRGBA32Float || colorOutput.width != result.width ||
+        colorOutput.height != result.height || result.slot > 1u) {
+        return false;
+    }
+    AsyncState& s = *m_async;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    id<MTLBuffer> buffer = s.output[result.slot];
+    const size_t bytesPerRow = static_cast<size_t>(result.width) * 16u;
+    if (!buffer || buffer.length < bytesPerRow * result.height) {
+        return false;
+    }
+    id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+    if (!blit) {
+        return false;
+    }
+    blit.label = @"OIDN Worker Output Copy";
+    [blit copyFromBuffer:buffer
+               sourceOffset:0
+          sourceBytesPerRow:bytesPerRow
+        sourceBytesPerImage:bytesPerRow * result.height
+                 sourceSize:MTLSizeMake(result.width, result.height, 1)
+                  toTexture:colorOutput
+           destinationSlice:0
+           destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    s.outputReader[result.slot] = commandBuffer;
+    return true;
+}
+
+void DenoiserContext::cancelAsync(bool wait) {
+    if (!m_async) {
+        return;
+    }
+    AsyncState& s = *m_async;
+    std::unique_lock<std::mutex> lock(s.mutex);
+    if (s.phase == AsyncState::Phase::WaitingForInputs) {
+        s.inputCopyCommandBuffer = nil;
+        s.phase = AsyncState::Phase::Idle;
+    } else if (s.phase == AsyncState::Phase::Queued || s.phase == AsyncState::Phase::Running) {
+        s.cancel.store(true, std::memory_order_relaxed);
+    }
+    if (!wait) {
+        return;
+    }
+    s.cv.wait(lock, [&s] {
+        return s.phase != AsyncState::Phase::Queued && s.phase != AsyncState::Phase::Running;
+    });
+    if (s.phase == AsyncState::Phase::Done) {
+        s.result = AsyncResult{};
+        s.phase = AsyncState::Phase::Idle;
+    }
+}
+
+void DenoiserContext::asyncWorkerMain() {
+    pthread_setname_np("PathTracer OIDN worker");
+    AsyncState& s = *m_async;
+    std::unique_lock<std::mutex> lock(s.mutex);
+    for (;;) {
+        s.cv.wait(lock, [&s] { return s.stop || s.phase == AsyncState::Phase::Queued; });
+        if (s.stop) {
+            return;
+        }
+        s.phase = AsyncState::Phase::Running;
+        AsyncResult result;
+        result.generation = s.generation;
+        result.frameIndex = s.frameIndex;
+        result.width = s.width;
+        result.height = s.height;
+        result.slot = s.slot;
+        const FilterType filterType = s.filterType;
+        id<MTLBuffer> colorBuffer = s.colorInput;
+        id<MTLBuffer> albedoBuffer = s.hasAlbedo ? s.albedoInput : nil;
+        id<MTLBuffer> normalBuffer = s.hasNormal ? s.normalInput : nil;
+        id<MTLBuffer> outputBuffer = s.output[s.slot];
+        float* color = static_cast<float*>([colorBuffer contents]);
+        float* albedo = albedoBuffer ? static_cast<float*>([albedoBuffer contents]) : nullptr;
+        float* normal = normalBuffer ? static_cast<float*>([normalBuffer contents]) : nullptr;
+        float* output = static_cast<float*>([outputBuffer contents]);
+        lock.unlock();
+
+        // The same filter settings and inputs as denoise(). On the CPU device a result matches denoise()'s output
+        // for the same inputs; the Metal device's output differs slightly.
+        const auto start = std::chrono::steady_clock::now();
+        const size_t width = result.width;
+        const size_t height = result.height;
+        const size_t pixelCount = width * height;
+        const size_t pixelStride = sizeof(float) * 4u;
+        const size_t rowStride = pixelStride * width;
+        bool ok = true;
+        if (!s.filter || s.deviceFilterType != filterType) {
+            if (s.filter) {
+                oidnReleaseFilter(s.filter);
+            }
+            s.filter = oidnNewFilter(s.device, filterType == FilterType::RTLightmap ? "RTLightmap" : "RT");
+            s.deviceFilterType = filterType;
+            if (!s.filter) {
+                result.error = "Failed to create the worker's OIDN filter";
+                ok = false;
+            }
+        }
+        // Metal: OIDN buffers that share the MTLBuffers. The filter keeps them until the next job replaces them.
+        OIDNBuffer sharedBuffers[4] = {nullptr, nullptr, nullptr, nullptr};
+        if (ok) {
+            OIDNDevice device = s.device;
+            OIDNFilter filter = s.filter;
+            if (normal) {
+                for (size_t i = 0; i < pixelCount; ++i) {
+                    float* n = normal + i * 4u;
+                    n[0] = n[0] * 2.0f - 1.0f;
+                    n[1] = n[1] * 2.0f - 1.0f;
+                    n[2] = n[2] * 2.0f - 1.0f;
+                }
+            }
+            auto setImage = [&](const char* name, id<MTLBuffer> buffer, float* data, int index) {
+                if (!data) {
+                    oidnUnsetFilterImage(filter, name);
+                } else if (s.metal) {
+                    sharedBuffers[index] = oidnNewSharedBufferFromMetal(device, buffer);
+                    oidnSetFilterImage(filter, name, sharedBuffers[index], OIDN_FORMAT_FLOAT3, width, height, 0,
+                                       pixelStride, rowStride);
+                } else {
+                    oidnSetSharedFilterImage(filter, name, data, OIDN_FORMAT_FLOAT3, width, height, 0, pixelStride,
+                                             rowStride);
+                }
+            };
+            setImage("color", colorBuffer, color, 0);
+            setImage("albedo", albedoBuffer, albedo, 1);
+            setImage("normal", normalBuffer, normal, 2);
+            setImage("output", outputBuffer, output, 3);
+            oidnSetFilterBool(filter, "hdr", true);
+            oidnSetFilterBool(filter, "srgb", false);
+            oidnSetFilterBool(filter, "cleanAux", albedo != nullptr || normal != nullptr);
+            oidnSetFilterProgressMonitorFunction(filter, AsyncProgressMonitor, &s.cancel);
+            oidnCommitFilter(filter);
+            const char* errorMsg = nullptr;
+            OIDNError error = oidnGetDeviceError(device, &errorMsg);
+            if (error == OIDN_ERROR_NONE) {
+                oidnExecuteFilter(filter);
+                error = oidnGetDeviceError(device, &errorMsg);
+            }
+            oidnSetFilterProgressMonitorFunction(filter, nullptr, nullptr);
+            for (OIDNBuffer buffer : sharedBuffers) {
+                if (buffer) {
+                    oidnReleaseBuffer(buffer);
+                }
+            }
+            if (error == OIDN_ERROR_CANCELLED) {
+                result.cancelled = true;
+                ok = false;
+            } else if (error != OIDN_ERROR_NONE) {
+                result.error = std::string("OIDN filter failed");
+                if (errorMsg) {
+                    result.error += std::string(": ") + errorMsg;
+                }
+                ok = false;
+            }
+        }
+        if (ok) {
+            for (size_t i = 0; i < pixelCount; ++i) {
+                output[i * 4u + 3u] = color[i * 4u + 3u];
+            }
+        }
+        result.ok = ok;
+        result.cancelled = result.cancelled || s.cancel.load(std::memory_order_relaxed);
+        result.executeMs =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+
+        lock.lock();
+        s.result = std::move(result);
+        s.phase = AsyncState::Phase::Done;
+        s.cv.notify_all();
+    }
+}
+
+void DenoiserContext::stopAsyncWorker() {
+    if (!m_async) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_async->mutex);
+        m_async->stop = true;
+        m_async->cancel.store(true, std::memory_order_relaxed);
+    }
+    m_async->cv.notify_all();
+    if (m_async->worker.joinable()) {
+        m_async->worker.join();
+    }
+    if (m_async->filter) {
+        oidnReleaseFilter(m_async->filter);
+        m_async->filter = nullptr;
+    }
+    if (m_async->ownsDevice && m_async->device) {
+        oidnReleaseDevice(m_async->device);
+    }
+    m_async->device = nullptr;
+    m_async->metalQueue = nil;
+    m_async.reset();
 }
 
 DenoiserContext::DenoiserContext()
@@ -758,6 +1229,7 @@ bool DenoiserContext::denoiseLinearBuffers(const float* colorInputRGB,
 }
 
 void DenoiserContext::shutdown() {
+    stopAsyncWorker();
     if (m_filter) {
         oidnReleaseFilter((OIDNFilter)m_filter);
         m_filter = nullptr;
@@ -781,6 +1253,39 @@ void DenoiserContext::shutdown() {
 }
 
 void DenoiserContext::releaseMetalStagingBuffers() {
+    if (m_async) {
+        // Cancel and wait for the worker, then drop the buffers, in one critical section, so no job starts between.
+        AsyncState& s = *m_async;
+        std::unique_lock<std::mutex> lock(s.mutex);
+        if (s.phase == AsyncState::Phase::WaitingForInputs) {
+            s.inputCopyCommandBuffer = nil;
+            s.phase = AsyncState::Phase::Idle;
+        } else if (s.phase == AsyncState::Phase::Queued || s.phase == AsyncState::Phase::Running) {
+            s.cancel.store(true, std::memory_order_relaxed);
+        }
+        s.cv.wait(lock, [&s] {
+            return s.phase != AsyncState::Phase::Queued && s.phase != AsyncState::Phase::Running;
+        });
+        s.result = AsyncResult{};
+        s.phase = AsyncState::Phase::Idle;
+        if (s.metal && s.filter) {
+            // The worker is idle and cannot start a job while this thread holds the mutex.
+            for (const char* name : {"color", "albedo", "normal", "output"}) {
+                oidnUnsetFilterImage(s.filter, name);
+            }
+        }
+        m_async->colorInput = nil;
+        m_async->albedoInput = nil;
+        m_async->normalInput = nil;
+        m_async->colorInputBytes = 0;
+        m_async->albedoInputBytes = 0;
+        m_async->normalInputBytes = 0;
+        for (uint32_t i = 0; i < 2u; ++i) {
+            m_async->output[i] = nil;
+            m_async->outputBytes[i] = 0;
+            m_async->outputReader[i] = nil;
+        }
+    }
     m_colorReadbackBuffer = nullptr;
     m_albedoReadbackBuffer = nullptr;
     m_normalReadbackBuffer = nullptr;
@@ -794,6 +1299,8 @@ void DenoiserContext::releaseMetalStagingBuffers() {
 }  // namespace PathTracer
 #else
 namespace PathTracer {
+
+struct DenoiserContext::AsyncState {};
 
 DenoiserContext::DenoiserContext()
     : m_device(nullptr),
@@ -880,6 +1387,49 @@ void DenoiserContext::releaseMetalStagingBuffers() {
     m_normalReadbackBufferBytes = 0;
     m_writebackBufferBytes = 0;
 }
+
+
+
+bool DenoiserContext::enableAsync(AsyncDevice) {
+    return false;
+}
+
+bool DenoiserContext::asyncUsesMetal() const {
+    return false;
+}
+
+std::string DenoiserContext::asyncDeviceNote() const {
+    return std::string();
+}
+
+bool DenoiserContext::asyncIdle() const {
+    return true;
+}
+
+bool DenoiserContext::beginAsync(MTLCommandBufferHandle,
+                                 MTLTextureHandle,
+                                 MTLTextureHandle,
+                                 MTLTextureHandle,
+                                 FilterType,
+                                 uint64_t,
+                                 uint32_t) {
+    m_lastError = "OIDN support is disabled in this build";
+    return false;
+}
+
+bool DenoiserContext::pollAsync(AsyncResult&) {
+    return false;
+}
+
+bool DenoiserContext::encodeAsyncOutput(MTLCommandBufferHandle, const AsyncResult&, MTLTextureHandle) {
+    return false;
+}
+
+void DenoiserContext::cancelAsync(bool) {}
+
+void DenoiserContext::asyncWorkerMain() {}
+
+void DenoiserContext::stopAsyncWorker() {}
 
 }  // namespace PathTracer
 #endif

@@ -8,7 +8,9 @@
 // against itself: a formula that changed eval and sample alike would pass. Metal-vs-C++ agreement is EP8b's test.
 #include "shared/cpp_prelude.h"
 #include "shared/source_closures.h"
+#include "shared/plastic_coat_albedo.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -165,6 +167,56 @@ int main() {
         ok = ok && front.typeEta.y == 1.5f && std::fabs(back.typeEta.y - 1.0f / 1.5f) < 1.0e-7f;
         failures += ok ? 0 : 1;
         std::printf("%-28s %s\n", "thin sheet, regularize", ok ? "ok" : "FAIL");
+    }
+    // The plastic coat-albedo table (shared/plastic_coat_albedo.h) against an independent 128 x 128 stratified VNDF
+    // estimate of the coat lobe's directional albedo, E = E_vndf[F(wo.h) G1(wi)] (separable-Smith GGX, alpha =
+    // max(r^2, 1e-4), exact dielectric Fresnel). Off-node points; the header states 0.003 for roughness >= 0.1.
+    {
+        auto lambda = [](float alpha, float c) {
+            c = std::fabs(c);
+            const float s = std::sqrt(std::fmax(0.0f, 1.0f - c * c));
+            if (c <= 0.0f || s == 0.0f) return 0.0f;
+            const float a = alpha * s / c;
+            return (-1.0f + std::sqrt(1.0f + a * a)) * 0.5f;
+        };
+        auto albedo = [&](float mu, float roughness, float ior) {
+            mu = std::fmax(mu, 1.0e-4f);
+            const float alpha = std::fmax(std::fmax(roughness, 1.0e-3f) * std::fmax(roughness, 1.0e-3f), 1.0e-4f);
+            const float3 v = simd_make_float3(std::sqrt(std::fmax(0.0f, 1.0f - mu * mu)), 0.0f, mu);
+            const float3 vh = simd::normalize(simd_make_float3(alpha * v.x, 0.0f, v.z));
+            const float3 t1 = vh.x > 0.0f ? simd_make_float3(0.0f, 1.0f, 0.0f) : simd_make_float3(1.0f, 0.0f, 0.0f);
+            const float3 t2 = simd::cross(vh, t1);
+            const float sh = 0.5f * (1.0f + vh.z);
+            const int n = 128;
+            double sum = 0.0;
+            for (int i = 0; i < n; ++i) {
+                for (int j = 0; j < n; ++j) {
+                    const float u1 = (float(i) + 0.5f) / float(n), u2 = (float(j) + 0.5f) / float(n);
+                    const float r = std::sqrt(u1), phi = 2.0f * pt_shared::kPi * u2;
+                    const float p1 = r * std::cos(phi);
+                    const float p2 = (1.0f - sh) * std::sqrt(std::fmax(0.0f, 1.0f - p1 * p1)) + sh * r * std::sin(phi);
+                    const float p3 = std::sqrt(std::fmax(0.0f, 1.0f - p1 * p1 - p2 * p2));
+                    const float3 nh = p1 * t1 + p2 * t2 + p3 * vh;
+                    const float3 h = simd::normalize(simd_make_float3(alpha * nh.x, alpha * nh.y, std::fmax(nh.z, 0.0f)));
+                    const float d = simd::dot(v, h), cosI = 2.0f * d * h.z - v.z;
+                    if (cosI > 0.0f && d > 0.0f) {
+                        float cosT;
+                        sum += pt_shared::fresnel_dielectric_exact(d, 1.0f, ior, cosT) / (1.0f + lambda(alpha, cosI));
+                    }
+                }
+            }
+            return float(sum / double(n * n));
+        };
+        const float points[][3] = {{0.9f, 0.32f, 1.4f},  {0.3f, 0.32f, 1.4f},  {0.05f, 0.32f, 1.4f}, {0.02f, 0.32f, 1.4f},
+                                   {0.7f, 0.1f, 1.5f},   {0.15f, 0.1f, 1.5f},  {0.5f, 0.55f, 1.52f}, {0.08f, 0.8f, 1.25f},
+                                   {0.6f, 0.2f, 1.7f},   {0.25f, 0.45f, 2.2f}, {0.03f, 0.15f, 1.33f}, {1.0f, 1.0f, 1.5f}};
+        float worst = 0.0f;
+        for (const auto& q : points) {
+            worst = std::fmax(worst, std::fabs(pt_shared::plastic_coat_albedo(q[0], q[1], q[2]) - albedo(q[0], q[1], q[2])));
+        }
+        const bool ok = worst < 0.003f && pt_shared::plastic_coat_albedo(0.5f, 0.3f, 1.0f) == 0.0f;
+        failures += ok ? 0 : 1;
+        std::printf("%-28s worst abs %.5f %s\n", "plastic coat albedo table", worst, ok ? "ok" : "FAIL");
     }
     std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;

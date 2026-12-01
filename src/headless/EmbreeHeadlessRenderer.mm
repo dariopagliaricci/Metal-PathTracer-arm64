@@ -26,6 +26,8 @@
 #include <mach/mach.h>
 
 #include "headless/EmbreeHeadlessRenderer.h"
+#include "headless/EmbreeFloatToInt.h"
+#include "headless/EmbreeWorldCell.h"
 #include "renderer/EnvImportanceSampler.h"
 #include "MetalShaderTypes.h"
 #include "shared/MipChain.h"
@@ -33,6 +35,8 @@
 // live in namespace pt_shared.
 #include "shared/cpp_prelude.h"
 #include "shared/source_closures.h"
+// The plastic coat lobe's directional albedo table, shared with Metal's plastic_closure_eval.
+#include "shared/plastic_coat_albedo.h"
 #include "renderer/RadianceCacheTraining.h"
 #include "renderer/SpectralSensor.h"
 #include <simd/simd.h>
@@ -184,6 +188,10 @@ struct GeometryData {
     simd::float3x3 normalMatrix = matrix_identity_float3x3;
     simd::float4x4 localToWorld = matrix_identity_float4x4;
     float transformDetSign = 1.0f;
+    // A mesh traced as an instance of an object-space scene (--embreeInstancing=shared). It keeps no world positions
+    // (`positions` is null): MeshWorldPosition transforms its vertices at a hit, and IntersectScene takes the hit's
+    // object-space Ng to world space.
+    bool instanced = false;
 };
 
 struct HitInfo {
@@ -809,8 +817,8 @@ simd::float3 SampleEnvironmentData(const std::vector<float>& rgba,
     v = std::clamp(v, 0.0f, 0.99999994f);
     float fx = u * static_cast<float>(width) - 0.5f;
     float fy = v * static_cast<float>(height) - 0.5f;
-    int x0 = static_cast<int>(std::floor(fx));
-    int y0 = static_cast<int>(std::floor(fy));
+    int x0 = PathTracer::EmbreeFloorToInt(fx);
+    int y0 = PathTracer::EmbreeFloorToInt(fy);
     int x1 = x0 + 1;
     int y1 = y0 + 1;
     float tx = fx - static_cast<float>(x0);
@@ -957,16 +965,16 @@ simd::float4 SampleCpuTextureData(const CpuTexture& texture, const CpuTexture::M
     float v = ApplyWrapMode(uv.y, samplerDesc.wrapT);
     if (CpuTextureSampleNearest(samplerDesc, magnified)) {
         // The texel that contains the wrapped coordinate, as Metal's nearest filter picks it.
-        const int x = std::clamp(static_cast<int>(std::floor(u * static_cast<float>(width))), 0,
+        const int x = std::clamp(PathTracer::EmbreeFloorToInt(u * static_cast<float>(width)), 0,
                                  static_cast<int>(width) - 1);
-        const int y = std::clamp(static_cast<int>(std::floor(v * static_cast<float>(height))), 0,
+        const int y = std::clamp(PathTracer::EmbreeFloorToInt(v * static_cast<float>(height)), 0,
                                  static_cast<int>(height) - 1);
         return CpuTextureTexel(texture, level, (static_cast<size_t>(y) * width + static_cast<size_t>(x)) * 4ull);
     }
     float fx = u * static_cast<float>(width) - 0.5f;
     float fy = v * static_cast<float>(height) - 0.5f;
-    int x0 = static_cast<int>(std::floor(fx));
-    int y0 = static_cast<int>(std::floor(fy));
+    int x0 = PathTracer::EmbreeFloorToInt(fx);
+    int y0 = PathTracer::EmbreeFloorToInt(fy);
     int x1 = x0 + 1;
     int y1 = y0 + 1;
     float tx = fx - static_cast<float>(x0);
@@ -1058,9 +1066,10 @@ simd::float4 SampleCpuTexture(const CpuTexture& texture, const simd::float2& uv,
     }
     float clampedLod = std::clamp(lod, 0.0f, static_cast<float>(texture.mipLevels.size() - 1u));
     if (mipMode == CpuTextureMipMode::Nearest) {
-        return SampleCpuTextureLevel(texture, uv, static_cast<uint32_t>(std::floor(clampedLod + 0.5f)), magnified);
+        const uint32_t level = static_cast<uint32_t>(PathTracer::EmbreeFloorToInt(clampedLod + 0.5f));
+        return SampleCpuTextureLevel(texture, uv, level, magnified);
     }
-    uint32_t level0 = static_cast<uint32_t>(std::floor(clampedLod));
+    uint32_t level0 = static_cast<uint32_t>(PathTracer::EmbreeFloorToInt(clampedLod));
     uint32_t level1 = std::min<uint32_t>(level0 + 1u, static_cast<uint32_t>(texture.mipLevels.size() - 1u));
     float t = clampedLod - static_cast<float>(level0);
     simd::float4 c0 = SampleCpuTextureLevel(texture, uv, level0, magnified);
@@ -1121,7 +1130,8 @@ simd::float4 SampleCpuTextureAnisotropic(const CpuTexture& texture,
                    0.0f,
                    static_cast<float>(texture.mipLevels.size() - 1u));
     const uint32_t taps =
-        std::clamp(static_cast<uint32_t>(std::ceil(majorLen / minorLen)), 1u, maxAnisotropy);
+        std::clamp(static_cast<uint32_t>(std::max(PathTracer::EmbreeCeilToInt(majorLen / minorLen), 0)), 1u,
+                   maxAnisotropy);
     if (taps <= 1u) {
         return SampleCpuTexture(texture, uv, minorLod);
     }
@@ -2028,7 +2038,8 @@ void SpectralApplyMaterial(PathTracerShaderTypes::MaterialData& material, const 
     if (!spectral.enabled) {
         return;
     }
-    const bool explicitTriplet = static_cast<uint32_t>(std::max(material.spectralParams.z, 0.0f) + 0.5f) == 1u;
+    // spectralParams.z is a scene value; EmbreeTruncToInt keeps a huge or NaN one defined (a NaN gives 0, not 1).
+    const bool explicitTriplet = PathTracer::EmbreeTruncToInt(std::max(material.spectralParams.z, 0.0f) + 0.5f) == 1;
     const auto xyz = [](const simd::float4& v) { return simd_make_float3(v.x, v.y, v.z); };
     const simd::float3 base = simd::clamp(SpectralRgbToChannels(xyz(material.baseColorRoughness), spectral, explicitTriplet),
                                           simd_make_float3(0.0f, 0.0f, 0.0f), simd_make_float3(1.0f, 1.0f, 1.0f));
@@ -2171,10 +2182,6 @@ float PlasticCoatThickness(const PathTracerShaderTypes::MaterialData& material) 
     return std::max(material.coatParams.y, 0.0f);
 }
 
-float PlasticCoatFresnelAverage(const PathTracerShaderTypes::MaterialData& material) {
-    return std::clamp(material.coatParams.w, 0.0f, 1.0f);
-}
-
 float SssAnisotropy(const PathTracerShaderTypes::MaterialData& material) {
     return std::clamp(material.sssSigmaS.w, -0.99f, 0.99f);
 }
@@ -2244,12 +2251,18 @@ simd::float3 PlasticCoatCrossing(const PathTracerShaderTypes::MaterialData& mate
     return Exp3(-PlasticCoatAbsorption(material) * (thickness / std::max(cosTheta, 1.0e-3f)));
 }
 
-// Metal's plastic_coat_fresnel_exact: the coat's exact dielectric Fresnel (unpolarized, from air into coatIOR). A coated
-// random-walk subsurface material uses it for its coat lobe and for the walk's crossing of the coat, as Arnold's
-// standard_surface does; other plastics keep Schlick's approximation.
+// Metal's plastic_coat_fresnel_exact: the coat's exact dielectric Fresnel (unpolarized, from air into coatIOR). Every
+// plastic coat lobe uses it, as Arnold's standard_surface specular layer does, and a coated random walk uses it for its
+// crossing of the coat.
 float PlasticCoatFresnelExact(const PathTracerShaderTypes::MaterialData& material, float cosTheta) {
     float cosThetaT = 0.0f;
     return FresnelDielectricExact(std::clamp(cosTheta, 0.0f, 1.0f), 1.0f, PlasticCoatIor(material), cosThetaT);
+}
+
+// Metal's plastic_coat_view_albedo: the directional albedo of the coat lobe (f_coat without the tint) at view cosine
+// cosThetaO, from the table in shaders/shared/plastic_coat_albedo.h.
+float PlasticCoatViewAlbedo(const PathTracerShaderTypes::MaterialData& material, float cosThetaO) {
+    return pt_shared::plastic_coat_albedo(cosThetaO, PlasticCoatRoughness(material), PlasticCoatIor(material));
 }
 
 // Metal's subsurface_has_coat.
@@ -2527,8 +2540,10 @@ float EnvironmentPdf(const EnvironmentMap& env, float rotation, const simd::floa
 
     uint32_t width = std::max(env.distribution.width, 1u);
     uint32_t height = std::max(env.distribution.height, 1u);
-    uint32_t x = std::min(static_cast<uint32_t>(u * static_cast<float>(width)), width - 1u);
-    uint32_t y = std::min(static_cast<uint32_t>(v * static_cast<float>(height)), height - 1u);
+    const int32_t texelX = std::max(PathTracer::EmbreeTruncToInt(u * static_cast<float>(width)), 0);
+    const int32_t texelY = std::max(PathTracer::EmbreeTruncToInt(v * static_cast<float>(height)), 0);
+    uint32_t x = std::min(static_cast<uint32_t>(texelX), width - 1u);
+    uint32_t y = std::min(static_cast<uint32_t>(texelY), height - 1u);
     size_t index = static_cast<size_t>(y) * width + static_cast<size_t>(x);
     if (index >= env.distribution.texelPdf.size()) {
         return 0.0f;
@@ -3115,9 +3130,11 @@ ClosureValuePdf CarpaintClosureEval(const PathTracerShaderTypes::MaterialData& m
 }
 
 // Plastic (type 4) closure; mirrors plastic_closure_eval / plastic_lobe_probabilities and the case 4u sampler in
-// shaders/bsdf (see the comment block there):
-//   f = f_coat + (1 - F(cos_i)) (1 - F(cos_o)) (1 - Favg) * coat transmittance * base/pi
-// sampled by one-sample MIS over {coat, diffuse}; the coat pdf is the VNDF reflection density.
+// shaders/bsdf (see the comment block there). The base is layered under the coat as Arnold's standard_surface layers
+// its specular over its base (albedo scaling):
+//   f = f_coat + (1 - E_coat(wo) * S) * coat transmittance * base/pi
+// S is the coat tint/absorption (PlasticSpecularTint) and E_coat(wo) the coat lobe's directional albedo without S
+// (PlasticCoatViewAlbedo). Sampled by one-sample MIS over {coat, diffuse}; the coat pdf is the VNDF reflection density.
 PlasticLobeProbabilities PlasticLobeProbabilitiesFor(const PathTracerShaderTypes::MaterialData& material,
                                                      const simd::float3& normal,
                                                      const simd::float3& wo) {
@@ -3130,13 +3147,12 @@ PlasticLobeProbabilities PlasticLobeProbabilitiesFor(const PathTracerShaderTypes
         probs.diffuse = 1.0f;  // a coated walk's exit point: the diffuse base only (Metal, plastic_lobe_probabilities)
         return probs;
     }
-    float f0 = DielectricF0(PlasticCoatIor(material));
-    float coatReflect = f0 + (1.0f - f0) * SchlickWeight(cosThetaO);
-    probs.coat = coatReflect * Luminance(PlasticSpecularTint(material));
-    // (1 - F(cos_i)) averages to 1 - (f0 + (1 - f0) / 21) over the cosine-weighted hemisphere; T at cos_i = 1.
-    float entering = (1.0f - f0) * (20.0f / 21.0f);
-    probs.diffuse = (1.0f - coatReflect) * entering * std::max(1.0f - PlasticCoatFresnelAverage(material), 0.0f) *
-                    Luminance(MaterialBaseColor(material) * PlasticDiffuseTransmission(material, 1.0f, cosThetaO));
+    const float coatAlbedo = PlasticCoatViewAlbedo(material, cosThetaO);
+    const simd::float3 specularTint = PlasticSpecularTint(material);
+    probs.coat = coatAlbedo * Luminance(specularTint);
+    // The diffuse term's albedo at wo, with T at cos_i = 1.
+    probs.diffuse = Luminance(MaterialBaseColor(material) * PlasticDiffuseTransmission(material, 1.0f, cosThetaO) *
+                              (simd_make_float3(1.0f, 1.0f, 1.0f) - coatAlbedo * specularTint));
     float sum = probs.coat + probs.diffuse;
     if (!(sum > 0.0f)) {
         return PlasticLobeProbabilities{};
@@ -3158,9 +3174,6 @@ ClosureValuePdf PlasticClosureEval(const PathTracerShaderTypes::MaterialData& ma
     if (cosThetaO <= 0.0f || cosThetaI <= 0.0f) {
         return result;
     }
-    float f0 = DielectricF0(PlasticCoatIor(material));
-    simd::float3 f0Color = simd_make_float3(f0, f0, f0);
-    simd::float3 one = simd_make_float3(1.0f, 1.0f, 1.0f);
     if ((material.materialFlags & PathTracerShaderTypes::kMaterialFlagSubsurfaceExit) != 0u) {
         // Exit point of a coated subsurface walk (Metal, plastic_closure_eval): a white diffuse surface under the coat's
         // tint and its absorption along the light-side crossing. The coat's Fresnel weights the walk once, at its entry,
@@ -3171,17 +3184,16 @@ ClosureValuePdf PlasticClosureEval(const PathTracerShaderTypes::MaterialData& ma
         return result;
     }
     simd::float3 wh = simd::normalize(wo + wi);
-    // The coat lobe of a coated random-walk vertex takes the exact dielectric Fresnel, as Arnold's specular layer; other
-    // plastics keep Schlick's approximation.
-    const simd::float3 coatFresnel = (material.materialFlags & PathTracerShaderTypes::kMaterialFlagSubsurfaceCoatLobe) != 0u
-                                         ? Splat3(PlasticCoatFresnelExact(material, simd::dot(wi, wh)))
-                                         : SchlickFresnel(f0Color, simd::dot(wi, wh));
+    // Every plastic coat lobe takes the exact dielectric Fresnel, as Arnold's specular layer and Metal's
+    // plastic_closure_eval.
     ClosureValuePdf coat = GgxReflectionLobe(GgxVndfAlpha(PlasticCoatRoughness(material)), normal, cosThetaI, wo, wi,
-                                             coatFresnel * PlasticSpecularTint(material), clampParams);
+                                             Splat3(PlasticCoatFresnelExact(material, simd::dot(wi, wh))) *
+                                                 PlasticSpecularTint(material),
+                                             clampParams);
     simd::float3 diffuse = MaterialBaseColor(material) * (1.0f / kPi) *
                            PlasticDiffuseTransmission(material, cosThetaI, cosThetaO) *
-                           (one - SchlickFresnel(f0Color, cosThetaI)) * (one - SchlickFresnel(f0Color, cosThetaO)) *
-                           std::max(1.0f - PlasticCoatFresnelAverage(material), 0.0f);
+                           (simd_make_float3(1.0f, 1.0f, 1.0f) -
+                            PlasticCoatViewAlbedo(material, cosThetaO) * PlasticSpecularTint(material));
     result.value = simd::max(coat.value + diffuse, simd_make_float3(0.0f, 0.0f, 0.0f));
     result.pdf = probs.coat * coat.pdf + probs.diffuse * LambertPdf(normal, wi);
     return result;
@@ -3655,6 +3667,41 @@ bool CpuUpdateReservoir(CpuReservoir& reservoir,
     return false;
 }
 
+// Metal's merge_reservoir_winner (reservoir.metal): streams in a reservoir's winner with its weight, and M grows by
+// the candidates that reservoir represents. Returns true when the winner is taken.
+bool CpuMergeReservoirWinner(CpuReservoir& reservoir,
+                             const CpuRisSamplePayload& candidate,
+                             float weight,
+                             uint32_t representedM,
+                             float u) {
+    if (!(weight > 0.0f) || !std::isfinite(weight)) {
+        return false;
+    }
+    representedM = std::max(representedM, 1u);
+    const float nextWeight = reservoir.wSum + weight;
+    if (!(nextWeight > 0.0f) || !std::isfinite(nextWeight)) {
+        return false;
+    }
+    reservoir.wSum = nextWeight;
+    if (reservoir.M == 0u) {
+        reservoir.M = representedM;
+        reservoir.winner = candidate;
+        reservoir.valid = true;
+        return true;
+    }
+    reservoir.M += representedM;
+    const float acceptProbability = weight / reservoir.wSum;
+    if (!(acceptProbability >= 0.0f) || !std::isfinite(acceptProbability)) {
+        return false;
+    }
+    if (u < acceptProbability) {
+        reservoir.winner = candidate;
+        reservoir.valid = true;
+        return true;
+    }
+    return false;
+}
+
 bool CpuRisPayloadIsDirectional(const CpuRisSamplePayload& payload) {
     return (payload.flags & PathTracerShaderTypes::kLightPrimitiveFlagDirectional) != 0u;
 }
@@ -3970,6 +4017,42 @@ float CpuReservoirWinnerPHatForHit(const HitInfo& hit,
     return CpuPHat(winner.emission, bsdfEval.value, cosThetaSurface, cosThetaLight, distSq);
 }
 
+// Metal's ris_payload_solid_angle_per_area (restir_di.metal): cos(theta_light) / d^2 at the hit, the solid angle per unit
+// light area there, and 1 for a sun. Mesh-light candidate pdfs are solid-angle densities at the point that built the
+// reservoir, so moving a winner to another point takes the ratio of these terms.
+float CpuRisPayloadSolidAnglePerArea(const HitInfo& hit, const CpuRisSamplePayload& payload) {
+    if (CpuRisPayloadIsDirectional(payload)) {
+        return 1.0f;
+    }
+    const float distSq = CpuRisPayloadDistanceSq(hit, payload);
+    if (!(distSq > 0.0f) || !std::isfinite(distSq)) {
+        return 0.0f;
+    }
+    const float g = CpuRisPayloadLightCosine(payload, CpuRisPayloadOmegaL(hit, payload)) / distSq;
+    return std::isfinite(g) ? g : 0.0f;
+}
+
+// Metal's pairwise MIS for a canonical reservoir merged with k neighbour reservoirs of the same candidate count
+// (reservoir.metal). The arguments are the two points' targets per unit light area. Neighbour winner weight:
+// a_c wSum_n / (a_c + k a_n).
+float CpuPairwiseMisNeighborWeight(float areaTargetCanonical, float areaTargetNeighbor, float neighborWSum, float k) {
+    const float denom = areaTargetCanonical + k * areaTargetNeighbor;
+    if (!(areaTargetCanonical > 0.0f) || !(denom > 0.0f) || !std::isfinite(denom)) {
+        return 0.0f;
+    }
+    const float weight = areaTargetCanonical * neighborWSum / denom;
+    return std::isfinite(weight) ? weight : 0.0f;
+}
+
+// The canonical winner's share of one pair; a pair with no positive target belongs to the canonical (1/k).
+float CpuPairwiseMisCanonicalShare(float areaTargetCanonical, float areaTargetNeighbor, float k) {
+    const float denom = areaTargetCanonical + k * areaTargetNeighbor;
+    if (!(denom > 0.0f) || !std::isfinite(denom)) {
+        return 1.0f / k;
+    }
+    return areaTargetCanonical / denom / k;
+}
+
 bool CpuBuildRestirDiProviderReservoirForHit(
     const EmbreeSceneData& sceneData,
     const std::vector<DirectionalLightInfo>& directionalLights,
@@ -4203,9 +4286,9 @@ uint32_t CpuRadianceCacheDomainKey(const PathTracer::RenderSettings& settings,
                                    uint32_t materialType,
                                    uint32_t lobeType) {
     const float invCell = 1.0f / std::max(settings.radianceCacheCellSize, 1.0e-4f);
-    const int32_t cx = static_cast<int32_t>(std::floor(position.x * invCell));
-    const int32_t cy = static_cast<int32_t>(std::floor(position.y * invCell));
-    const int32_t cz = static_cast<int32_t>(std::floor(position.z * invCell));
+    const int32_t cx = PathTracer::EmbreeCellCoordinate(position.x * invCell);
+    const int32_t cy = PathTracer::EmbreeCellCoordinate(position.y * invCell);
+    const int32_t cz = PathTracer::EmbreeCellCoordinate(position.z * invCell);
     uint32_t hx = static_cast<uint32_t>(cx) * 73856093u;
     uint32_t hy = static_cast<uint32_t>(cy) * 19349663u;
     uint32_t hz = static_cast<uint32_t>(cz) * 83492791u;
@@ -4255,9 +4338,9 @@ size_t CpuPathGuidingCellCount(uint32_t width, uint32_t height) {
 
 uint32_t CpuPathGuidingCellHash(const simd::float3& position, float cellSize) {
     const float invCell = 1.0f / std::max(cellSize, 1.0e-4f);
-    const int32_t cx = static_cast<int32_t>(std::floor(position.x * invCell));
-    const int32_t cy = static_cast<int32_t>(std::floor(position.y * invCell));
-    const int32_t cz = static_cast<int32_t>(std::floor(position.z * invCell));
+    const int32_t cx = PathTracer::EmbreeCellCoordinate(position.x * invCell);
+    const int32_t cy = PathTracer::EmbreeCellCoordinate(position.y * invCell);
+    const int32_t cz = PathTracer::EmbreeCellCoordinate(position.z * invCell);
     const uint32_t hx = static_cast<uint32_t>(cx) * 73856093u;
     const uint32_t hy = static_cast<uint32_t>(cy) * 19349663u;
     const uint32_t hz = static_cast<uint32_t>(cz) * 83492791u;
@@ -4319,12 +4402,11 @@ uint32_t CpuPathGuidingBinIdForDirection(const simd::float3& direction,
                                          const simd::float3& normal) {
     const simd::float3 local = CpuPathGuidingToLocal(simd::normalize(direction), normal);
     const simd::float2 uv = CpuPathGuidingOctaEncodeHemisphere(local);
-    const uint32_t bx = std::min(static_cast<uint32_t>(
-                                     std::floor(uv.x * static_cast<float>(kCpuPathGuidingBinDim))),
-                                 kCpuPathGuidingBinDim - 1u);
-    const uint32_t by = std::min(static_cast<uint32_t>(
-                                     std::floor(uv.y * static_cast<float>(kCpuPathGuidingBinDim))),
-                                 kCpuPathGuidingBinDim - 1u);
+    // A NaN direction gives a NaN uv; EmbreeFloorToInt maps it to bin 0, as the plain cast did on arm64.
+    const int32_t binX = std::max(PathTracer::EmbreeFloorToInt(uv.x * static_cast<float>(kCpuPathGuidingBinDim)), 0);
+    const int32_t binY = std::max(PathTracer::EmbreeFloorToInt(uv.y * static_cast<float>(kCpuPathGuidingBinDim)), 0);
+    const uint32_t bx = std::min(static_cast<uint32_t>(binX), kCpuPathGuidingBinDim - 1u);
+    const uint32_t by = std::min(static_cast<uint32_t>(binY), kCpuPathGuidingBinDim - 1u);
     return by * kCpuPathGuidingBinDim + bx;
 }
 
@@ -4548,8 +4630,10 @@ void CpuPathGuidingUpdate(std::vector<CpuPathGuidingReservoirState>& states,
         return;
     }
     CpuPathGuidingReservoirState& state = states[index];
-    const uint32_t quantizedLuma =
-        std::clamp(static_cast<uint32_t>(sampleLuma * 256.0f), 1u, 1048576u);
+    // sampleLuma is finite and positive here, but sampleLuma * 256 passes the uint32 range above 1.7e7 (and is
+    // infinite past FLT_MAX / 256); EmbreeTruncToInt clamps it before the cast, and the clamp below is unchanged.
+    const uint32_t quantizedLuma = std::clamp(
+        static_cast<uint32_t>(std::max(PathTracer::EmbreeTruncToInt(sampleLuma * 256.0f), 0)), 1u, 1048576u);
     const uint32_t previousCount = state.sampleCount;
     state.valid = true;
     state.sampleCount += 1u;
@@ -5599,6 +5683,8 @@ struct EmbreeSceneData {
     std::unordered_map<uint32_t, CpuTexture> materialTextures;
     const PathTracerShaderTypes::RectData* rectangles = nullptr;
     uint32_t rectangleCount = 0;
+    // Object-space scenes of --embreeInstancing=shared, one per group of meshes that share their arrays.
+    std::vector<RTCScene> instanceScenes;
 };
 
 simd::float4 SampleTexturedEmitterCpuTexture(const CpuTexture& texture, simd::float2 uv) {
@@ -5620,12 +5706,12 @@ simd::float4 SampleTexturedEmitterCpuTexture(const CpuTexture& texture, simd::fl
         return CpuTextureTexel(texture, level0, index);
     };
     if (texture.samplerDesc.magFilter == 9728) {
-        return fetch(static_cast<int>(std::floor(uv.x * static_cast<float>(texture.width))),
-                     static_cast<int>(std::floor(uv.y * static_cast<float>(texture.height))));
+        return fetch(PathTracer::EmbreeFloorToInt(uv.x * static_cast<float>(texture.width)),
+                     PathTracer::EmbreeFloorToInt(uv.y * static_cast<float>(texture.height)));
     }
     const float x = uv.x * static_cast<float>(texture.width) - 0.5f;
     const float y = uv.y * static_cast<float>(texture.height) - 0.5f;
-    const int x0 = static_cast<int>(std::floor(x)), y0 = static_cast<int>(std::floor(y));
+    const int x0 = PathTracer::EmbreeFloorToInt(x), y0 = PathTracer::EmbreeFloorToInt(y);
     const float tx = x - static_cast<float>(x0), ty = y - static_cast<float>(y0);
     return (fetch(x0, y0) * (1.0f - tx) + fetch(x0 + 1, y0) * tx) * (1.0f - ty) +
            (fetch(x0, y0 + 1) * (1.0f - tx) + fetch(x0 + 1, y0 + 1) * tx) * ty;
@@ -6231,7 +6317,37 @@ bool KeepFloatLevelAsByteSteps(const std::vector<float>& rgba, std::vector<uint8
     return true;
 }
 
-bool BuildEmbreeScene(const PathTracer::SceneResources& resources, EmbreeSceneData& outData, std::string& error) {
+// A mesh vertex's world position: the stored world copy, or for an instanced mesh the same TransformPoint the copy is
+// made with, so both give the same values.
+bool MeshHasWorldPositions(const GeometryData& geom) {
+    return geom.positions || (geom.instanced && geom.vertices);
+}
+
+simd::float3 MeshWorldPosition(const GeometryData& geom, uint32_t index) {
+    return geom.positions ? geom.positions[index] : TransformPoint(geom.localToWorld, geom.vertices[index].position);
+}
+
+// --embreeInstancing=shared: meshes whose vertex and index arrays SceneResources already shares (instances of one glTF
+// primitive, #178) are traced as Embree instances of one object-space scene per array pair, instead of world-space
+// copies. A mesh that shares its arrays with no other mesh stays world-space triangles. It applies only when the
+// meshes expand to at least kEmbreeInstancingMinExpansion times their unique triangles (Barcelona Pavilion 133x): at
+// Emerald's 3.7x it saves 5% of the peak and traces 1.3x slower (lane B measurement, 2026-11-26). Instanced hits are
+// intersected in object space, so their t, u and v round differently from world-space hits.
+constexpr double kEmbreeInstancingMinExpansion = 8.0;
+
+struct EmbreeInstancingKeyHash {
+    size_t operator()(const std::pair<const void*, const void*>& key) const {
+        return std::hash<const void*>()(key.first) * 1000003u ^ std::hash<const void*>()(key.second);
+    }
+};
+
+std::pair<const void*, const void*> EmbreeInstancingKey(const PathTracer::SceneResources::Mesh& mesh) {
+    return std::make_pair(static_cast<const void*>(mesh.vertices.data()),
+                          static_cast<const void*>(mesh.indices.data()));
+}
+
+bool BuildEmbreeScene(const PathTracer::SceneResources& resources, EmbreeSceneData& outData, std::string& error,
+                      bool instancingShared, std::string& instancingReport) {
     outData = EmbreeSceneData{};
 
     RTCDevice device = rtcNewDevice(nullptr);
@@ -6472,8 +6588,103 @@ bool BuildEmbreeScene(const PathTracer::SceneResources& resources, EmbreeSceneDa
     // (simd::float3, a 16-byte stride, so a 16-byte load from the last vertex stays inside the array), and the mesh's
     // indices in SceneResources, which outlives the render. Hit shading reads uv and uv1 from SceneResources' vertices.
     uint32_t meshTriangleOffset = 0u;
+    std::unordered_map<std::pair<const void*, const void*>, uint32_t, EmbreeInstancingKeyHash> instancingMembers;
+    std::unordered_map<std::pair<const void*, const void*>, RTCScene, EmbreeInstancingKeyHash> instancingScenes;
+    bool instancingApplied = false;
+    uint64_t instancedMeshes = 0u;
+    instancingReport = "off";
+    if (instancingShared) {
+        uint64_t expandedTriangles = 0u;
+        uint64_t uniqueTriangles = 0u;
+        for (const auto& mesh : meshes) {
+            if (mesh.vertices.empty() || mesh.indices.empty()) {
+                continue;
+            }
+            const uint64_t triangles = mesh.indices.size() / 3u;
+            expandedTriangles += triangles;
+            if (instancingMembers[EmbreeInstancingKey(mesh)]++ == 0u) {
+                uniqueTriangles += triangles;
+            }
+        }
+        const double expansion =
+            uniqueTriangles > 0u ? static_cast<double>(expandedTriangles) / static_cast<double>(uniqueTriangles) : 1.0;
+        instancingApplied = expansion >= kEmbreeInstancingMinExpansion;
+        std::ostringstream report;
+        report << std::fixed << std::setprecision(1) << "triangles expanded " << expandedTriangles << " / unique "
+               << uniqueTriangles << " = " << expansion << "x";
+        if (instancingApplied) {
+            instancingReport = "applied (" + report.str() + ")";
+        } else {
+            instancingReport = "not applied (" + report.str() + ", below " +
+                               std::to_string(static_cast<int>(kEmbreeInstancingMinExpansion)) + "x)";
+            std::cout << "[EmbreeInstancing] shared requested, not applied: " << report.str() << ", below "
+                      << static_cast<int>(kEmbreeInstancingMinExpansion)
+                      << "x. Every mesh is built as world-space triangles, as without the flag." << std::endl;
+        }
+    }
     for (const auto& mesh : meshes) {
         if (mesh.vertices.empty() || mesh.indices.empty()) {
+            continue;
+        }
+
+        if (instancingApplied && instancingMembers[EmbreeInstancingKey(mesh)] >= 2u) {
+            const auto key = EmbreeInstancingKey(mesh);
+            const unsigned int triCount = static_cast<unsigned int>(mesh.indices.size() / 3u);
+            auto child = instancingScenes.find(key);
+            if (child == instancingScenes.end()) {
+                // The object-space scene shares SceneResources' arrays: positions at offset 0 of each 64-byte
+                // MeshVertex, so a 16-byte load from the last vertex stays inside the array.
+                RTCScene childScene = rtcNewScene(device);
+                rtcSetSceneBuildQuality(childScene, RTC_BUILD_QUALITY_HIGH);
+                rtcSetSceneFlags(childScene, RTC_SCENE_FLAG_NONE);
+                RTCGeometry childGeometry = rtcNewGeometry(device, RTC_GEOMETRY_TYPE_TRIANGLE);
+                using MeshVertex = PathTracer::SceneResources::MeshVertex;
+                rtcSetSharedGeometryBuffer(childGeometry, RTC_BUFFER_TYPE_VERTEX, 0, RTC_FORMAT_FLOAT3,
+                                           mesh.vertices.data(), offsetof(MeshVertex, position), sizeof(MeshVertex),
+                                           mesh.vertices.size());
+                rtcSetSharedGeometryBuffer(childGeometry, RTC_BUFFER_TYPE_INDEX, 0, RTC_FORMAT_UINT3,
+                                           mesh.indices.data(), 0, sizeof(uint32_t) * 3, triCount);
+                rtcCommitGeometry(childGeometry);
+                rtcAttachGeometry(childScene, childGeometry);
+                rtcReleaseGeometry(childGeometry);
+                rtcCommitScene(childScene);
+                outData.instanceScenes.push_back(childScene);
+                child = instancingScenes.emplace(key, childScene).first;
+            }
+
+            auto geomData = std::make_unique<GeometryData>();
+            geomData->type = GeometryType::Mesh;
+            geomData->instanced = true;
+            geomData->vertices = mesh.vertices.data();
+            geomData->worldFrameAtHit = true;
+            geomData->normalMatrix = NormalMatrix(mesh.localToWorld);
+            geomData->localToWorld = mesh.localToWorld;
+            geomData->transformDetSign = TransformDeterminantSign(mesh.localToWorld);
+            geomData->indices = mesh.indices.data();
+            geomData->indexCount = static_cast<uint32_t>(mesh.indices.size());
+            geomData->materialIndex = mesh.materialIndex;
+            {
+                const PathTracerShaderTypes::MaterialData* sceneMaterials = resources.materialsData();
+                geomData->unitFrameForConstantUv = sceneMaterials && mesh.materialIndex < resources.materialCount() &&
+                    (sceneMaterials[mesh.materialIndex].materialFlags &
+                     PathTracerShaderTypes::kMaterialFlagSingleScatterSpecular) != 0u;
+            }
+            geomData->triangleOffset = meshTriangleOffset;
+            geomData->meshIndex = static_cast<uint32_t>(&mesh - meshes.data());
+
+            // The instance takes the mesh's place in the top scene, so its geometry ID is the mesh's as without
+            // instancing, and the hit's instID[0] leads to this GeometryData.
+            RTCGeometry instance = rtcNewGeometry(device, RTC_GEOMETRY_TYPE_INSTANCE);
+            rtcSetGeometryInstancedScene(instance, child->second);
+            rtcSetGeometryTransform(instance, 0, RTC_FORMAT_FLOAT4X4_COLUMN_MAJOR, &mesh.localToWorld);
+            rtcSetGeometryUserData(instance, geomData.get());
+            rtcCommitGeometry(instance);
+            rtcAttachGeometry(scene, instance);
+            rtcReleaseGeometry(instance);
+
+            outData.geometryData.emplace_back(std::move(geomData));
+            meshTriangleOffset += triCount;
+            ++instancedMeshes;
             continue;
         }
 
@@ -6523,6 +6734,12 @@ bool BuildEmbreeScene(const PathTracer::SceneResources& resources, EmbreeSceneDa
 
         outData.geometryData.emplace_back(std::move(geomData));
         meshTriangleOffset += triCount;
+    }
+    if (instancingApplied) {
+        std::cout << "[EmbreeInstancing] shared: " << instancedMeshes << " meshes traced as instances of "
+                  << outData.instanceScenes.size() << " object-space scenes; the other "
+                  << (outData.meshPositions.size()) << " meshes as world-space triangles; " << instancingReport
+                  << std::endl;
     }
 
     const auto* spheres = resources.spheresData();
@@ -6744,14 +6961,19 @@ bool IntersectScene(const EmbreeSceneData& sceneData, const Ray& ray, HitInfo& o
     rayHit.ray.mask = 0xFFFFFFFFu;
     rayHit.ray.flags = 0;
     rayHit.hit.geomID = RTC_INVALID_GEOMETRY_ID;
+    rayHit.hit.instID[0] = RTC_INVALID_GEOMETRY_ID;
 
     rtcIntersect1(sceneData.scene, &rayHit, &args);
     if (rayHit.hit.geomID == RTC_INVALID_GEOMETRY_ID) {
         return false;
     }
 
+    // An instanced mesh's hit names the instance in instID[0]; its geomID is the geometry inside the object-space
+    // scene.
+    const unsigned int topGeomID =
+        rayHit.hit.instID[0] != RTC_INVALID_GEOMETRY_ID ? rayHit.hit.instID[0] : rayHit.hit.geomID;
     const GeometryData* geomData = reinterpret_cast<const GeometryData*>(
-        rtcGetGeometryUserData(rtcGetGeometry(sceneData.scene, rayHit.hit.geomID)));
+        rtcGetGeometryUserData(rtcGetGeometry(sceneData.scene, topGeomID)));
     if (!geomData) {
         return false;
     }
@@ -6760,6 +6982,12 @@ bool IntersectScene(const EmbreeSceneData& sceneData, const Ray& ray, HitInfo& o
     outHit.position = ray.origin + outHit.t * ray.direction;
 
     simd::float3 Ng = {rayHit.hit.Ng_x, rayHit.hit.Ng_y, rayHit.hit.Ng_z};
+    if (geomData->instanced) {
+        // Embree returns an instanced hit's Ng in object space. The world-space triangle's cross product is
+        // det(M) M^-T Ng, so the normal matrix and the determinant's sign give the facing a world-space copy
+        // has (#142).
+        Ng = geomData->transformDetSign * TransformNormal(geomData->normalMatrix, Ng);
+    }
     if (simd::dot(Ng, Ng) > 0.0f) {
         outHit.normal = simd::normalize(Ng);
     }
@@ -6804,10 +7032,10 @@ bool IntersectScene(const EmbreeSceneData& sceneData, const Ray& ray, HitInfo& o
                 simd::float2 uv2 = geomData->vertices[i2].uv;
                 outHit.uv = w * uv0 + u * uv1 + v * uv2;
                 outHit.hasUv = true;
-                if (geomData->positions) {
-                    simd::float3 p0 = geomData->positions[i0];
-                    simd::float3 p1 = geomData->positions[i1];
-                    simd::float3 p2 = geomData->positions[i2];
+                if (MeshHasWorldPositions(*geomData)) {
+                    simd::float3 p0 = MeshWorldPosition(*geomData, i0);
+                    simd::float3 p1 = MeshWorldPosition(*geomData, i1);
+                    simd::float3 p2 = MeshWorldPosition(*geomData, i2);
                     outHit.hasSurfacePartials0 =
                         ComputeTriangleSurfacePartials(p0,
                                                        p1,
@@ -6832,10 +7060,10 @@ bool IntersectScene(const EmbreeSceneData& sceneData, const Ray& ray, HitInfo& o
                 simd::float2 uv12 = geomData->vertices[i2].uv1;
                 outHit.uv1 = w * uv10 + u * uv11 + v * uv12;
                 outHit.hasUv1 = true;
-                if (geomData->positions) {
-                    simd::float3 p0 = geomData->positions[i0];
-                    simd::float3 p1 = geomData->positions[i1];
-                    simd::float3 p2 = geomData->positions[i2];
+                if (MeshHasWorldPositions(*geomData)) {
+                    simd::float3 p0 = MeshWorldPosition(*geomData, i0);
+                    simd::float3 p1 = MeshWorldPosition(*geomData, i1);
+                    simd::float3 p2 = MeshWorldPosition(*geomData, i2);
                     outHit.hasSurfacePartials1 =
                         ComputeTriangleSurfacePartials(p0,
                                                        p1,
@@ -6874,10 +7102,10 @@ bool IntersectScene(const EmbreeSceneData& sceneData, const Ray& ray, HitInfo& o
             // No usable vertex tangent (a zero TANGENT, interpolated): the frame comes from the UVs, as Metal's
             // compute_tangent_basis_from_uv builds it (world-space dP/du, handedness against the world-space dP/dv,
             // the same limits). With degenerate UVs there is no frame and ApplyNormalMapForHit applies no normal map.
-            if (!vertexTangentUsable && geomData->positions && geomData->vertices) {
-                const simd::float3 p0 = geomData->positions[i0];
-                const simd::float3 p1 = geomData->positions[i1];
-                const simd::float3 p2 = geomData->positions[i2];
+            if (!vertexTangentUsable && MeshHasWorldPositions(*geomData) && geomData->vertices) {
+                const simd::float3 p0 = MeshWorldPosition(*geomData, i0);
+                const simd::float3 p1 = MeshWorldPosition(*geomData, i1);
+                const simd::float3 p2 = MeshWorldPosition(*geomData, i2);
                 const simd::float2 uv0 = geomData->vertices[i0].uv;
                 const simd::float2 uv1 = geomData->vertices[i1].uv;
                 const simd::float2 uv2 = geomData->vertices[i2].uv;
@@ -7221,14 +7449,12 @@ ShadowExclusion ShadedTriangleExclusion(const HitInfo& hit, uint32_t attempts) {
 
 // One query with trace_scene_hardware's exclusion (visibility.metal): a hit on the excluded mesh is skipped when it is
 // the excluded triangle or, for an occlusion query (`shadowQuery`), lies within kShadowSpawnMinT of the trace origin,
-// and the trace starts again kShadowSkipStep past it with no minimum distance, at most `exclusion.attempts` traces in
-// all; when they run out, the query reports no hit. A path ray (shadowQuery false) skips the excluded triangle only.
-// outHit.t is in units of ray.direction from ray.origin, re-traces included. Three departures from Metal, all rare
-// because each needs a skipped hit first:
-// - Metal tests spheres and rectangles separately, along the whole original ray. Here they share the triangle trace,
-//   so one within kShadowSkipStep past a skipped hit, or behind the hits that used up the attempts, is not seen.
-// - Metal's re-trace keeps the caller's tMax from the re-trace origin and returns its t from there, so it can reach
-//   up to kShadowSkipStep plus the skipped distance past the light. Here every distance is from ray.origin.
+// and the trace resumes on the same ray one float past the skipped hit's t, so no interval behind it is skipped (as
+// Metal's hardware and software traces resume), at most `exclusion.attempts` traces in all; when they run out, the
+// query reports no hit. A path ray (shadowQuery false) skips the excluded triangle only. outHit.t is in units of
+// ray.direction from ray.origin. Two departures from Metal, both rare because each needs a skipped hit first:
+// - Metal tests spheres and rectangles separately, along the whole ray. Here they share the triangle trace, so one
+//   behind the hits that used up the attempts is not seen.
 // - Metal also skips a same-mesh hit within kShadowSkipStep that its software triangle test cannot reproduce
 //   (hwOnlyNearMeshHit), an artefact of the hardware intersector with no Embree counterpart.
 bool IntersectSceneExcludingShaded(const EmbreeSceneData& sceneData,
@@ -7242,13 +7468,10 @@ bool IntersectSceneExcludingShaded(const EmbreeSceneData& sceneData,
     if (!(directionLength > 0.0f) || !std::isfinite(directionLength)) {
         return false;
     }
-    const simd::float3 unitDirection = ray.direction / directionLength;
-    Ray currentRay = ray;
     float currentMinT = minT;
-    float base = 0.0f;
     const uint32_t attempts = std::max(exclusion.attempts, 1u);
     for (uint32_t attempt = 0u; attempt < attempts; ++attempt) {
-        if (!IntersectScene(sceneData, currentRay, outHit, currentMinT)) {
+        if (!IntersectScene(sceneData, ray, outHit, currentMinT)) {
             return false;
         }
         const bool excluded = exclusion.mesh != std::numeric_limits<uint32_t>::max() &&
@@ -7256,18 +7479,11 @@ bool IntersectSceneExcludingShaded(const EmbreeSceneData& sceneData,
                               (outHit.primitiveIndex == exclusion.triangle ||
                                (!preciseSpawn && shadowQuery && outHit.t * directionLength <= ShadowSpawnMinT()));
         if (!excluded) {
-            outHit.t += base;
             return true;
         }
-        if (preciseSpawn) {
-            // Metal's precise spawn (visibility.metal, a ray whose tMin is the source epsilon): keep the ray's origin
-            // and line and resume one float past the excluded triangle, so no world interval is skipped.
-            currentMinT = std::nextafter(std::max(outHit.t, currentMinT), std::numeric_limits<float>::infinity());
-            continue;
-        }
-        base += outHit.t + kShadowSkipStep / directionLength;
-        currentRay.origin = outHit.position + unitDirection * kShadowSkipStep;
-        currentMinT = 0.0f;
+        // Resume one float past the skipped hit on the same ray. The old rule re-spawned the ray kShadowSkipStep
+        // (5 mm) past it, which skipped any geometry in those 5 mm.
+        currentMinT = std::nextafter(std::max(outHit.t, currentMinT), std::numeric_limits<float>::infinity());
     }
     return false;
 }
@@ -7303,8 +7519,8 @@ simd::float2 SourceHeightDerivatives(const CpuTexture& texture, const simd::floa
     };
     const float fx = uv.x * static_cast<float>(width) - 0.5f;
     const float fy = uv.y * static_cast<float>(height) - 0.5f;
-    const int px = static_cast<int>(fx);
-    const int py = static_cast<int>(fy);
+    const int px = PathTracer::EmbreeTruncToInt(fx);
+    const int py = PathTracer::EmbreeTruncToInt(fy);
     const float tx = fx - static_cast<float>(px);
     const float ty = fy - static_cast<float>(py);
     simd::float2 gradients[4];
@@ -7520,6 +7736,10 @@ void EmbreeHeadlessRenderer::setMaxThreads(uint32_t maxThreads) {
     maxThreads_ = maxThreads;
 }
 
+void EmbreeHeadlessRenderer::setInstancingShared(bool shared) {
+    instancingShared_ = shared;
+}
+
 bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                     const HeadlessCamera&,
                                     const PathTracer::RenderSettings& requestedSettings,
@@ -7649,27 +7869,65 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
     // The RIS modes run Metal's plain RIS (directLightMode=ris) at every non-delta vertex: M = risCandidateCount
     // candidates over the suns and the mesh emitters, resampled by the shared direct-light target, the winner shaded
     // with W and balanced against BSDF hits on mesh emitters as M draws of the proposal (Metal's
-    // mesh_emitter_nee_mis_weight / mesh_emitter_bsdf_hit_weight for plain RIS). The reuse of ris_spatial,
-    // ris_temporal, ris_world and ris_regir (neighbour, previous-frame, world-cell and ReGIR-cache reservoirs) is not
-    // implemented: those modes render plain RIS, which has the same expectation, and the log says so.
+    // mesh_emitter_nee_mis_weight / mesh_emitter_bsdf_hit_weight for plain RIS).
+    // ris_spatial and ris_world add Metal's megakernel reuse at the primary vertex (path_integrators.metal): pixels
+    // nearby are re-traced through their pixel centres, tested, given fresh reservoirs and merged by pairwise MIS.
+    // ris_spatial takes up to 4 neighbours 1 pixel away (depth within 10%, normal dot at least 0.9); ris_world takes 4
+    // candidates 2 pixels away whose hits lie in a neighbouring world cell (depth within 20%, normal dot at least 0.85).
+    // As on Metal, a reuse mode leaves mesh emitters to the reservoir NEE at every vertex (weight 1), and a BSDF hit on
+    // one of them gets weight 0 (mesh_emitter_nee_reuses_reservoirs).
+    // ris_temporal merges, at the primary vertex from the second sample on, the reservoir Metal's previous frame draws
+    // at the same hit: random numbers seeded by the pixel and the previous sample, same target, plain streaming.
+    // ris_regir draws twice the candidates at every RIS vertex from the second sample on, and the primary vertex merges
+    // up to 4 probe reservoirs that Metal's ReGIR cache draws at the same hit: random numbers seeded by the world cell
+    // and earlier samples, same target, plain streaming.
     const bool risDirectMode =
         settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::Ris ||
         settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisSpatialReuse ||
         settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisTemporalReuse ||
         settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisWorldReuse ||
         settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisRegirCache;
+    const bool risSpatialReuse =
+        settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisSpatialReuse;
+    const bool risWorldReuse =
+        settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisWorldReuse;
+    const bool risTemporalReuse =
+        settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisTemporalReuse;
+    const bool risRegirReuse =
+        settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisRegirCache;
+    // The pairwise reuse at the primary vertex, with each mode's parameters from Metal's megakernel.
+    const bool risPairwiseReuse = risSpatialReuse || risWorldReuse;
+    const uint32_t risReusePairCount =
+        risWorldReuse ? 4u : std::min(std::max(settings.spatialReuseNeighborCount, 1u), 4u);
+    const int risReuseOffset = risWorldReuse ? 2 : 1;
+    const float risReuseMaxDepthRel = risWorldReuse ? 0.2f : 0.1f;
+    const float risReuseMinNormalDot = risWorldReuse ? 0.85f : 0.9f;
+    const float risWorldCellSize = std::max(settings.worldReuseCellSize, 1.0e-4f);  // Metal's world_reuse_cell
+    // The reuse modes Embree implements; they take Metal's reuse MIS partition for mesh emitters.
+    const bool risReuseMis = risPairwiseReuse || risTemporalReuse || risRegirReuse;
     if (risDirectMode) {
-        const char* reuse =
-            settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisSpatialReuse ? "ris_spatial"
-            : settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisTemporalReuse ? "ris_temporal"
-            : settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisWorldReuse ? "ris_world"
-            : settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RisRegirCache ? "ris_regir"
-                                                                                                    : nullptr;
         std::cout << "[EmbreeRis] plain RIS at every non-delta vertex, " << std::max(settings.risCandidateCount, 1u)
                   << " candidates over the suns and mesh emitters, as Metal's directLightMode=ris" << std::endl;
-        if (reuse) {
-            std::cerr << "Embree warning: directLightMode=" << reuse << " renders plain RIS: its reservoir reuse is not "
-                      << "implemented on Embree (same expectation, more noise)." << std::endl;
+        if (risSpatialReuse) {
+            std::cout << "[EmbreeRis] ris_spatial: neighbour reuse at the primary vertex, " << risReusePairCount
+                      << " neighbours 1 pixel away, pairwise MIS, as Metal's megakernel" << std::endl;
+        }
+        if (risWorldReuse) {
+            std::cout << "[EmbreeRis] ris_world: candidate reuse at the primary vertex, " << risReusePairCount
+                      << " candidates 2 pixels away in neighbouring world cells of size " << risWorldCellSize
+                      << ", pairwise MIS, as Metal's megakernel" << std::endl;
+        }
+        if (risTemporalReuse) {
+            std::cout << "[EmbreeRis] ris_temporal: from the second sample on, the primary vertex merges a reservoir "
+                      << "drawn at its own hit with the previous sample's random numbers, as Metal's megakernel"
+                      << std::endl;
+        }
+        if (risRegirReuse) {
+            std::cout << "[EmbreeRis] ris_regir: from the second sample on, "
+                      << 2u * std::max(settings.risCandidateCount, 1u)
+                      << " candidates per RIS vertex, and the primary vertex merges up to 4 probe reservoirs drawn at "
+                      << "its own hit (world cells of size " << risWorldCellSize << "), as Metal's megakernel"
+                      << std::endl;
         }
     }
     if (settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RestirDiRegirHybrid)
@@ -7707,7 +7965,8 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
 
     LogLoadMemory("environment loaded");
     EmbreeSceneData sceneData;
-    if (!BuildEmbreeScene(*scene.resources, sceneData, error)) {
+    std::string instancingReport;
+    if (!BuildEmbreeScene(*scene.resources, sceneData, error, instancingShared_, instancingReport)) {
         return false;
     }
 
@@ -8010,6 +8269,21 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
     std::vector<CpuRadianceCacheCell> radianceCacheCells(radianceCacheCapacity);
     std::vector<std::mutex> radianceCacheMutexes(radianceCacheCapacity);
 
+    // ris_spatial and ris_world reuse at the primary vertex: vertices, pixels by outcome, and their winners merged.
+    std::atomic<uint64_t> risReuseVertexCount{0};
+    std::atomic<uint64_t> risReuseRejectedInvalidCount{0};
+    std::atomic<uint64_t> risReuseRejectedDepthCount{0};
+    std::atomic<uint64_t> risReuseRejectedNormalCount{0};
+    std::atomic<uint64_t> risReuseRejectedCellCount{0};
+    std::atomic<uint64_t> risReuseConsideredCount{0};
+    std::atomic<uint64_t> risReuseAcceptedCount{0};
+    // ris_temporal: primary vertices that try the previous reservoir, and previous reservoirs merged.
+    std::atomic<uint64_t> risTemporalVertexCount{0};
+    std::atomic<uint64_t> risTemporalMergedCount{0};
+    // ris_regir: primary vertices that merge probes, probes drawn, and probes with a valid reservoir merged.
+    std::atomic<uint64_t> risRegirVertexCount{0};
+    std::atomic<uint64_t> risRegirProbeCount{0};
+    std::atomic<uint64_t> risRegirProbeMergedCount{0};
     std::atomic<uint64_t> restirGiCandidateCount{0};
     std::atomic<uint64_t> restirGiReservoirUpdateCount{0};
     std::atomic<uint64_t> restirGiAcceptCount{0};
@@ -8138,7 +8412,7 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                           << " frameMs=" << std::fixed << std::setprecision(2)
                           << (deltaSeconds * 1000.0)
                           << " rays=" << tracedRays
-                          << " raysPerSec=" << static_cast<uint64_t>(raysPerSecond + 0.5)
+                          << " raysPerSec=" << static_cast<uint64_t>(std::min(raysPerSecond + 0.5, 1.0e18))
                           << " avgBounces=" << std::setprecision(3)
                           << averageBounces
                           << std::endl;
@@ -8182,6 +8456,18 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
         uint64_t tileShadowRayCount = 0;
         uint64_t tileVolumeScatterCount = 0;
         uint64_t tileSpectralCollapseCount = 0;
+        uint64_t tileRisReuseVertexCount = 0;
+        uint64_t tileRisReuseRejectedInvalidCount = 0;
+        uint64_t tileRisReuseRejectedDepthCount = 0;
+        uint64_t tileRisReuseRejectedNormalCount = 0;
+        uint64_t tileRisReuseRejectedCellCount = 0;
+        uint64_t tileRisReuseConsideredCount = 0;
+        uint64_t tileRisReuseAcceptedCount = 0;
+        uint64_t tileRisTemporalVertexCount = 0;
+        uint64_t tileRisTemporalMergedCount = 0;
+        uint64_t tileRisRegirVertexCount = 0;
+        uint64_t tileRisRegirProbeCount = 0;
+        uint64_t tileRisRegirProbeMergedCount = 0;
         std::vector<float> tileMaxThroughputByBounce(maxThroughputByBounce.size(), 0.0f);
 
         for (uint32_t localY = 0; localY < tileHeight; ++localY) {
@@ -8963,8 +9249,12 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                     previousMeshNeeEligible && meshNeeMis) {
                                     // Plain RIS: M draws of its proposal (risMeshDrawScale); baseline: one draw.
                                     const float lightPdf = MeshLightPdfForHit(meshLights, hit, misOrigin) * risMeshDrawScale;
-                                    misWeight = (lightPdf > 0.0f && lastBsdfPdf > 0.0f)
-                                        ? lastBsdfPdf / (lastBsdfPdf + lightPdf) : 1.0f;
+                                    // Reuse modes (Metal's mesh_emitter_bsdf_hit_weight): the reservoir NEE carries
+                                    // every light it can sample, so the BSDF hit gets 0 there.
+                                    misWeight = (lightPdf > 0.0f && risReuseMis)
+                                        ? 0.0f
+                                        : (lightPdf > 0.0f && lastBsdfPdf > 0.0f)
+                                            ? lastBsdfPdf / (lastBsdfPdf + lightPdf) : 1.0f;
                                 }
                                 // ReSTIR DI already counted this mesh light at the primary vertex.
                                 if (previousRestirDiCovered && MeshLightFacesOrigin(meshLights, hit, ray.origin)) {
@@ -8985,7 +9275,12 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                             // vertex whose mesh NEE covered this direction; 1 where NEE cannot reach the emitter.
                             if (depth > 0u && !lastScatterWasDelta && previousMeshNeeEligible && meshNeeMis) {
                                 const float pdf = MeshLightPdfForHit(meshLights, hit, misOrigin) * risMeshDrawScale;
-                                if (pdf > 0.0f && lastBsdfPdf > 0.0f) emission *= lastBsdfPdf / (lastBsdfPdf + pdf);
+                                if (pdf > 0.0f && risReuseMis) {
+                                    // Reuse modes: the reservoir NEE carries this light.
+                                    emission = simd_make_float3(0.0f, 0.0f, 0.0f);
+                                } else if (pdf > 0.0f && lastBsdfPdf > 0.0f) {
+                                    emission *= lastBsdfPdf / (lastBsdfPdf + pdf);
+                                }
                             }
                             // ReSTIR DI already counted this mesh light at the primary vertex.
                             if (previousRestirDiCovered && MeshLightFacesOrigin(meshLights, hit, ray.origin)) {
@@ -9073,7 +9368,6 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                         plastic.baseColorRoughness.x = 0.0f;
                                         plastic.baseColorRoughness.y = 0.0f;
                                         plastic.baseColorRoughness.z = 0.0f;
-                                        plastic.materialFlags |= PathTracerShaderTypes::kMaterialFlagSubsurfaceCoatLobe;
                                         material = plastic;
                                         if (coatPickEnds) {
                                             throughput = Splat3(0.0f);
@@ -9188,11 +9482,224 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                         if (sourceDirectAllowed && ((restirDirectMode && !primaryVertexScattered) || risDirectMode) &&
                             !surfaceIsDelta &&
                             type != static_cast<uint32_t>(PathTracerShaderTypes::MaterialType::DiffuseLight)) {
+                            // Metal's risTargetM: ris_regir draws twice the candidates from the second sample on.
+                            const uint32_t risVertexCandidates =
+                                (risRegirReuse && s > 0u) ? 2u * risCandidates : risCandidates;
                             CpuReservoir reservoir;
-                            if (CpuBuildRestirDiProviderReservoirForHit(sceneData, directionalLights, meshLights,
+                            bool reservoirValid =
+                                CpuBuildRestirDiProviderReservoirForHit(sceneData, directionalLights, meshLights,
                                                                         hit, material, shadingNormal, wo,
-                                                                        clampParams, std::max(settings.risCandidateCount, 1u),
-                                                                        rng, reservoir)) {
+                                                                        clampParams, risVertexCandidates,
+                                                                        rng, reservoir);
+                            // ris_spatial and ris_world (Metal's megakernel, path_integrators.metal): at the primary
+                            // vertex, up to 4 pixels nearby (1 pixel away for ris_spatial, 2 for ris_world) are
+                            // re-traced through their pixel centres and tested: ris_world first asks for a world cell
+                            // next to this hit's, then each mode tests depth and shading normal with its own limits.
+                            // Each builds a fresh reservoir at its own hit with its own RNG stream. Their winners
+                            // stream into `merged` with pairwise MIS weights, then the canonical winner joins with its
+                            // share of every pair; a rejected pair belongs to the canonical. Targets are compared per
+                            // unit light area. As on Metal, this runs when the pixel's own reservoir is empty too, and
+                            // the neighbours keep their raw material and traced shading normal.
+                            if (risPairwiseReuse && depth == 0u && !subsurfaceExitVertex && hit.t > 0.0f) {
+                                ++tileRisReuseVertexCount;
+                                const float pairCount = static_cast<float>(risReusePairCount);
+                                const auto worldCell = [&](const simd::float3& p) {
+                                    return PathTracer::EmbreeWorldCell(p, risWorldCellSize);
+                                };
+                                const simd::int3 currentCell = worldCell(hit.position);
+                                const bool canonicalValid = reservoir.valid;
+                                const CpuRisSamplePayload canonicalWinner = reservoir.winner;
+                                const float canonicalAreaTarget = canonicalValid
+                                    ? CpuReservoirWinnerPHatForHit(hit, material, shadingNormal, wo, clampParams,
+                                                                   canonicalWinner) *
+                                          CpuRisPayloadSolidAnglePerArea(hit, canonicalWinner)
+                                    : 0.0f;
+                                float canonicalMis = 0.0f;
+                                CpuReservoir merged = MakeEmptyCpuReservoir();
+                                constexpr int kReuseOffsets[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+                                for (uint32_t n = 0u; n < risReusePairCount; ++n) {
+                                    const int nx = static_cast<int>(x) + risReuseOffset * kReuseOffsets[n][0];
+                                    const int ny = static_cast<int>(y) + risReuseOffset * kReuseOffsets[n][1];
+                                    if (nx < 0 || ny < 0 || nx >= static_cast<int>(width) ||
+                                        ny >= static_cast<int>(height)) {
+                                        ++tileRisReuseRejectedInvalidCount;
+                                        canonicalMis += 1.0f / pairCount;
+                                        continue;
+                                    }
+                                    // Metal's make_center_primary_ray_for_pixel: the pixel centre, no lens sample.
+                                    const Ray neighborRay = GenerateCameraRay(camera, width, height,
+                                                                              static_cast<uint32_t>(nx),
+                                                                              static_cast<uint32_t>(ny), rng,
+                                                                              /*deterministic=*/true);
+                                    HitInfo neighborHit;
+                                    if (!IntersectScene(sceneData, neighborRay, neighborHit) ||
+                                        neighborHit.materialIndex >= materialCount) {
+                                        ++tileRisReuseRejectedInvalidCount;
+                                        canonicalMis += 1.0f / pairCount;
+                                        continue;
+                                    }
+                                    // Metal's world_reuse_cell_compatible: at most one cell apart on each axis.
+                                    const simd::int3 neighborCell = worldCell(neighborHit.position);
+                                    if (risWorldReuse && (std::abs(neighborCell.x - currentCell.x) > 1 ||
+                                                          std::abs(neighborCell.y - currentCell.y) > 1 ||
+                                                          std::abs(neighborCell.z - currentCell.z) > 1)) {
+                                        ++tileRisReuseRejectedCellCount;
+                                        canonicalMis += 1.0f / pairCount;
+                                        continue;
+                                    }
+                                    const float depthRel =
+                                        std::fabs(hit.t - neighborHit.t) / std::max(hit.t, kEpsilon);
+                                    if (!(depthRel <= risReuseMaxDepthRel) || !std::isfinite(depthRel)) {
+                                        ++tileRisReuseRejectedDepthCount;
+                                        canonicalMis += 1.0f / pairCount;
+                                        continue;
+                                    }
+                                    const simd::float3 neighborNormal =
+                                        simd::dot(neighborHit.shadingNormal, neighborHit.shadingNormal) > 0.0f
+                                            ? neighborHit.shadingNormal : neighborHit.normal;
+                                    const float normalDot =
+                                        simd::dot(SafeNormalize(shadingNormal, simd_make_float3(0.0f, 0.0f, 0.0f)),
+                                                  SafeNormalize(neighborNormal, simd_make_float3(0.0f, 0.0f, 0.0f)));
+                                    if (!(normalDot >= risReuseMinNormalDot) || !std::isfinite(normalDot)) {
+                                        ++tileRisReuseRejectedNormalCount;
+                                        canonicalMis += 1.0f / pairCount;
+                                        continue;
+                                    }
+                                    ++tileRisReuseConsideredCount;
+                                    const PathTracerShaderTypes::MaterialData& neighborMaterial =
+                                        materials[neighborHit.materialIndex];
+                                    const simd::float3 neighborWo = simd::normalize(-neighborRay.direction);
+                                    if (canonicalValid) {
+                                        canonicalMis += CpuPairwiseMisCanonicalShare(
+                                            canonicalAreaTarget,
+                                            CpuReservoirWinnerPHatForHit(neighborHit, neighborMaterial, neighborNormal,
+                                                                         neighborWo, clampParams, canonicalWinner) *
+                                                CpuRisPayloadSolidAnglePerArea(neighborHit, canonicalWinner),
+                                            pairCount);
+                                    }
+                                    Rng neighborRng;
+                                    // Metal seeds ris_spatial's stream by the neighbour's pixel, ris_world's by its cell.
+                                    neighborRng.state = risWorldReuse
+                                        ? CpuPcgHash(rng.state ^
+                                                     (static_cast<uint32_t>(neighborCell.x) * 1664525u) ^
+                                                     (static_cast<uint32_t>(neighborCell.y) * 1013904223u) ^
+                                                     (static_cast<uint32_t>(neighborCell.z) * 747796405u) ^
+                                                     ((n + 1u) * 2891336453u))
+                                        : CpuPcgHash(rng.state ^
+                                                     (static_cast<uint32_t>(nx) * 1664525u) ^
+                                                     (static_cast<uint32_t>(ny) * 1013904223u) ^
+                                                     ((n + 1u) * 747796405u));
+                                    CpuReservoir neighborReservoir;
+                                    if (!CpuBuildRestirDiProviderReservoirForHit(sceneData, directionalLights, meshLights,
+                                                                                 neighborHit, neighborMaterial,
+                                                                                 neighborNormal, neighborWo, clampParams,
+                                                                                 risCandidates, neighborRng,
+                                                                                 neighborReservoir)) {
+                                        ++tileRisReuseRejectedInvalidCount;
+                                        continue;
+                                    }
+                                    const CpuRisSamplePayload& neighborWinner = neighborReservoir.winner;
+                                    const float areaTargetCurrent =
+                                        CpuReservoirWinnerPHatForHit(hit, material, shadingNormal, wo, clampParams,
+                                                                     neighborWinner) *
+                                        CpuRisPayloadSolidAnglePerArea(hit, neighborWinner);
+                                    const float areaTargetNeighbor =
+                                        CpuReservoirWinnerPHatForHit(neighborHit, neighborMaterial, neighborNormal,
+                                                                     neighborWo, clampParams, neighborWinner) *
+                                        CpuRisPayloadSolidAnglePerArea(neighborHit, neighborWinner);
+                                    const float mergeWeight = CpuPairwiseMisNeighborWeight(
+                                        areaTargetCurrent, areaTargetNeighbor, neighborReservoir.wSum, pairCount);
+                                    if (!(mergeWeight > 0.0f)) {
+                                        ++tileRisReuseRejectedInvalidCount;
+                                        continue;
+                                    }
+                                    CpuUpdateReservoir(merged, neighborWinner, mergeWeight, rng.nextFloat());
+                                    ++tileRisReuseAcceptedCount;
+                                }
+                                if (canonicalValid) {
+                                    CpuUpdateReservoir(merged, canonicalWinner, canonicalMis * reservoir.wSum,
+                                                       rng.nextFloat());
+                                }
+                                if (merged.valid) {
+                                    merged.M = risCandidates;  // every reservoir merged here holds risCandidates draws
+                                }
+                                reservoir = merged;
+                                reservoirValid = reservoir.valid && reservoir.M > 0u && reservoir.wSum > 0.0f;
+                            }
+                            // ris_temporal (Metal's megakernel, path_integrators.metal): from the second sample on, a
+                            // valid reservoir at the primary vertex merges the reservoir that Metal's previous frame
+                            // draws at the same hit, with random numbers seeded by the pixel and the previous sample.
+                            // Same hit and target, so the two merge by plain streaming: the wSums add and M grows by
+                            // the previous reservoir's M (merge_reservoir_winner).
+                            if (risTemporalReuse && depth == 0u && !subsurfaceExitVertex && reservoirValid &&
+                                hit.t > 0.0f && s > 0u) {
+                                ++tileRisTemporalVertexCount;
+                                Rng temporalRng;
+                                temporalRng.state = CpuPcgHash(settings.fixedRngSeed ^
+                                                               (static_cast<uint32_t>(x) * 1664525u) ^
+                                                               (static_cast<uint32_t>(y) * 1013904223u) ^
+                                                               ((s - 1u) * 9781u) ^ 0x9E3779B9u);
+                                CpuReservoir previousReservoir;
+                                if (CpuBuildRestirDiProviderReservoirForHit(sceneData, directionalLights, meshLights,
+                                                                            hit, material, shadingNormal, wo,
+                                                                            clampParams, risCandidates, temporalRng,
+                                                                            previousReservoir)) {
+                                    const float phatCurrent = CpuReservoirWinnerPHatForHit(
+                                        hit, material, shadingNormal, wo, clampParams, previousReservoir.winner);
+                                    if (phatCurrent > 0.0f && std::isfinite(phatCurrent) &&
+                                        previousReservoir.wSum > 0.0f && std::isfinite(previousReservoir.wSum)) {
+                                        CpuMergeReservoirWinner(reservoir, previousReservoir.winner,
+                                                                previousReservoir.wSum, previousReservoir.M,
+                                                                rng.nextFloat());
+                                        ++tileRisTemporalMergedCount;
+                                    }
+                                }
+                                reservoirValid = reservoir.valid && reservoir.M > 0u && reservoir.wSum > 0.0f;
+                            }
+                            // ris_regir (Metal's megakernel, path_integrators.metal): from the second sample on, the
+                            // primary vertex merges up to 4 probe reservoirs that Metal's ReGIR cache draws at this
+                            // hit, with random numbers seeded by its world cell and the samples 2, 3, 4 and 5 back
+                            // (1 back on the second sample). Same hit and target, so they merge by plain streaming: the
+                            // pixel's reservoir enters with a fixed share of risVertexCandidates, each probe adds its
+                            // wSum, and M counts every probe drawn, valid or not. As on Metal, this runs when the
+                            // pixel's own reservoir is empty too.
+                            if (risRegirReuse && depth == 0u && !subsurfaceExitVertex && hit.t > 0.0f && s > 0u) {
+                                ++tileRisRegirVertexCount;
+                                const uint32_t nominalM = risVertexCandidates;
+                                if (reservoir.valid && reservoir.M != nominalM) {
+                                    reservoir.wSum *= static_cast<float>(nominalM) / static_cast<float>(reservoir.M);
+                                }
+                                uint32_t mergedM = nominalM;
+                                const simd::int3 cacheCell = PathTracer::EmbreeWorldCell(hit.position, risWorldCellSize);
+                                const uint32_t firstSourceSample = s > 1u ? s - 2u : s - 1u;
+                                for (uint32_t probe = 0u; probe < 4u && probe <= firstSourceSample; ++probe) {
+                                    const uint32_t sourceSample = firstSourceSample - probe;
+                                    ++tileRisRegirProbeCount;
+                                    Rng cacheRng;
+                                    cacheRng.state = CpuPcgHash(settings.fixedRngSeed ^
+                                                                (static_cast<uint32_t>(cacheCell.x) * 1664525u) ^
+                                                                (static_cast<uint32_t>(cacheCell.y) * 1013904223u) ^
+                                                                (static_cast<uint32_t>(cacheCell.z) * 747796405u) ^
+                                                                (sourceSample * 9781u) ^ (probe * 0x9E3779B9u) ^
+                                                                0xD1B54A35u);
+                                    CpuReservoir cachedReservoir;
+                                    const bool cachedValid = CpuBuildRestirDiProviderReservoirForHit(
+                                        sceneData, directionalLights, meshLights, hit, material, shadingNormal, wo,
+                                        clampParams, nominalM, cacheRng, cachedReservoir);
+                                    mergedM += nominalM;
+                                    if (!cachedValid || !cachedReservoir.valid) {
+                                        continue;
+                                    }
+                                    CpuUpdateReservoir(reservoir, cachedReservoir.winner, cachedReservoir.wSum,
+                                                       rng.nextFloat());
+                                    ++tileRisRegirProbeMergedCount;
+                                }
+                                if (reservoir.valid) {
+                                    reservoir.M = mergedM;
+                                }
+                                reservoirValid = reservoir.valid && reservoir.M > 0u && reservoir.wSum > 0.0f;
+                            }
+                            if (reservoirValid) {
                                 const CpuRisSamplePayload& winner = reservoir.winner;
                                 const bool winnerDirectional = CpuRisPayloadIsDirectional(winner);
                                 const simd::float3 omegaL = CpuRisPayloadOmegaL(hit, winner);
@@ -9211,7 +9718,8 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                 const float winnerMisBsdfPdf = NeeMisBsdfPdf(bsdfEval, winnerCutoutBackLightUnsampled);
                                 const float winnerDrawPdf = static_cast<float>(risCandidates) * winner.pdf;
                                 const float risMisWeight =
-                                    (!risDirectMode || winnerDirectional || !(depth + 1u < settings.maxDepth) ||
+                                    (!risDirectMode || risReuseMis || winnerDirectional ||
+                                     !(depth + 1u < settings.maxDepth) ||
                                      !(winnerMisBsdfPdf > 0.0f) || !(winnerDrawPdf > 0.0f))
                                         ? 1.0f : winnerDrawPdf / (winnerDrawPdf + winnerMisBsdfPdf);
                                 if (cosThetaSurface > 0.0f && reservoirW > 0.0f && !bsdfEval.isDelta) {
@@ -10208,6 +10716,18 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
             approxShadowRayCount.fetch_add(tileShadowRayCount, std::memory_order_relaxed);
             volumeScatterEventCount.fetch_add(tileVolumeScatterCount, std::memory_order_relaxed);
             spectralCollapseCount.fetch_add(tileSpectralCollapseCount, std::memory_order_relaxed);
+            risReuseVertexCount.fetch_add(tileRisReuseVertexCount, std::memory_order_relaxed);
+            risReuseRejectedInvalidCount.fetch_add(tileRisReuseRejectedInvalidCount, std::memory_order_relaxed);
+            risReuseRejectedDepthCount.fetch_add(tileRisReuseRejectedDepthCount, std::memory_order_relaxed);
+            risReuseRejectedNormalCount.fetch_add(tileRisReuseRejectedNormalCount, std::memory_order_relaxed);
+            risReuseRejectedCellCount.fetch_add(tileRisReuseRejectedCellCount, std::memory_order_relaxed);
+            risReuseConsideredCount.fetch_add(tileRisReuseConsideredCount, std::memory_order_relaxed);
+            risReuseAcceptedCount.fetch_add(tileRisReuseAcceptedCount, std::memory_order_relaxed);
+            risTemporalVertexCount.fetch_add(tileRisTemporalVertexCount, std::memory_order_relaxed);
+            risTemporalMergedCount.fetch_add(tileRisTemporalMergedCount, std::memory_order_relaxed);
+            risRegirVertexCount.fetch_add(tileRisRegirVertexCount, std::memory_order_relaxed);
+            risRegirProbeCount.fetch_add(tileRisRegirProbeCount, std::memory_order_relaxed);
+            risRegirProbeMergedCount.fetch_add(tileRisRegirProbeMergedCount, std::memory_order_relaxed);
             for (size_t i = 0; i < tileMaxThroughputByBounce.size(); ++i) {
                 maxThroughputByBounce[i] =
                     std::max(maxThroughputByBounce[i], tileMaxThroughputByBounce[i]);
@@ -10241,6 +10761,31 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
     if ((verbose || statsMode) && lastReportedPercent.load(std::memory_order_relaxed) < 100u) {
         reportProgress(totalTiles);
         std::cout << std::endl;
+    }
+    if (risPairwiseReuse) {
+        std::cout << "[EmbreeRis] " << (risWorldReuse ? "ris_world" : "ris_spatial") << ": "
+                  << risReuseVertexCount.load(std::memory_order_relaxed)
+                  << " primary vertices; " << (risWorldReuse ? "candidates" : "neighbours")
+                  << " rejected (out of frame, miss or empty reservoir) "
+                  << risReuseRejectedInvalidCount.load(std::memory_order_relaxed);
+        if (risWorldReuse) {
+            std::cout << ", by world cell " << risReuseRejectedCellCount.load(std::memory_order_relaxed);
+        }
+        std::cout << ", by depth " << risReuseRejectedDepthCount.load(std::memory_order_relaxed) << ", by normal "
+                  << risReuseRejectedNormalCount.load(std::memory_order_relaxed) << "; considered "
+                  << risReuseConsideredCount.load(std::memory_order_relaxed) << ", winners merged "
+                  << risReuseAcceptedCount.load(std::memory_order_relaxed) << std::endl;
+    }
+    if (risTemporalReuse) {
+        std::cout << "[EmbreeRis] ris_temporal: " << risTemporalVertexCount.load(std::memory_order_relaxed)
+                  << " primary vertices with a valid reservoir from the second sample on; previous reservoirs merged "
+                  << risTemporalMergedCount.load(std::memory_order_relaxed) << std::endl;
+    }
+    if (risRegirReuse) {
+        std::cout << "[EmbreeRis] ris_regir: " << risRegirVertexCount.load(std::memory_order_relaxed)
+                  << " primary vertices from the second sample on; probes drawn "
+                  << risRegirProbeCount.load(std::memory_order_relaxed) << ", merged (valid reservoir) "
+                  << risRegirProbeMergedCount.load(std::memory_order_relaxed) << std::endl;
     }
     if (spectralConfig.enabled) {
         std::cout << "[EmbreeSpectral] " << spectralCollapseCount.load(std::memory_order_relaxed)
@@ -10335,9 +10880,13 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
     out.pbrMetrics.maxThroughputByBounce = std::move(maxThroughputByBounce);
     out.materialMrDebug = materialMrDebug;
     out.directLightAudit = directLightAudit;
+    out.performance.embreeInstancing = instancingReport;
 
     if (sceneData.scene) {
         rtcReleaseScene(sceneData.scene);
+    }
+    for (RTCScene instanceScene : sceneData.instanceScenes) {
+        rtcReleaseScene(instanceScene);
     }
     if (sceneData.device) {
         rtcReleaseDevice(sceneData.device);

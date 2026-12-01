@@ -34,7 +34,6 @@ struct FireflyClampParams {
 };
 
 inline float plastic_coat_roughness(const MaterialData material);
-inline float plastic_coat_f0(const MaterialData material);
 inline float3 plastic_specular_tint(const MaterialData material);
 inline float3 plastic_diffuse_transmission(const MaterialData material,
                                            const float cosThetaI,
@@ -482,6 +481,7 @@ inline float3 schlick_fresnel(const float3 f0, const float cosTheta) {
 }
 
 #include "../shared/closure_common.h"
+#include "../shared/plastic_coat_albedo.h"
 
 inline float ggx_lambda(const float alpha, const float cosTheta) {
     float absCosTheta = fabs(cosTheta);
@@ -601,17 +601,6 @@ inline float plastic_coat_thickness(const MaterialData material) {
     return max(material.coatParams.y, 0.0f);
 }
 
-inline float plastic_coat_fresnel_average(const MaterialData material) {
-    return clamp(material.coatParams.w, 0.0f, 1.0f);
-}
-
-inline float plastic_coat_f0(const MaterialData material) {
-    float eta = plastic_coat_ior(material);
-    float ratio = (eta - 1.0f) / max(eta + 1.0f, 1.0e-6f);
-    float f0 = ratio * ratio;
-    return clamp(f0, 0.0f, 0.999f);
-}
-
 inline float ior_from_f0(float f0) {
     float clamped = clamp(f0, 0.0f, 0.999f);
     float root = sqrt(clamped);
@@ -656,11 +645,14 @@ inline float3 plastic_diffuse_transmission(const MaterialData material,
     return clamp01(tint * attenuationI * attenuationO);
 }
 
-// Plastic (type 4): a diffuse base under a dielectric clear coat, evaluated as one BSDF:
-//   f = f_coat + (1 - F(cos_i)) * (1 - F(cos_o)) * (1 - Favg) * T(wi, wo) * occlusion * baseColor / pi
-// f_coat is the coat's GGX lobe with Schlick F (plastic_coat_f0) times the coat tint/absorption
-// (plastic_specular_tint); T is the tint/absorption along both coat crossings (plastic_diffuse_transmission) and
-// Favg the coat's hemispherical Fresnel average (coatParams.w).
+// Plastic (type 4): a diffuse base under a dielectric clear coat, evaluated as one BSDF, layered as Arnold's
+// standard_surface layers its specular over its base (albedo scaling):
+//   f = f_coat + (1 - E_coat(wo) * S) * T(wi, wo) * occlusion * baseColor / pi
+// f_coat is the coat's GGX lobe with the exact dielectric Fresnel (plastic_coat_fresnel_exact) times the coat
+// tint/absorption S (plastic_specular_tint); E_coat(wo) is that lobe's directional albedo without S
+// (plastic_coat_view_albedo, a table in shared/plastic_coat_albedo.h), so the base gets what the coat does not reflect
+// toward the view; T is the tint/absorption along both coat crossings (plastic_diffuse_transmission). The diffuse
+// term depends on wo only through E_coat(wo): like Arnold's, it is not reciprocal.
 // Sampling is one-sample MIS over {coat, diffuse}: the probabilities (albedo estimates at wo) only choose the lobe;
 // the sample is weighted by the full f * cos / pdf, pdf = p_coat * pdf_coat + p_diffuse * cos_i / pi, and
 // evaluation returns the same f and pdf. The coat pdf is the VNDF reflection density sample_ggx_vndf draws from.
@@ -679,12 +671,16 @@ inline float3 plastic_coat_crossing(const MaterialData material, const float cos
     return exp(-plastic_coat_absorption(material) * (thickness / max(cosTheta, 1.0e-3f)));
 }
 
-// The coat's exact dielectric Fresnel (unpolarized, from air into coatIOR). A coated random-walk subsurface material uses
-// it for its coat lobe and for the walk's crossing of the coat, as Arnold's standard_surface does; other plastics keep
-// Schlick's approximation (plastic_coat_f0).
+// The coat's exact dielectric Fresnel (unpolarized, from air into coatIOR). Every plastic coat lobe uses it, as Arnold's
+// standard_surface specular layer does, and a coated random walk uses it for its crossing of the coat.
 inline float plastic_coat_fresnel_exact(const MaterialData material, const float cosTheta) {
     float cosThetaT;
     return fresnel_dielectric_exact(clamp(cosTheta, 0.0f, 1.0f), 1.0f, plastic_coat_ior(material), cosThetaT);
+}
+
+// The directional albedo of the coat lobe (f_coat without the tint S) at view cosine `cosThetaO`.
+inline float plastic_coat_view_albedo(const MaterialData material, const float cosThetaO) {
+    return plastic_coat_albedo(cosThetaO, plastic_coat_roughness(material), plastic_coat_ior(material));
 }
 
 inline PlasticLobeProbabilities plastic_lobe_probabilities(const MaterialData material,
@@ -702,15 +698,14 @@ inline PlasticLobeProbabilities plastic_lobe_probabilities(const MaterialData ma
         probs.diffuse = 1.0f;
         return probs;
     }
-    float f0 = plastic_coat_f0(material);
-    float coatReflect = f0 + (1.0f - f0) * schlick_weight(cosThetaO);
-    probs.coat = coatReflect * luminance_rgb(plastic_specular_tint(material));
+    const float coatAlbedo = plastic_coat_view_albedo(material, cosThetaO);
+    const float3 specularTint = plastic_specular_tint(material);
+    probs.coat = coatAlbedo * luminance_rgb(specularTint);
     if (!specularOnly) {
-        // (1 - F(cos_i)) averages to 1 - (f0 + (1 - f0) / 21) over the cosine-weighted hemisphere; T at cos_i = 1.
-        float entering = (1.0f - f0) * (20.0f / 21.0f);
-        probs.diffuse = (1.0f - coatReflect) * entering * max(1.0f - plastic_coat_fresnel_average(material), 0.0f) *
-                        luminance_rgb(material_base_color(material) *
-                                      plastic_diffuse_transmission(material, 1.0f, cosThetaO));
+        // The diffuse term's albedo at wo, with T at cos_i = 1.
+        probs.diffuse = luminance_rgb(material_base_color(material) *
+                                      plastic_diffuse_transmission(material, 1.0f, cosThetaO) *
+                                      (float3(1.0f) - coatAlbedo * specularTint));
     }
     float sum = probs.coat + probs.diffuse;
     if (!(sum > 0.0f)) {
@@ -748,21 +743,17 @@ inline ClosureValuePdf plastic_closure_eval(const MaterialData material,
         res.pdf = lambert_pdf(normal, wi);
         return res;
     }
-    float3 f0 = float3(plastic_coat_f0(material));
     float3 wh = safe_normalize(wo + wi);
-    const float3 coatFresnel = (material.materialFlags & kMaterialFlagSubsurfaceCoatLobe) != 0u
-                                   ? float3(plastic_coat_fresnel_exact(material, dot(wi, wh)))
-                                   : schlick_fresnel(f0, dot(wi, wh));
     ClosureValuePdf coat = ggx_reflection_lobe(ggx_vndf_alpha(plastic_coat_roughness(material)),
                                                normal, cosThetaI, wo, wi,
-                                               coatFresnel * plastic_specular_tint(material),
+                                               plastic_coat_fresnel_exact(material, dot(wi, wh)) *
+                                                   plastic_specular_tint(material),
                                                clampParams);
     float3 diffuse = float3(0.0f);
     if (!specularOnly) {
         diffuse = material_base_color(material) * (clamp(diffuseOcclusion, 0.0f, 1.0f) / kPi) *
                   plastic_diffuse_transmission(material, cosThetaI, cosThetaO) *
-                  (float3(1.0f) - schlick_fresnel(f0, cosThetaI)) * (float3(1.0f) - schlick_fresnel(f0, cosThetaO)) *
-                  max(1.0f - plastic_coat_fresnel_average(material), 0.0f);
+                  (float3(1.0f) - plastic_coat_view_albedo(material, cosThetaO) * plastic_specular_tint(material));
     }
     res.value = max(coat.value + diffuse, float3(0.0f));
     res.pdf = probs.coat * coat.pdf + probs.diffuse * lambert_pdf(normal, wi);
@@ -1198,12 +1189,12 @@ inline MaterialData subsurface_dense_limit_material(const MaterialData material)
 //   the material becomes its dense limit.
 // - Random walk without a coat: the walk runs.
 // - Random walk with a coat: one-sample choice between the coat lobe and the walk, with the plastic closure's lobe
-//   probabilities. The coat lobe is shaded here as plastic with a black base and the exact dielectric Fresnel
-//   (kMaterialFlagSubsurfaceCoatLobe). The walk takes the coat's (1 - F) and crossing for the view direction here, and
+//   probabilities. The coat lobe is shaded here as plastic with a black base (the plastic closure's coat lobe, with
+//   the exact dielectric Fresnel). The walk takes the coat's (1 - F) and crossing for the view direction here, and
 //   only the coat's tint and light-side absorption at its exit point (kMaterialFlagSubsurfaceExit). This is Arnold's
-//   layering (backlog #49): the walk under the coat is weighted once, by what the coat does not reflect toward the view.
-// `coatNormal` is the coat's normal: the shading normal, or the material's mapped normal (backlog #47,
-// subsurface_coat_mapped_normal). It sets the lobe probabilities; on kSubsurfaceVertexCoat the caller shades the coat lobe
+//   layering: the walk under the coat is weighted once, by what the coat does not reflect toward the view.
+// `coatNormal` is the coat's normal: the shading normal, or the material's mapped normal
+// (subsurface_coat_mapped_normal). It sets the lobe probabilities; on kSubsurfaceVertexCoat the caller shades the coat lobe
 // at it. The walk's view-side crossing and Fresnel weight stay on the shading normal, and the walk starts from `rec`. The
 // map changes the walk's value through the lobe choice and through the coat light it sends below the shading normal.
 inline uint subsurface_vertex_begin(constant PathtraceUniforms& uniforms,
@@ -1253,7 +1244,6 @@ inline uint subsurface_vertex_begin(constant PathtraceUniforms& uniforms,
                     // The coat sample stays above the surface: nothing is lost on this pick. It ends at the coat
                     // vertex, with no walk to run or count.
                     plastic.baseColorRoughness.xyz = float3(0.0f);
-                    plastic.materialFlags |= kMaterialFlagSubsurfaceCoatLobe;
                     material = plastic;
                     throughput = float3(0.0f);
                     return kSubsurfaceVertexCoat;
@@ -1265,7 +1255,6 @@ inline uint subsurface_vertex_begin(constant PathtraceUniforms& uniforms,
             }
         }
         plastic.baseColorRoughness.xyz = float3(0.0f);
-        plastic.materialFlags |= kMaterialFlagSubsurfaceCoatLobe;
         material = plastic;
         throughput /= probs.coat * coatShare;
         return kSubsurfaceVertexCoat;

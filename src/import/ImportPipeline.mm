@@ -2980,14 +2980,15 @@ struct SelectionChild {
 
 // Cinema 4D polygon selections (gate: C4dPolygonSelectionRuleApplies). Under each parent, a "*_Polygon_Selection*"
 // mesh's material wins over a sibling's coincident triangles: those are dropped from the sibling (the base mesh), and
-// its other triangles stay. Of two selections that coincide with the same material, the first keeps the triangles.
-// Selections that coincide with different materials are logged as unresolved and both kept: the file does not record
-// C4D's tag order. Fills ctx.c4dKeptFaces; ConvertNode writes a filtered primitive for those meshes.
+// its other triangles stay. Of two or more selections that coincide, the earliest in the file's child order keeps the
+// triangles and the later ones drop them, whatever their materials (Dario, 2026-11-26). The file does not record C4D's
+// tag order; the earlier sibling keeps the look hardware ray tracing showed with both kept. Fills
+// ctx.c4dKeptFaces; ConvertNode writes a filtered primitive for those meshes.
 void ApplyC4dPolygonSelectionRule(ImportContext& ctx) {
     struct Drop { std::string parent, base, selection; size_t dropped = 0, total = 0; bool duplicate = false; };
-    struct Unresolved { std::string parent, a, b, materialA, materialB; size_t count = 0; };
+    struct Resolved { std::string parent, earlier, later, materialEarlier, materialLater; size_t count = 0; };
     std::vector<Drop> drops;
-    std::vector<Unresolved> unresolved;
+    std::vector<Resolved> resolved;
     std::unordered_map<const aiNode*, std::unordered_map<unsigned int, std::vector<uint32_t>>> kept;
     auto materialName = [&](const aiMesh* mesh) {
         const int index = std::min<int>(mesh->mMaterialIndex, static_cast<int>(ctx.materials.size()) - 1);
@@ -3009,49 +3010,51 @@ void ApplyC4dPolygonSelectionRule(ImportContext& ctx) {
         if (!anySelection) {
             return;
         }
-        // Each selection's triangles, after its own earlier duplicates are removed.
+        // Each selection's triangles, after those an earlier selection holds are removed. A triangle is kept by one
+        // selection only: the earliest that holds it.
         std::vector<std::pair<const SelectionChild*, std::vector<std::pair<std::string, TriangleKeySet>>>> selections;
         for (const SelectionChild& c : children) {
             if (!c.selection) continue;
             std::vector<std::pair<std::string, TriangleKeySet>> perMaterial;
             for (unsigned int m = 0; m < c.node->mNumMeshes; ++m) {
                 const aiMesh* mesh = ctx.scene->mMeshes[c.node->mMeshes[m]];
+                const std::string material = materialName(mesh);
                 std::vector<uint32_t> keepFaces;
                 size_t duplicateDrops = 0;
+                std::map<std::pair<size_t, size_t>, size_t> droppedTo;  // (earlier selection, its mesh slot) -> count
                 TriangleKeySet keys;
                 for (unsigned int f = 0; f < mesh->mNumFaces; ++f) {
                     const aiFace& face = mesh->mFaces[f];
                     if (face.mNumIndices != 3) continue;
                     const TriangleKey key = KeyOfTriangle(mesh, face, c.world);
-                    bool duplicate = false;
-                    for (const auto& [earlier, earlierSets] : selections) {
-                        for (const auto& [mat, set] : earlierSets) {
-                            if (mat == materialName(mesh) && set.count(key)) { duplicate = true; break; }
+                    bool dropped = false;
+                    for (size_t s = 0; s < selections.size() && !dropped; ++s) {
+                        const auto& earlierSets = selections[s].second;
+                        for (size_t k = 0; k < earlierSets.size(); ++k) {
+                            if (!earlierSets[k].second.count(key)) continue;
+                            if (earlierSets[k].first == material) ++duplicateDrops; else droppedTo[{s, k}] += 1;
+                            dropped = true;
+                            break;
                         }
-                        if (duplicate) break;
                     }
-                    if (duplicate) { ++duplicateDrops; continue; }
+                    if (dropped) continue;
                     keepFaces.push_back(f);
                     keys.insert(key);
                 }
-                if (duplicateDrops > 0) {
+                if (duplicateDrops > 0 || !droppedTo.empty()) {
                     kept[c.node][m] = keepFaces;
+                }
+                if (duplicateDrops > 0) {
                     drops.push_back({parent->mName.C_Str(), c.node->mName.C_Str(), "(earlier same-material selection)",
                                      duplicateDrops, mesh->mNumFaces, true});
                 }
-                perMaterial.emplace_back(materialName(mesh), std::move(keys));
-            }
-            // Coincidence with an earlier selection of a different material: logged, both kept.
-            for (const auto& [earlier, earlierSets] : selections) {
-                for (const auto& [matA, setA] : earlierSets) {
-                    for (const auto& [matB, setB] : perMaterial) {
-                        if (matA == matB) continue;
-                        size_t count = 0;
-                        for (const TriangleKey& k : setB) count += setA.count(k);
-                        if (count) unresolved.push_back({parent->mName.C_Str(), earlier->node->mName.C_Str(),
-                                                         c.node->mName.C_Str(), matA, matB, count});
-                    }
+                // Coincidence with an earlier selection of a different material: the earlier one keeps the triangles.
+                for (const auto& [winner, count] : droppedTo) {
+                    resolved.push_back({parent->mName.C_Str(), selections[winner.first].first->node->mName.C_Str(),
+                                        c.node->mName.C_Str(), selections[winner.first].second[winner.second].first,
+                                        material, count});
                 }
+                perMaterial.emplace_back(material, std::move(keys));
             }
             selections.emplace_back(&c, std::move(perMaterial));
         }
@@ -3101,20 +3104,16 @@ void ApplyC4dPolygonSelectionRule(ImportContext& ctx) {
                   << " | dropped " << d.dropped << " of " << d.total << " triangles" << std::endl;
         totalDropped += d.dropped;
     }
-    size_t unresolvedTriangles = 0;
-    for (const Unresolved& u : unresolved) {
-        std::cout << "[Import] C4D selection: parent " << u.parent << " | selections " << u.a << " (" << u.materialA
-                  << ") and " << u.b << " (" << u.materialB << ") coincide on " << u.count
-                  << " triangles; unresolved, both kept" << std::endl;
-        unresolvedTriangles += u.count;
+    size_t resolvedTriangles = 0;
+    for (const Resolved& r : resolved) {
+        std::cout << "[Import] C4D selection: parent " << r.parent << " | selections " << r.earlier << " ("
+                  << r.materialEarlier << ") and " << r.later << " (" << r.materialLater << ") coincide on " << r.count
+                  << " triangles; the earlier keeps them, the later drops them" << std::endl;
+        resolvedTriangles += r.count;
     }
     std::cout << "[Import] C4D polygon selections: dropped " << totalDropped << " triangles in " << drops.size()
-              << " pairs; " << unresolved.size() << " different-material selection overlaps (" << unresolvedTriangles
-              << " triangles) left unresolved" << std::endl;
-    if (!unresolved.empty()) {
-        ctx.warnings.push_back(std::to_string(unresolved.size()) +
-                               " C4D polygon selections coincide with a different material; both kept");
-    }
+              << " pairs; " << resolved.size() << " different-material selection overlaps (" << resolvedTriangles
+              << " triangles) resolved, the earlier sibling keeps them; 0 left unresolved" << std::endl;
     ctx.c4dKeptFaces = std::move(kept);
 }
 

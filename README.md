@@ -9,11 +9,12 @@ for parity checks. The renderer has deterministic headless output and a
 static-scene import pipeline. Its research lighting systems are off by default;
 each one is enabled through its own CLI flag.
 
-The current release is `v4.1.0`. Development happens in a private line, and each
+The current release is `v4.2.0`. Development happens in a private line, and each
 release is imported into this repository as a single snapshot commit. What
 changed since `v3.0.0` is in [CHANGELOG.md](CHANGELOG.md),
-[release_notes/v4.0.0.md](release_notes/v4.0.0.md) and
-[release_notes/v4.1.0.md](release_notes/v4.1.0.md).
+[release_notes/v4.0.0.md](release_notes/v4.0.0.md),
+[release_notes/v4.1.0.md](release_notes/v4.1.0.md) and
+[release_notes/v4.2.0.md](release_notes/v4.2.0.md).
 
 ## Current Status
 
@@ -25,15 +26,15 @@ Implemented/runnable, or Production-complete.
 | System | Label | Notes |
 | --- | --- | --- |
 | Metal megakernel path tracer, hardware ray tracing with a software BVH fallback | Production-complete | The default renderer. Headless output is deterministic. A fallback from hardware to software ray tracing is logged, and `--force-hwrt` / `--force-swrt` make a run fail instead. |
-| Metal wavefront execution (`--executionMode=wavefront`) | Implemented/runnable | Matches the megakernel on the scenes measured. Runs `ris_spatial` as plain RIS and logs it. |
-| Embree CPU reference backend | Implemented/runnable | For parity checks against Metal. Runs Metal's random-walk subsurface and the Bitterli scenes' source closures. Since v4.1.0 it also runs Metal's homogeneous media, hero-wavelength spectral mode and plain RIS; the RIS reuse modes render plain RIS and log a warning. Refuses by name the features it does not implement. |
+| Metal wavefront execution (`--executionMode=wavefront`) | Implemented/runnable | Matches the megakernel on the scenes measured. Runs `ris_spatial`'s reuse through `ris_world`'s merge (1 to 4 neighbours 1 pixel away). |
+| Embree CPU reference backend | Implemented/runnable | For parity checks against Metal. Runs Metal's random-walk subsurface and the Bitterli scenes' source closures. Since v4.1.0 it also runs Metal's homogeneous media, hero-wavelength spectral mode and plain RIS, and since v4.2.0 the reuse of `ris_spatial`, `ris_world`, `ris_temporal` and `ris_regir`. Refuses by name the features it does not implement. |
 | glTF 2.0 PBR, KHR transmission (thin-walled, without volume), KTX2 textures | Implemented/runnable | |
 | `PathTracerImport` (Assimp, static scenes) | Implemented/runnable | One texture V-origin rule for every source format. |
 | OIDN denoise | Production-complete | When the vendored native libraries are present; CMake disables it otherwise. |
 | SVGF denoise | Prototype | Gated. |
 | Direct light: `legacy`, `baseline_emissive` | Production-complete | |
 | Direct light: `ris` | Implemented/runnable | |
-| `ris_spatial` | Implemented/runnable | Unbiased on the megakernel (2.33004 against the exact 2.33005 on an analytic sun-plane test). Plain RIS on the wavefront, logged. |
+| `ris_spatial` | Implemented/runnable | Unbiased on the megakernel (2.33004 against the exact 2.33005 on an analytic sun-plane test), and on the wavefront since v4.1.0 (2.33004). |
 | `ris_world` | Implemented/runnable | Unbiased on both executors, with and without hardware ray tracing (2.33004 on the sun-plane test). |
 | ReGIR (`ris_regir`) and the DI+ReGIR hybrid (`restir_di_regir_hybrid`) | Prototype | Both give 2.33004 on the sun-plane test. |
 | ReSTIR DI, fused path (`restir_di`) | Implemented/runnable | Exact on the sun-plane test. |
@@ -90,7 +91,7 @@ mode context, backend, profile, and execution mode where applicable.
 
 ## Renderings Gallery
 
-Every image below is a v4.0.0 release render at 1920x1080, made with the
+Every image below is a v4.2.0 release render at 1920x1080, made with the
 headless renderer and denoised with OIDN (albedo and normal guides). Metal
 images use 1024 samples per pixel; the two Embree images use 256. Each caption
 names the scene ID, so the image can be reproduced from the asset pack (see
@@ -104,7 +105,7 @@ names the scene ID, so the image can be reproduced from the asset pack (see
 | ![San Miguel balcony in sunlight](Images/Gallery/san_miguel_balcony_sun_restir_mk_1920x1080_1024spp.jpg)<br>San Miguel, balcony: `san_miguel_balcony_sun_restir`, megakernel. | ![San Miguel courtyard in sunlight](Images/Gallery/san_miguel_2_restir_sunlit_alternate_mk_1920x1080_1024spp.jpg)<br>San Miguel, courtyard: `san_miguel_2_restir_sunlit_alternate`, megakernel. |
 | ![Sponza in sunlight](Images/Gallery/sponza_sunlight_hdri_restir_mk_1920x1080_1024spp.jpg)<br>Sponza: `sponza_sunlight_hdri_restir`, megakernel, `restir_di`. | ![Unreal Engine Sun Temple](Images/Gallery/sun_temple_mk_1920x1080_1024spp.jpg)<br>Sun Temple: `sun_temple`, megakernel. Asset CC BY-NC-SA 4.0 (Epic Games, via NVIDIA ORCA). |
 | ![NVIDIA Emerald Square by day](Images/Gallery/emerald_square_day_wf_1920x1080_1024spp.jpg)<br>Emerald Square, day: `emerald_square_day`, wavefront. Asset CC BY-NC-SA 3.0 (NVIDIA ORCA). | ![NVIDIA Emerald Square at dusk](Images/Gallery/emerald_square_dusk_wf_1920x1080_1024spp.jpg)<br>Emerald Square, dusk: `emerald_square_dusk`, wavefront. Asset CC BY-NC-SA 3.0 (NVIDIA ORCA). |
-| ![Barcelona Pavilion by day](Images/Gallery/barcelona_pavilion_day_mk_1920x1080_1024spp.jpg)<br>Barcelona Pavilion, day: `barcelona_pavilion_day`, megakernel. | ![Barcelona Pavilion at night](Images/Gallery/barcelona_pavilion_night_mk_1920x1080_1024spp.jpg)<br>Barcelona Pavilion, night: `barcelona_pavilion_night`, megakernel. |
+| ![Barcelona Pavilion by day](Images/Gallery/barcelona_pavilion_day_mk_1920x1080_1024spp.jpg)<br>Barcelona Pavilion, day: `barcelona_pavilion_day`, megakernel. | ![Barcelona Pavilion at night](Images/Gallery/barcelona_pavilion_night_wf_1920x1080_1024spp.jpg)<br>Barcelona Pavilion, night: `barcelona_pavilion_night`, wavefront. |
 | ![Zero-Day, Measure Seven](Images/Gallery/zero_day_measure_seven_mk_1920x1080_1024spp.jpg)<br>Zero-Day, Measure Seven: `zero_day_measure_seven`, megakernel. | |
 
 ### Bitterli Scenes
