@@ -8,6 +8,7 @@
 #include <string>
 
 #include "headless/MetalHeadlessRenderer.h"
+#include "renderer/LoadMemoryLog.h"
 #include "MetalRenderer.h"
 #include "renderer/SceneResources.h"
 #include "renderer/SettingsUtils.h"
@@ -82,6 +83,7 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
         error = "Failed to load scene: " + scene.source;
         return false;
     }
+    PathTracerLoadMemory::Log("scene loaded (headless)", UINT64_MAX);
 
     renderer.applySettings(rendererSettings, true);
 
@@ -209,6 +211,7 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
     bool hardwareRaytracingFallbackActive = false;
     std::string hardwareRaytracingFallbackReason;
     std::string megakernelIntegratePipeline;
+    std::string softwareFallbackBvh;
     uint64_t sssWalkStats[5] = {};
     std::vector<HeadlessRenderOutput::PerformanceSummary::SssWalkMaterialStats> sssWalkMaterials;
     uint32_t sssMaxSteps = 0;
@@ -485,6 +488,7 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
             hardwareRaytracingFallbackReason =
                 statsSnapshot.hardwareRaytracingFallbackReason;
             megakernelIntegratePipeline = statsSnapshot.megakernelIntegratePipeline;
+            softwareFallbackBvh = statsSnapshot.softwareFallbackBvh;
             std::copy(std::begin(statsSnapshot.sssWalkStats), std::end(statsSnapshot.sssWalkStats), sssWalkStats);
             sssWalkMaterials.clear();
             for (const auto& entry : statsSnapshot.sssWalkMaterials) {
@@ -829,6 +833,7 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
     out.performance.hardwareRaytracingFallbackActive = hardwareRaytracingFallbackActive;
     out.performance.hardwareRaytracingFallbackReason = hardwareRaytracingFallbackReason;
     out.performance.megakernelIntegratePipeline = megakernelIntegratePipeline;
+    out.performance.softwareFallbackBvh = softwareFallbackBvh;
     std::copy(std::begin(sssWalkStats), std::end(sssWalkStats), out.performance.sssWalkStats);
     out.performance.sssWalkMaterials = sssWalkMaterials;
     out.performance.sssMaxSteps = sssMaxSteps;

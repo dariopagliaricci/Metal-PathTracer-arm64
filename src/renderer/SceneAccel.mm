@@ -1,4 +1,5 @@
 #import "renderer/SceneAccel.h"
+#include "renderer/LoadMemoryLog.h"
 
 #import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -9,6 +10,7 @@
 
 #define TINYBVH_IMPLEMENTATION
 #include "tiny_bvh.h"
+#include "renderer/SoftwareBlasPacking.h"
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -24,7 +27,144 @@ namespace PathTracer {
 
 namespace {
 
+std::mutex& SoftwareBvhStateMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+SoftwareBvhReport& SoftwareBvhLastReport() {
+    static SoftwareBvhReport report;
+    return report;
+}
+
+std::atomic<int>& SoftwareBvhValidationOverride() {
+    static std::atomic<int> value{-1};  // -1: not set; then 0 or 1
+    return value;
+}
+
+void StoreSoftwareBvhReport(const SoftwareBvhReport& report) {
+    std::lock_guard<std::mutex> lock(SoftwareBvhStateMutex());
+    SoftwareBvhLastReport() = report;
+}
+
+}  // namespace
+
+void SetSoftwareBvhValidation(bool enabled) {
+    SoftwareBvhValidationOverride().store(enabled ? 1 : 0);
+}
+
+bool SoftwareBvhValidationEnabled() {
+    const int forced = SoftwareBvhValidationOverride().load();
+    if (forced >= 0) {
+        return forced == 1;
+    }
+    if (const char* env = std::getenv("PT_VALIDATE_SOFTWARE_BVH")) {
+        return env[0] == '1';
+    }
+#ifndef NDEBUG
+    return true;
+#else
+    return false;
+#endif
+}
+
+SoftwareBvhReport LastSoftwareBvhReport() {
+    std::lock_guard<std::mutex> lock(SoftwareBvhStateMutex());
+    return SoftwareBvhLastReport();
+}
+
+const char* SoftwareBvhBuildQualityName(SoftwareBvhBuildQuality quality) {
+    switch (quality) {
+        case SoftwareBvhBuildQuality::Hq:
+            return "hq";
+        case SoftwareBvhBuildQuality::HqOptimized:
+            return "hq_optimized";
+        case SoftwareBvhBuildQuality::Standard:
+        default:
+            return "standard";
+    }
+}
+
+bool ParseSoftwareBvhBuildQuality(const std::string& text, SoftwareBvhBuildQuality& outQuality) {
+    if (text == "standard") {
+        outQuality = SoftwareBvhBuildQuality::Standard;
+    } else if (text == "hq") {
+        outQuality = SoftwareBvhBuildQuality::Hq;
+    } else if (text == "hq_optimized") {
+        outQuality = SoftwareBvhBuildQuality::HqOptimized;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+std::atomic<int>& SoftwareBvhBuildQualityOverride() {
+    static std::atomic<int> value{-1};  // -1: not set; then a SoftwareBvhBuildQuality
+    return value;
+}
+
+}  // namespace
+
+void SetSoftwareBvhBuildQuality(SoftwareBvhBuildQuality quality) {
+    SoftwareBvhBuildQualityOverride().store(static_cast<int>(quality));
+}
+
+SoftwareBvhBuildQuality SoftwareBvhBuildQualitySetting() {
+    const int forced = SoftwareBvhBuildQualityOverride().load();
+    if (forced >= 0) {
+        return static_cast<SoftwareBvhBuildQuality>(forced);
+    }
+    if (const char* env = std::getenv("PT_SOFTWARE_BVH_QUALITY")) {
+        SoftwareBvhBuildQuality quality = SoftwareBvhBuildQuality::Standard;
+        if (ParseSoftwareBvhBuildQuality(env, quality)) {
+            return quality;
+        }
+        static std::once_flag warned;
+        std::call_once(warned, [env]() {
+            NSLog(@"[SoftwareBVH] warning: PT_SOFTWARE_BVH_QUALITY=%s is not standard, hq or hq_optimized; "
+                  @"using standard",
+                  env);
+        });
+    }
+    return SoftwareBvhBuildQuality::Standard;
+}
+
+namespace {
+
 constexpr NSUInteger kIncrementalBlasBatchSize = 1u;
+
+// Builds one software BLAS at the given build quality. Both build sites (rebuild and estimateBuildStats) call this,
+// so the estimate counts the tree that is built.
+// - standard: TinyBVH 1.9.2's Build() runs the Bonsai builder on Apple Silicon, which gives other trees than 1.6.7.
+//   With useSIMDifavailable off it runs the scalar reference binned SAH builder, the algorithm of 1.6.7's Build(), so
+//   the trees keep 1.6.7's splits. One difference remains: 1.9.2 does not split a node whose bounds have zero surface
+//   area (only degenerate triangles, which no ray hits), so such leaves can be larger.
+// - hq: BuildHQ(), which on Apple Silicon is the Bonsai builder with spatial splits (not the binned SBVH). One
+//   triangle can then sit in several leaves, so idxCount can exceed the triangle count.
+// - hq_optimized: hq followed by Optimize() (settings.postOptimize), which reinserts subtrees to lower the SAH cost.
+// hq and hq_optimized trees always get the leaf-depth check against the traversal stack, also in Release with
+// validation off; a BLAS whose hq tree is too deep is rebuilt at standard (BuildSoftwareBlasTree), and rebuild()
+// logs it by mesh and reports it in the software_bvh metadata.
+const char* SoftwareBlasBuilderName(SoftwareBvhBuildQuality quality) {
+    switch (quality) {
+        case SoftwareBvhBuildQuality::Hq:
+            return "bonsai_hq";
+        case SoftwareBvhBuildQuality::HqOptimized:
+            return "bonsai_hq+optimize";
+        case SoftwareBvhBuildQuality::Standard:
+        default:
+            return "reference";
+    }
+}
+
+SoftwareBlasBuild buildSoftwareBlas(tinybvh::BVH& blas, const tinybvh::bvhvec4* vertices, uint32_t triangleCount,
+                                    SoftwareBvhBuildQuality quality) {
+    const bool hq = quality == SoftwareBvhBuildQuality::Hq || quality == SoftwareBvhBuildQuality::HqOptimized;
+    const bool optimize = quality == SoftwareBvhBuildQuality::HqOptimized;
+    return BuildSoftwareBlasTree(blas, vertices, triangleCount, hq, optimize, kSoftwareBvhTraversalStackSize);
+}
 
 // Shared signal struct captured by GPU completion handlers.
 // Using shared_ptr ensures the struct stays alive even if MetalRtAccel is
@@ -393,6 +533,14 @@ public:
         : m_bvhBuilder(std::make_unique<BvhBuilder>(4)) {
     }
 
+    // True while this BVH is the debug companion that MetalRtAccel builds next to the hardware structures: it is
+    // always built at standard quality, so the build quality setting never slows or changes hardware loads.
+    void setHardwareCompanion(bool companion) { m_hardwareCompanion = companion; }
+
+    SoftwareBvhBuildQuality effectiveBuildQuality() const {
+        return m_hardwareCompanion ? SoftwareBvhBuildQuality::Standard : SoftwareBvhBuildQualitySetting();
+    }
+
     void rebuild(const SceneAccelBuildInput& input,
                  IntersectionProvider& outProvider) override {
         m_primitiveCount = 0;
@@ -426,6 +574,7 @@ public:
             struct SharedBlas {
                 uint32_t nodeBase;
                 uint32_t primBase;
+                uint32_t primIndexCount;  // TinyBVH's idxCount; spatial splits make it larger than the triangle count
                 uint32_t usedNodeCount;
                 simd::float3 localMin;
                 simd::float3 localMax;
@@ -433,6 +582,14 @@ public:
             std::unordered_map<MeshGeometryKey, SharedBlas, MeshGeometryKeyHasher> sharedBlasByGeometry;
             uint32_t sharedBlasInstanceCount = 0u;
             uint32_t instancePrimitiveCount = 0u;  // triangles over all instances, as reported before the sharing
+            // Tree validation (SoftwareBvhValidationEnabled): each packed BLAS is checked once, after it is packed.
+            const bool validateTrees = SoftwareBvhValidationEnabled();
+            const SoftwareBvhBuildQuality buildQuality = effectiveBuildQuality();
+            uint32_t uniqueBlasPacked = 0u;
+            uint64_t uniqueBlasTriangles = 0u;
+            uint32_t maxLeafDepth = 0u;
+            double validationMs = 0.0;
+            std::vector<std::string> validationFailures;
             // One BLAS, built from the mesh's object-space vertices exactly as the serial loop below used to build it,
             // returned as copies of tinybvh's nodes and primitive order so the loop can pack it in its original place.
             struct BuiltBlas {
@@ -441,8 +598,14 @@ public:
                 uint32_t usedNodeCount = 0u;
                 simd::float3 localMin{};
                 simd::float3 localMax{};
+                SoftwareBlasBuild build;  // hq requests: measured leaf depth, and whether it fell back to standard
             };
-            auto buildBlas = [](const SceneAccelMeshInput& mesh, BuiltBlas& out) {
+            // hq and hq_optimized: the build always measures each tree's leaf depth (BuildSoftwareBlasTree).
+            const bool hqBuild = buildQuality != SoftwareBvhBuildQuality::Standard;
+            uint32_t hqMaxLeafDepth = 0u;  // deepest leaf over the kept trees
+            std::vector<std::string> depthFallbacks;  // BLAS rebuilt at standard because the hq tree was too deep
+            std::vector<std::string> depthFailures;   // BLAS whose standard rebuild is still too deep
+            auto buildBlas = [buildQuality](const SceneAccelMeshInput& mesh, BuiltBlas& out) {
                 const uint32_t triCount = mesh.indexCount / 3u;
                 const uint8_t* vbase = reinterpret_cast<const uint8_t*>([mesh.vertexBuffer contents]);
                 const uint32_t* indices = reinterpret_cast<const uint32_t*>([mesh.indexBuffer contents]);
@@ -490,12 +653,12 @@ public:
 
                 // Build BLAS using tinyBVH
                 tinybvh::BVH blas;
-                blas.Build(blasVerts.data(), triCount);
+                out.build = buildSoftwareBlas(blas, blasVerts.data(), triCount, buildQuality);
 
                 // Convert tinyBVH nodes to our format and pack them
                 out.usedNodeCount = blas.usedNodes;
                 out.nodes.assign(blas.bvhNode, blas.bvhNode + blas.usedNodes);
-                out.primIdx.assign(blas.primIdx, blas.primIdx + triCount);
+                out.primIdx.assign(blas.primIdx, blas.primIdx + blas.idxCount);
                 out.localMin = localMin;
                 out.localMax = localMax;
             };
@@ -582,6 +745,7 @@ public:
                 };
                 uint32_t nodeBase = 0u;
                 uint32_t primBase = 0u;
+                uint32_t primIndexCount = 0u;
                 uint32_t usedNodeCount = 0u;
                 simd::float3 localMin{};
                 simd::float3 localMax{};
@@ -589,6 +753,7 @@ public:
                 if (shared != sharedBlasByGeometry.end()) {
                     nodeBase = shared->second.nodeBase;
                     primBase = shared->second.primBase;
+                    primIndexCount = shared->second.primIndexCount;
                     usedNodeCount = shared->second.usedNodeCount;
                     localMin = shared->second.localMin;
                     localMax = shared->second.localMax;
@@ -604,44 +769,56 @@ public:
                     nodeBase = static_cast<uint32_t>(packedBlasNodes.size());
                     primBase = static_cast<uint32_t>(packedBlasPrimIndices.size());
 
-                    // tinyBVH uses node index 0 and 1 is typically reserved, start from node 2
+                    // TinyBVH leaves node 1 unused; it is copied but no child points to it.
                     usedNodeCount = built.usedNodeCount;
-                    const uint32_t invalidIndex = std::numeric_limits<uint32_t>::max();
                     for (uint32_t n = 0; n < usedNodeCount; ++n) {
-                        const tinybvh::BVH::BVHNode& srcNode = built.nodes[n];
-                        PathTracerShaderTypes::BvhNode dstNode{};
-                        dstNode.boundsMin = simd_make_float4(srcNode.aabbMin.x, srcNode.aabbMin.y, srcNode.aabbMin.z, 0.0f);
-                        dstNode.boundsMax = simd_make_float4(srcNode.aabbMax.x, srcNode.aabbMax.y, srcNode.aabbMax.z, 0.0f);
-                        if (srcNode.triCount > 0) {
-                            // Leaf nodes refer to triangle ranges; no child nodes.
-                            dstNode.leftChild = invalidIndex;
-                            dstNode.rightChild = invalidIndex;
-                            dstNode.primitiveOffset = srcNode.leftFirst;
-                            dstNode.primitiveCount = srcNode.triCount;
-                        } else {
-                            // Interior nodes reference children relative to this mesh's node segment.
-                            uint32_t leftChildIndex = nodeBase + srcNode.leftFirst;
-                            uint32_t rightChildIndex = nodeBase + srcNode.leftFirst + 1;
-                            if (srcNode.leftFirst >= usedNodeCount) {
-                                leftChildIndex = invalidIndex;
-                            }
-                            if ((srcNode.leftFirst + 1u) >= usedNodeCount) {
-                                rightChildIndex = invalidIndex;
-                            }
-                            dstNode.leftChild = leftChildIndex;
-                            dstNode.rightChild = rightChildIndex;
-                            dstNode.primitiveOffset = 0;
-                            dstNode.primitiveCount = 0;
-                        }
-                        packedBlasNodes.push_back(dstNode);
+                        packedBlasNodes.push_back(PackSoftwareBlasNode(built.nodes[n], nodeBase, usedNodeCount));
                     }
 
-                    // Pack primitive indices from tinyBVH
-                    for (uint32_t p = 0; p < triCount; ++p) {
-                        packedBlasPrimIndices.push_back(built.primIdx[p]);
+                    // Pack all idxCount primitive indices from tinyBVH: leaf ranges index into them, and with spatial
+                    // splits one triangle appears in several leaves, so there can be more indices than triangles.
+                    primIndexCount = static_cast<uint32_t>(built.primIdx.size());
+                    packedBlasPrimIndices.insert(packedBlasPrimIndices.end(), built.primIdx.begin(), built.primIdx.end());
+                    ++uniqueBlasPacked;
+                    uniqueBlasTriangles += triCount;
+                    if (hqBuild) {
+                        const SoftwareBlasBuild& b = built.build;
+                        if (b.depthFallback) {
+                            NSLog(@"[SoftwareBVH] warning: mesh %u (material %u, %u triangles): the %s tree's leaf depth "
+                                  @"%u does not fit the %u-entry traversal stack; this BLAS is built at standard "
+                                  @"(leaf depth %u)",
+                                  i, mesh.materialIndex, triCount, SoftwareBvhBuildQualityName(buildQuality),
+                                  b.hqMaxLeafDepth, kSoftwareBvhTraversalStackSize, b.maxLeafDepth);
+                            depthFallbacks.push_back("mesh " + std::to_string(i) + " (material " +
+                                                     std::to_string(mesh.materialIndex) + ", " +
+                                                     std::to_string(triCount) + " triangles, hq leaf depth " +
+                                                     std::to_string(b.hqMaxLeafDepth) + ")");
+                        }
+                        if (b.maxLeafDepth >= kSoftwareBvhTraversalStackSize) {
+                            depthFailures.push_back("mesh " + std::to_string(i) + " standard leaf depth " +
+                                                    std::to_string(b.maxLeafDepth));
+                        } else {
+                            hqMaxLeafDepth = std::max(hqMaxLeafDepth, b.maxLeafDepth);
+                        }
+                    }
+                    if (validateTrees) {
+                        const CFAbsoluteTime validationStart = CFAbsoluteTimeGetCurrent();
+                        const SoftwareBlasCheck check = ValidateSoftwareBlas(
+                            packedBlasNodes.data(), packedBlasNodes.size(), nodeBase, usedNodeCount,
+                            packedBlasPrimIndices.data(), packedBlasPrimIndices.size(), primBase, primIndexCount, triCount,
+                            kSoftwareBvhTraversalStackSize);
+                        maxLeafDepth = std::max(maxLeafDepth, check.maxLeafDepth);
+                        if (!check.ok) {
+                            NSLog(@"[SoftwareBVH] ERROR: tree validation failed for mesh %u (%u triangles, %u primitive "
+                                  @"indices, %u nodes): %s",
+                                  i, triCount, primIndexCount, usedNodeCount, check.error.c_str());
+                            validationFailures.push_back("mesh " + std::to_string(i) + " " + check.error);
+                        }
+                        validationMs += (CFAbsoluteTimeGetCurrent() - validationStart) * 1000.0;
                     }
                     sharedBlasByGeometry.emplace(geometryKey,
-                                                 SharedBlas{nodeBase, primBase, usedNodeCount, localMin, localMax});
+                                                 SharedBlas{nodeBase, primBase, primIndexCount, usedNodeCount, localMin,
+                                                            localMax});
                 }
                 instancePrimitiveCount += triCount;
 
@@ -673,7 +850,7 @@ public:
                 info.blasRootNodeOffset = nodeBase;
                 info.blasNodeCount = usedNodeCount;
                 info.blasPrimIndexOffset = primBase;
-                info.blasPrimIndexCount = triCount;
+                info.blasPrimIndexCount = primIndexCount;
                 info.triangleBaseOffset = triangleBaseOffset;
                 info.triangleCount = triCount;
                 info.localToWorld = mesh.localToWorldTransform;
@@ -683,7 +860,63 @@ public:
 
                 triangleBaseOffset += triCount;
             }
-            m_buildStats.blasBuildMs = (CFAbsoluteTimeGetCurrent() - blasStart) * 1000.0;
+            m_buildStats.blasBuildMs = (CFAbsoluteTimeGetCurrent() - blasStart) * 1000.0 - validationMs;
+            const SoftwareBvhBuildQuality requestedQuality = SoftwareBvhBuildQualitySetting();
+            NSLog(@"[SoftwareBVH] TinyBVH %d.%d.%d, %s builder, build quality %s%s", TINY_BVH_VERSION_MAJOR,
+                  TINY_BVH_VERSION_MINOR, TINY_BVH_VERSION_SUB, SoftwareBlasBuilderName(buildQuality),
+                  SoftwareBvhBuildQualityName(buildQuality),
+                  (m_hardwareCompanion && requestedQuality != buildQuality)
+                      ? " (debug BVH next to hardware tracing: the requested quality applies to software tracing only)"
+                      : "");
+            {
+                SoftwareBvhReport report;
+                report.builder = SoftwareBlasBuilderName(buildQuality);
+                report.buildQuality = SoftwareBvhBuildQualityName(buildQuality);
+                report.requestedBuildQuality = SoftwareBvhBuildQualityName(requestedQuality);
+                report.hardwareCompanion = m_hardwareCompanion;
+                report.blasCount = uniqueBlasPacked;
+                report.nodeCount = packedBlasNodes.size();
+                report.triangleCount = uniqueBlasTriangles;
+                report.primIndexCount = packedBlasPrimIndices.size();
+                report.validation = !validateTrees ? "off" : (validationFailures.empty() ? "passed" : "failed");
+                report.maxLeafDepth = std::max(maxLeafDepth, hqMaxLeafDepth);
+                report.depthChecked = validateTrees || hqBuild;
+                report.depthFallbacks = depthFallbacks;
+                if (hqBuild) {
+                    NSLog(@"[SoftwareBVH] depth check (build quality %s, always on): maxLeafDepth=%u (stack %u), "
+                          @"%zu BLAS built at standard because the %s tree was too deep",
+                          SoftwareBvhBuildQualityName(buildQuality), hqMaxLeafDepth, kSoftwareBvhTraversalStackSize,
+                          depthFallbacks.size(), SoftwareBvhBuildQualityName(buildQuality));
+                }
+                if (validateTrees) {
+                    NSLog(@"[SoftwareBVH] packed %u BLAS: nodes=%llu primitiveIndices=%llu triangles=%llu "
+                          @"validation=%s maxLeafDepth=%u (stack %u) validationMs=%.1f",
+                          report.blasCount, static_cast<unsigned long long>(report.nodeCount),
+                          static_cast<unsigned long long>(report.primIndexCount),
+                          static_cast<unsigned long long>(report.triangleCount), report.validation.c_str(),
+                          report.maxLeafDepth, kSoftwareBvhTraversalStackSize, validationMs);
+                } else {
+                    NSLog(@"[SoftwareBVH] packed %u BLAS: nodes=%llu primitiveIndices=%llu triangles=%llu "
+                          @"validation=off",
+                          report.blasCount, static_cast<unsigned long long>(report.nodeCount),
+                          static_cast<unsigned long long>(report.primIndexCount),
+                          static_cast<unsigned long long>(report.triangleCount));
+                }
+                StoreSoftwareBvhReport(report);
+            }
+            if (!validationFailures.empty()) {
+                // A tree the traversal kernels would read past, or that drops geometry: stop instead of rendering it.
+                NSLog(@"[SoftwareBVH] ERROR: %zu BLAS failed tree validation (first: %s); stopping",
+                      validationFailures.size(), validationFailures.front().c_str());
+                std::abort();
+            }
+            if (!depthFailures.empty()) {
+                // Even the standard rebuild does not fit the traversal stack: the shader would drop nodes silently.
+                NSLog(@"[SoftwareBVH] ERROR: %zu BLAS do not fit the %u-entry traversal stack even at standard "
+                      @"(first: %s); stopping",
+                      depthFailures.size(), kSoftwareBvhTraversalStackSize, depthFailures.front().c_str());
+                std::abort();
+            }
             NSLog(@"[SoftwareBVH] %zu BLAS built for %u mesh instances; %u instances share the BLAS of an earlier "
                   @"instance with the same vertex and index buffers (%.1f ms)",
                   sharedBlasByGeometry.size(), input.meshCount, sharedBlasInstanceCount, m_buildStats.blasBuildMs);
@@ -755,6 +988,7 @@ public:
             buildTLAS(instanceAabbs, tlasNodes, tlasPrimIdx);
             m_buildStats.tlasBuildMs = (CFAbsoluteTimeGetCurrent() - tlasStart) * 1000.0;
 
+            PathTracerLoadMemory::Log("software BVH: BLAS+TLAS built, before upload", static_cast<uint64_t>(input.device.currentAllocatedSize));
             // Upload buffers
             MTLBufferHandle tlasNodeBuf = nil, tlasPrimBuf = nil;
             MTLBufferHandle blasNodeBuf = nil, blasPrimBuf = nil;
@@ -772,6 +1006,7 @@ public:
             blasNodeBuf = createShared(packedBlasNodes.data(), packedBlasNodes.size() * sizeof(PathTracerShaderTypes::BvhNode));
             blasPrimBuf = createShared(packedBlasPrimIndices.data(), packedBlasPrimIndices.size() * sizeof(uint32_t));
             instInfoBuf = createShared(instanceInfos.data(), instanceInfos.size() * sizeof(PathTracerShaderTypes::SoftwareInstanceInfo));
+            PathTracerLoadMemory::Log("software BVH: uploaded", static_cast<uint64_t>(input.device.currentAllocatedSize));
 
             outProvider.mode = PathTracerShaderTypes::IntersectionMode::SoftwareBVH;
             outProvider.software.tlasNodes = tlasNodeBuf;
@@ -865,6 +1100,8 @@ public:
             instanceAabbs.reserve(input.meshCount);
 
             uint32_t triangleBaseOffset = 0;
+            uint64_t estimatedInstanceTriangles = 0u;
+            const SoftwareBvhBuildQuality estimateQuality = effectiveBuildQuality();  // the tree rebuild() will build
             for (uint32_t i = 0; i < input.meshCount; ++i) {
                 const SceneAccelMeshInput& mesh = input.meshes[i];
                 const uint32_t triCount = mesh.indexCount / 3u;
@@ -919,7 +1156,8 @@ public:
                 }
 
                 tinybvh::BVH blas;
-                blas.Build(blasVerts.data(), triCount);
+                // Same builder and depth fallback as rebuild(), so the index counts match the tree it packs.
+                (void)buildSoftwareBlas(blas, blasVerts.data(), triCount, estimateQuality);
 
                 const uint32_t usedNodeCount = blas.usedNodes;
                 for (uint32_t n = 0; n < usedNodeCount; ++n) {
@@ -929,9 +1167,9 @@ public:
                     dstNode.boundsMax = simd_make_float4(srcNode.aabbMax.x, srcNode.aabbMax.y, srcNode.aabbMax.z, 0.0f);
                     packedBlasNodes.push_back(dstNode);
                 }
-                for (uint32_t p = 0; p < triCount; ++p) {
-                    packedBlasPrimIndices.push_back(blas.primIdx[p]);
-                }
+                // All idxCount primitive indices, as the real build packs them (more than triCount with spatial splits).
+                packedBlasPrimIndices.insert(packedBlasPrimIndices.end(), blas.primIdx, blas.primIdx + blas.idxCount);
+                estimatedInstanceTriangles += triCount;
 
                 simd::float4 corners[8] = {
                     simd_make_float4(localMin.x, localMin.y, localMin.z, 1.0f),
@@ -1035,7 +1273,8 @@ public:
             std::vector<uint32_t> tlasPrimIdx;
             buildTLAS(instanceAabbs, tlasNodes, tlasPrimIdx);
 
-            stats.primitiveCount = static_cast<uint32_t>(packedBlasPrimIndices.size());
+            // Triangles over all instances, as the real build reports; the packed index count is in blasMemoryBytes.
+            stats.primitiveCount = static_cast<uint32_t>(estimatedInstanceTriangles);
             stats.instanceCount = static_cast<uint32_t>(instanceInfos.size());
             stats.blasCount = static_cast<uint32_t>(instanceInfos.size());
             stats.blasMemoryBytes =
@@ -1112,6 +1351,7 @@ public:
 
 private:
     std::unique_ptr<BvhBuilder> m_bvhBuilder;
+    bool m_hardwareCompanion = false;
     uint32_t m_primitiveCount = 0;
     SceneAccelBuildStats m_buildStats{};
     SceneAccelBuildInput m_incrementalInput{};
@@ -1159,6 +1399,9 @@ public:
             if (!m_softwareFallback) {
                 m_softwareFallback = std::make_unique<SoftwareBvhAccel>();
             }
+            // This estimate is for software tracing (fallbackToSoftware builds at the requested quality). Clear the
+            // flag an earlier hardware load may have left set, so the estimate counts the same tree as the build.
+            m_softwareFallback->setHardwareCompanion(false);
             SceneAccelBuildStats stats = m_softwareFallback->estimateBuildStats(input);
             stats.deviceSupportsHardwareRaytracing = m_canUseHardware;
             if (reason && *reason) {
@@ -1237,6 +1480,7 @@ public:
             maxScratch = std::max(maxScratch, sizes.buildScratchBufferSize);
         }
 
+        PathTracerLoadMemory::Log("accel estimate: temporary BLASes allocated", static_cast<uint64_t>(input.device.currentAllocatedSize));
         std::vector<MTLAccelerationStructureUserIDInstanceDescriptor> instanceDescriptors(meshCount);
         for (uint32_t i = 0; i < meshCount; ++i) {
             const SceneAccelMeshInput& mesh = input.meshes[i];
@@ -1410,6 +1654,7 @@ public:
             kBlasBatchSize;
         m_incrementalBlasStart = CFAbsoluteTimeGetCurrent();
         m_incrementalStage = IncrementalStage::BuildBLASBatches;
+        PathTracerLoadMemory::Log("BLAS batches start", static_cast<uint64_t>(m_incrementalInput.device.currentAllocatedSize));
         return true;
     }
 
@@ -1512,6 +1757,7 @@ public:
                     return fallbackAndComplete();
                 }
                 ++m_incrementalCurrentBatch;
+                PathTracerLoadMemory::Log("BLAS batch built, before compaction", static_cast<uint64_t>(m_incrementalInput.device.currentAllocatedSize));
                 if (ShouldCompactBuildPolicy(m_incrementalBuildPolicy)) {
                     const NSUInteger completedBatch = m_incrementalCurrentBatch - 1u;
                     constexpr NSUInteger kBlasBatchSize = kIncrementalBlasBatchSize;
@@ -1552,6 +1798,7 @@ public:
                     m_buildStats.blasBuildMs =
                         (CFAbsoluteTimeGetCurrent() - m_incrementalBlasStart) * 1000.0;
                     m_incrementalStage = IncrementalStage::BuildTLAS;
+                    PathTracerLoadMemory::Log("BLASes built and compacted", static_cast<uint64_t>(m_incrementalInput.device.currentAllocatedSize));
                 } else {
                     m_incrementalStage = IncrementalStage::BuildBLASBatches;
                 }
@@ -1665,6 +1912,7 @@ public:
             }
             [tlasCommandBuffer commit];
             m_incrementalStage = IncrementalStage::AwaitTLAS;
+            PathTracerLoadMemory::Log("TLAS encoded", static_cast<uint64_t>(m_incrementalInput.device.currentAllocatedSize));
             outProgress.blasBatchesDone = static_cast<uint32_t>(m_incrementalBatchCount);
             outProgress.blasBatchesTotal = static_cast<uint32_t>(m_incrementalBatchCount);
             return true;
@@ -1789,23 +2037,11 @@ public:
                 outProvider.hardware.blasHandles.push_back((__bridge void*)blasHandle);
             }
 
-#if PT_DEBUG_TOOLS || PT_MNEE_SWRT_RAYS || PT_MNEE_OCCLUSION_PARITY
-            if (m_softwareFallback) {
-                HardwareRtResources savedHardware = outProvider.hardware;
-                PathTracerShaderTypes::IntersectionMode savedMode = outProvider.mode;
-                m_softwareFallback->rebuild(m_incrementalInput, outProvider);
-                outProvider.hardware = savedHardware;
-                outProvider.mode = savedMode;
-            }
-#else
+            // The hardware debug fallbacks need the software BVH from the first frame. Other passes that trace in
+            // software on a hardware run build it on first use (SceneResources::ensureSoftwareFallbackBvh).
             if (m_incrementalInput.buildSoftwareFallbackForHardwareDebug && m_softwareFallback) {
-                HardwareRtResources savedHardware = outProvider.hardware;
-                PathTracerShaderTypes::IntersectionMode savedMode = outProvider.mode;
-                m_softwareFallback->rebuild(m_incrementalInput, outProvider);
-                outProvider.hardware = savedHardware;
-                outProvider.mode = savedMode;
+                rebuildSoftwareFallbackKeepingHardware(m_incrementalInput, outProvider);
             }
-#endif
 
             m_mode = PathTracerShaderTypes::IntersectionMode::HardwareRayTracing;
             m_incrementalStage = IncrementalStage::Idle;
@@ -1866,6 +2102,19 @@ public:
 
     const SceneAccelBuildStats& buildStats() const override {
         return m_buildStats;
+    }
+
+    bool buildSoftwareFallback(const SceneAccelBuildInput& input, IntersectionProvider& outProvider) override {
+        if (!m_softwareFallback || m_mode != PathTracerShaderTypes::IntersectionMode::HardwareRayTracing ||
+            incrementalRebuildActive() || !m_tlas) {
+            return false;
+        }
+        rebuildSoftwareFallbackKeepingHardware(input, outProvider);
+        return true;
+    }
+
+    bool softwareFallbackBuilt() const override {
+        return m_softwareFallbackBuilt;
     }
 
 private:
@@ -2184,24 +2433,11 @@ private:
         }
         m_scratchBuffer = nil;
 
-#if PT_DEBUG_TOOLS || PT_MNEE_SWRT_RAYS || PT_MNEE_OCCLUSION_PARITY
-        // Build a software BVH alongside HWRT so debug fallbacks can run without a mode switch.
-        if (m_softwareFallback) {
-            HardwareRtResources savedHardware = outProvider.hardware;
-            PathTracerShaderTypes::IntersectionMode savedMode = outProvider.mode;
-            m_softwareFallback->rebuild(input, outProvider);
-            outProvider.hardware = savedHardware;
-            outProvider.mode = savedMode;
-        }
-#else
+        // As in the incremental build: only the hardware debug fallbacks build the software BVH here; other passes
+        // build it on first use.
         if (input.buildSoftwareFallbackForHardwareDebug && m_softwareFallback) {
-            HardwareRtResources savedHardware = outProvider.hardware;
-            PathTracerShaderTypes::IntersectionMode savedMode = outProvider.mode;
-            m_softwareFallback->rebuild(input, outProvider);
-            outProvider.hardware = savedHardware;
-            outProvider.mode = savedMode;
+            rebuildSoftwareFallbackKeepingHardware(input, outProvider);
         }
-#endif
 
         NSLog(@"MetalRtAccel::buildHardware - TLAS ready (blasCount=%u, instanceCount=%u, primitiveCount=%u)",
               outProvider.hardware.blasCount,
@@ -2229,6 +2465,7 @@ private:
         if (!m_softwareFallback) {
             m_softwareFallback = std::make_unique<SoftwareBvhAccel>();
         }
+        m_softwareFallback->setHardwareCompanion(false);  // the software BVH is the tracer now
         m_softwareFallback->rebuild(input, outProvider);
         m_mode = PathTracerShaderTypes::IntersectionMode::SoftwareBVH;
         m_primitiveCount = m_softwareFallback ? m_softwareFallback->primitiveCount() : 0;
@@ -2259,11 +2496,30 @@ private:
         m_instanceUserIdBuffer = nil;
         m_instanceCount = 0;
         m_scratchBuffer = nil;
+        m_softwareFallbackBuilt = false;
+    }
+
+    // Builds the software BVH into outProvider.software and restores the provider's mode and hardware resources,
+    // which the software build overwrites.
+    void rebuildSoftwareFallbackKeepingHardware(const SceneAccelBuildInput& input,
+                                                IntersectionProvider& outProvider) {
+        HardwareRtResources savedHardware = outProvider.hardware;
+        PathTracerShaderTypes::IntersectionMode savedMode = outProvider.mode;
+        PathTracerLoadMemory::Log("software fallback BVH build start (hardware run)",
+                                  static_cast<uint64_t>(input.device.currentAllocatedSize));
+        m_softwareFallback->setHardwareCompanion(true);  // built next to hardware tracing: always standard
+        m_softwareFallback->rebuild(input, outProvider);
+        PathTracerLoadMemory::Log("software fallback BVH built (hardware run)",
+                                  static_cast<uint64_t>(input.device.currentAllocatedSize));
+        outProvider.hardware = savedHardware;
+        outProvider.mode = savedMode;
+        m_softwareFallbackBuilt = true;
     }
 
     MTLCommandQueueHandle m_commandQueue = nullptr;
     bool m_canUseHardware = false;
     std::unique_ptr<SoftwareBvhAccel> m_softwareFallback;
+    bool m_softwareFallbackBuilt = false;
     SceneAccelBuildInput m_incrementalInput{};
     NSMutableArray<MTLPrimitiveAccelerationStructureDescriptor*>* __strong m_incrementalPrimitiveDescs = nil;
     std::vector<MTLAccelerationStructureSizes> m_incrementalBlasSizes;

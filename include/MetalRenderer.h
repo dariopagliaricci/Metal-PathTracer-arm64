@@ -39,6 +39,8 @@ public:
         bool hardwareRaytracingFallbackActive = false;
         std::string hardwareRaytracingFallbackReason;
         std::string megakernelIntegratePipeline;
+        // SceneResources::softwareFallbackBvhStatus(): the hardware run's software BVH, built or skipped, and why.
+        std::string softwareFallbackBvh;
         // Whole-render random-walk subsurface counters, PathtraceStats::sssWalkStats layout.
         uint64_t sssWalkStats[5] = {};
         // The same counts per material that walked, with the material's name and the render's step limit.

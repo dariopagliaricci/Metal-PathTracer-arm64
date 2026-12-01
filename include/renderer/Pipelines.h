@@ -62,6 +62,10 @@ public:
     /// @return true if all pipelines compiled successfully
     bool initialize(const MetalContext& context, MTLPixelFormat displayFormat);
 
+    /// Same as initialize(context, ...): the device is all it reads from the context. The window calls this on a
+    /// background thread for the source-feature pipelines.
+    bool initialize(MTLDeviceHandle device, MTLPixelFormat displayFormat);
+
     /// Enable verbose timing logs (headless/diagnostic)
     void setVerboseTiming(bool enabled) { m_verboseTiming = enabled; }
 
@@ -88,9 +92,10 @@ public:
     /// Whether the integrate pipelines can be built, without building them.
     bool integrateAvailable() const { return m_library != nullptr; }
     bool integrateHardwareAvailable() const;
-    /// Builds the integrate pipelines not built yet on a background queue, one after another (the window calls it
-    /// once a frame is on screen), so a later executor or feature switch finds them ready. Starts once.
-    void buildIntegrateVariantsInBackground() const;
+    /// Builds the integrate and shade pipelines not built yet on a background queue, one after another (the window
+    /// calls it once a frame is on screen), so a later executor or feature switch finds them ready. Starts once; with
+    /// wavefrontFirst (also on a later call), the shade pipelines come before the integrate ones still left.
+    void buildIntegrateVariantsInBackground(bool wavefrontFirst = false) const;
     MTLComputePipelineStateHandle wavefrontReset() const { return m_wavefrontResetPipeline; }
     MTLComputePipelineStateHandle wavefrontBuildDispatchArgs() const { return m_wavefrontBuildDispatchArgsPipeline; }
     MTLComputePipelineStateHandle wavefrontCompactQueue() const { return m_wavefrontCompactQueuePipeline; }
@@ -98,9 +103,21 @@ public:
     MTLComputePipelineStateHandle wavefrontGeneratePrimary() const { return m_wavefrontGeneratePrimaryPipeline; }
     MTLComputePipelineStateHandle wavefrontIntersect() const { return m_wavefrontIntersectPipeline; }
     MTLComputePipelineStateHandle wavefrontIntersectHardware() const { return m_wavefrontIntersectHardwarePipeline; }
-    MTLComputePipelineStateHandle wavefrontShade() const { return m_wavefrontShadePipeline; }
+    /// The general shade pipelines (direct and resolved surface) are built on first use, as the integrate pipelines
+    /// are: a caller that finds one not built waits for it (logged), and a failed build stops the run, as it did at
+    /// initialization.
+    MTLComputePipelineStateHandle wavefrontShade() const;
     MTLComputePipelineStateHandle wavefrontShadeResolveSurface() const { return m_wavefrontShadeResolveSurfacePipeline; }
-    MTLComputePipelineStateHandle wavefrontShadeResolved() const { return m_wavefrontShadeResolvedPipeline; }
+    MTLComputePipelineStateHandle wavefrontShadeResolved() const;
+    /// Whether the shade pipelines can be built, without building them.
+    bool wavefrontShadeAvailable() const { return m_lazyIntegrate != nullptr; }
+    /// Whether the general shade pipeline is built (and the resolved-surface one, when asked), without building
+    /// either. The general pipeline serves any frame: a frame with research gates on needs it, and one with them off
+    /// uses the default-features variant when that is built, else this one.
+    bool wavefrontShadeReady(bool resolvedSurface) const;
+    /// Whether the general shade pipeline (or the resolved-surface one, when asked) failed to build: it will never be
+    /// ready, and fetching it stops the run.
+    bool wavefrontShadeFailed(bool resolvedSurface) const;
     /// The shade kernel's default-features specializations (function constant 2, every research and debug gate
     /// folded to 0, as the hardware megakernel's): built on first use without waiting on another build; nil when that
     /// build is busy or failed (the caller keeps the general shade pipeline).
@@ -172,9 +189,7 @@ private:
     MTLComputePipelineStateHandle m_wavefrontGeneratePrimaryPipeline = nullptr;
     MTLComputePipelineStateHandle m_wavefrontIntersectPipeline = nullptr;
     MTLComputePipelineStateHandle m_wavefrontIntersectHardwarePipeline = nullptr;
-    MTLComputePipelineStateHandle m_wavefrontShadePipeline = nullptr;
     MTLComputePipelineStateHandle m_wavefrontShadeResolveSurfacePipeline = nullptr;
-    MTLComputePipelineStateHandle m_wavefrontShadeResolvedPipeline = nullptr;
     MTLComputePipelineStateHandle m_wavefrontShadeIndirectProbePipeline = nullptr;
     MTLComputePipelineStateHandle m_wavefrontShadeSurfaceProbePipeline = nullptr;
     MTLComputePipelineStateHandle m_wavefrontShadeMetadataProbePipeline = nullptr;
@@ -215,7 +230,7 @@ private:
     bool m_sourceFeatures = false;
     CompilationReport m_compilationReport{};
     
-    bool compileShaders(const MetalContext& context);
+    bool compileShaders(MTLDeviceHandle device);
     bool createComputePipelines();
     bool createDisplayPipeline(MTLPixelFormat displayFormat);
 };

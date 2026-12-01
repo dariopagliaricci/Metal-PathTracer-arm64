@@ -508,9 +508,17 @@ public:
     MTLBufferHandle emissivePrimitivesBuffer() const { return m_emissivePrimitivesBuffer; }
     
     // Acceleration structure accessor
-    const IntersectionProvider& intersectionProvider() const { 
-        return m_intersectionProvider; 
+    const IntersectionProvider& intersectionProvider() const {
+        return m_intersectionProvider;
     }
+    // A hardware run builds the software BVH beside its hardware structures only for the hardware debug fallbacks.
+    // A pass that traces in software on a hardware run calls this before it binds intersectionProvider().software:
+    // the first call builds it, and the provider is updated in place. A no-op in software mode, and in builds whose
+    // shaders read the software BVH on a hardware run only for the debug fallbacks (no PT_DEBUG_TOOLS or MNEE
+    // debug option).
+    void ensureSoftwareFallbackBvh(const char* reason) const;
+    // "built (<reason>)", "skipped (<reason>)" or "failed (<reason>)" for a hardware run; empty in software mode.
+    const std::string& softwareFallbackBvhStatus() const { return m_softwareFallbackBvhStatus; }
     MTLBufferHandle triangleBuffer() const { return m_triangleBuffer; }
     
     // Scene stats
@@ -642,9 +650,10 @@ private:
     MTLBufferHandle m_meshIndexBuffer = nullptr;
     MTLBufferHandle m_emissivePrimitivesBuffer = nullptr;
     
-    // Acceleration structures
-    IntersectionProvider m_intersectionProvider{};
+    // Acceleration structures. Mutable: ensureSoftwareFallbackBvh() fills provider.software on first use.
+    mutable IntersectionProvider m_intersectionProvider{};
     std::unique_ptr<SceneAccel> m_sceneAccel;
+    mutable std::string m_softwareFallbackBvhStatus;
 
     bool m_dirty = true;
     MTLTextureHandle m_environmentTexture = nullptr;

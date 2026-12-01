@@ -56,9 +56,6 @@ constant uint kMaterialFlagSubsurfaceExit = 1u << 20;
 // Set only on an integrator's local copy: an authored source dielectric seen from the side its raw normal points away
 // from (source_mark_closure_side). The direct-light cosine then uses the side the closure shades.
 constant uint kMaterialFlagSourceClosureBackSide = 1u << 21;
-// Set only on an integrator's local plastic copy: the coat lobe of a coated random-walk subsurface vertex
-// (subsurface_vertex_begin). Its Fresnel is the exact dielectric one, as Arnold's specular layer.
-constant uint kMaterialFlagSubsurfaceCoatLobe = 1u << 23;
 constant uint kMaterialFlagInterfacePrecision = 1u << 28;
 constant uint kMaterialFlagExplicitInterior = 1u << 29;
 constant uint kMaterialFlagMediumInherit = 1u << 30;

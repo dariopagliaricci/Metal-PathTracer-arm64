@@ -4,6 +4,18 @@ inline uint pcg_hash(uint state) {
     return (word >> 22u) ^ word;
 }
 
+// Cell coordinates (world reuse, path guiding, radiance cache, their debug views): floor(scaled) as int, with the
+// Embree backend's rule (include/headless/EmbreeFloatToInt.h): clamped to +-2^29, and a NaN gives 0. MSL's
+// float-to-int conversion saturates to the int range and turns a NaN into 0 (measured on Apple GPUs, default and safe
+// math), so the clamp is applied to the int and does not depend on isnan() under fast math. Inside +-2^29 the result
+// equals int3(floor(scaled)), so images do not change. The clamp keeps the difference of two cells inside the int
+// range.
+constant int kCellCoordinateLimit = 536870912;  // 2^29
+
+inline int3 cell_coordinate_floor(float3 scaled) {
+    return clamp(int3(floor(scaled)), int3(-kCellCoordinateLimit), int3(kCellCoordinateLimit));
+}
+
 inline float rand_uniform(thread uint& state) {
     state = pcg_hash(state);
     return float(state) / 4294967296.0f;

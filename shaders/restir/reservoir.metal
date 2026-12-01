@@ -172,7 +172,7 @@ inline float ris_payload_distance_sq(thread const HitRecord& rec,
 
 inline int3 world_reuse_cell(float3 position, float cellSize) {
     float safeCellSize = max(cellSize, 1.0e-4f);
-    return int3(floor(position / safeCellSize));
+    return cell_coordinate_floor(position / safeCellSize);
 }
 
 inline uint world_reuse_cell_hash(int3 cell) {
@@ -182,7 +182,8 @@ inline uint world_reuse_cell_hash(int3 cell) {
     return (x ^ y ^ z) & 0x00ffffffu;
 }
 
+// absdiff gives |candidate - current| as an unsigned value without overflow, for any two cells.
 inline bool world_reuse_cell_compatible(int3 currentCell, int3 candidateCell) {
-    int3 delta = abs(candidateCell - currentCell);
-    return delta.x <= 1 && delta.y <= 1 && delta.z <= 1;
+    uint3 delta = absdiff(candidateCell, currentCell);
+    return delta.x <= 1u && delta.y <= 1u && delta.z <= 1u;
 }

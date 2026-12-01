@@ -1,0 +1,18 @@
+TinyBVH 1.9.2 (TINY_BVH_VERSION_MAJOR/MINOR/SUB in tiny_bvh.h)
+
+Upstream: https://github.com/jbikker/tinybvh
+Commit:   3dbdc2a575ee6fc531d1ef91c763fccd8ebb8c96 (2026-11-14, "Merge pull request #317 from jbikker/dev")
+Upstream has no tags or releases; the commit pins the version.
+
+The files below are copied unchanged from that commit. Do not edit them; update them together.
+Only tiny_bvh.h is included by the renderer (src/renderer/SceneAccel.mm); it includes tiny_bvh_base.h and,
+on arm64, tiny_bvh_arm_float.h and tiny_bvh_arm_double.h. The x86 headers are kept so the folder matches upstream.
+
+SHA-256:
+3e19ae7e4dd587d6392bf0fe61cc99efac765633ec1e565689a10a494495fdb7  tiny_bvh.h
+60b9ae208661f2ec6910049678499cb00abf74fb4c7b9aa7805ff9f83879e187  tiny_bvh_base.h
+c6536e678bc12cb66751f77ffc939aac0b15a3fc4826beb6fc29d616fc601a86  tiny_bvh_arm_float.h
+941d0682af0c8cddc632b9284311b9b40d2bd83feeee8186059aa2a01a7075e0  tiny_bvh_arm_double.h
+568cb93ff178e12a29e3c3be72f818190bb338f612ed08da3992ac1d356c0734  tiny_bvh_x86_float.h
+aed9ffa75a06f667ac33dd0d37c6f6f0860395db36c804e334d9e17734a58f5f  tiny_bvh_x86_double.h
+f50e32f96aacf63d90362309a85de33d133192acb3fc9178c55e23cec92bc8dc  LICENSE

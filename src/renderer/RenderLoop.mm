@@ -663,6 +663,10 @@ void RenderLoop::resetHistory(HistoryResetReason reason, bool preserveSvgfHistor
     }
     m_lastDenoisedFrame = 0;
     m_hasDenoisedOutput = false;
+    ++m_denoiseGeneration;
+    if (m_denoiser) {
+        m_denoiser->cancelAsync(false);
+    }
     m_lastHistoryResetReason = reason;
     m_transportMemory.noteInvalidation(reason);
     if (!preserveSvgfHistory) {
@@ -1901,6 +1905,9 @@ bool RenderLoop::encodeRestirDiInitialCandidates(MTLCommandBufferHandle commandB
             .encoderSupportsHardwareRaytracing = true,
         });
     const bool useHardware = traversal.usesHardware;
+    if (!useHardware) {
+        scene.ensureSoftwareFallbackBvh("ReSTIR DI initial candidates, software traversal");
+    }
     m_restirDiHardwareTraceActiveThisFrame =
         m_restirDiHardwareTraceActiveThisFrame || useHardware;
     uniforms.intersectionMode = static_cast<uint32_t>(traversal.mode);
@@ -2169,6 +2176,8 @@ bool RenderLoop::encodeRestirDiVisibility(MTLCommandBufferHandle commandBuffer,
             .encoderSupportsHardwareRaytracing = true,
         });
     const bool useHardware = traversal.usesHardware;
+    // Both kernels read the software BVH: the hardware one re-tests each visible sample in software.
+    scene.ensureSoftwareFallbackBvh("explicit ReSTIR DI visibility");
     m_restirDiHardwareTraceActiveThisFrame =
         m_restirDiHardwareTraceActiveThisFrame || useHardware;
     uniforms.intersectionMode = static_cast<uint32_t>(traversal.mode);
@@ -2463,6 +2472,11 @@ uint32_t RenderLoop::encodeIntegration(MTLCommandBufferHandle commandBuffer,
     if (!selectedPipeline) {
         selectedPipeline = pipelines.integrate();
         useHardware = false;
+    }
+    // The software pipeline traces the software BVH, and the general hardware pipeline keeps the software-trace
+    // paths that the default-features pipeline folds out.
+    if (!useHardware || !useDefaultFeatures) {
+        scene.ensureSoftwareFallbackBvh(useHardware ? "general megakernel pipeline" : "megakernel software traversal");
     }
     [encoder setComputePipelineState:selectedPipeline];
 
@@ -3065,9 +3079,8 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
         !pipelines.wavefrontPrepareIteration() ||
         !pipelines.wavefrontGeneratePrimary() ||
         !pipelines.wavefrontIntersect() ||
-        !pipelines.wavefrontShade() ||
+        !pipelines.wavefrontShadeAvailable() ||
         !pipelines.wavefrontShadeResolveSurface() ||
-        !pipelines.wavefrontShadeResolved() ||
         !pipelines.wavefrontShadeIndirectProbe() ||
         !pipelines.wavefrontShadeSurfaceProbe() ||
         !pipelines.wavefrontShadeMetadataProbe() ||
@@ -3150,6 +3163,9 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
         });
     const bool canHardwareIntersect = intersectTraversal.usesHardware;
     const bool canHardwareShadow = shadowTraversal.usesHardware;
+    if (!canHardwareIntersect || !canHardwareShadow) {
+        scene.ensureSoftwareFallbackBvh("wavefront software traversal");
+    }
     const uint32_t requestedSamples = std::max<uint32_t>(1u, settings.samplesPerFrame);
     const bool wavefrontCompactionEnabled = WavefrontCompactionEnabled(settings);
     const bool guardedShadeIndirect =
@@ -3660,15 +3676,18 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
 
             // The shade kernel has the hardware megakernel's default-features specialization (function constant 2:
             // every research and debug gate folded to 0, the direct-light mode live). Use it when all those gates are
-            // off in this frame's uniforms; it is built on first use, and the general pipeline stays if that fails.
-            id<MTLComputePipelineState> shadePipeline = pipelines.wavefrontShade();
-            id<MTLComputePipelineState> shadeResolvedPipeline = pipelines.wavefrontShadeResolved();
+            // off in this frame's uniforms; it is built on first use, and the general pipeline is used if that fails.
+            // The general pipelines are built on first use too (Pipelines), so only the ones this frame needs are
+            // fetched: the direct-surface pipeline (its threadgroup size also sizes the probes' and the primary
+            // queue's dispatches, as before) and, when the resolved surface is shaded, the resolved one.
+            const bool shadeResolvedNeeded = guardedShadeIndirect && m_wavefront.resolvedSurfaces != nil;
+            id<MTLComputePipelineState> shadePipeline = nil;
+            id<MTLComputePipelineState> shadeResolvedPipeline = nil;
             const bool shadeDefaultFeatures =
                 m_hasCurrentPathtraceUniforms && UniformBuilder::usesOnlyDefaultFeatures(m_currentPathtraceUniforms);
             bool shadeDefaultFeaturesUsed = false;
             if (shadeDefaultFeatures) {
                 // Only the variant this frame dispatches is fetched, so a run builds one of the two.
-                const bool shadeResolvedNeeded = guardedShadeIndirect && m_wavefront.resolvedSurfaces != nil;
                 id<MTLComputePipelineState> defaultShade =
                     shadeResolvedNeeded ? nil : pipelines.wavefrontShadeDefaultFeatures();
                 id<MTLComputePipelineState> defaultShadeResolved =
@@ -3682,6 +3701,12 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                     shadeDefaultFeaturesUsed = true;
                 }
             }
+            if (!shadePipeline) {
+                shadePipeline = pipelines.wavefrontShade();
+            }
+            if (shadeResolvedNeeded && !shadeResolvedPipeline) {
+                shadeResolvedPipeline = pipelines.wavefrontShadeResolved();
+            }
             const std::string shadeLiveGates = shadeDefaultFeatures || !m_hasCurrentPathtraceUniforms
                 ? std::string() : UniformBuilder::liveFeatureGates(m_currentPathtraceUniforms);
             const int shadeVariant = shadeDefaultFeaturesUsed ? 1 : 0;
@@ -3691,7 +3716,8 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                 if (shadeDefaultFeaturesUsed) {
                     NSLog(@"[Wavefront] shade pipeline: default features (research and debug gates off, direct-light mode live)");
                 } else if (shadeDefaultFeatures) {
-                    NSLog(@"[Wavefront] shade pipeline: general (the default-features pipeline failed to build)");
+                    NSLog(@"[Wavefront] shade pipeline: general (the default-features pipeline is not built: it is compiling "
+                          @"in the background, or its build failed)");
                 } else {
                     NSLog(@"[Wavefront] shade pipeline: general (gates on: %s)", shadeLiveGates.c_str());
                 }
@@ -4620,6 +4646,11 @@ void RenderLoop::encodeDenoising(MTLCommandBufferHandle commandBuffer,
         return;
     }
 
+    if (m_denoiser->asyncEnabled()) {
+        encodeDenoisingAsync(commandBuffer, accumulation, settings, frameIndex);
+        return;
+    }
+
     // Progressive denoising: only denoise every N frames
     uint32_t frequency = std::max(1u, settings.denoiseFrequency);
     if ((frameIndex % frequency) != 0) {
@@ -4630,38 +4661,8 @@ void RenderLoop::encodeDenoising(MTLCommandBufferHandle commandBuffer,
         return;
     }
 
-    const uint64_t recommendedWorkingSet = RecommendedMaxWorkingSetBytes(m_device);
-    const uint64_t currentAllocated = CurrentAllocatedSizeBytes(m_device);
-    if (recommendedWorkingSet > 0u) {
-        const uint64_t suspendThreshold = ApplyPercent(recommendedWorkingSet, 102u, 100u);
-        const uint64_t resumeThreshold = ApplyPercent(recommendedWorkingSet, 98u, 100u);
-        if (currentAllocated > suspendThreshold) {
-            if (m_denoiseFailureStreak == 0u) {
-                NSLog(@"[Denoise] Deferring OIDN while Metal residency exceeds denoise pressure threshold "
-                      "(currentAllocatedSize=%.2f MiB threshold=%.2f MiB recommendedMaxWorkingSetSize=%.2f MiB)",
-                      static_cast<double>(currentAllocated) / (1024.0 * 1024.0),
-                      static_cast<double>(suspendThreshold) / (1024.0 * 1024.0),
-                      static_cast<double>(recommendedWorkingSet) / (1024.0 * 1024.0));
-            }
-            m_hasDenoisedOutput = false;
-            m_denoiseFailureStreak = std::min(m_denoiseFailureStreak + 1u, 6u);
-            m_nextDenoiseAttemptFrame = frameIndex + std::max(30u, frequency * (1u << m_denoiseFailureStreak));
-            return;
-        }
-        if (m_denoiseFailureStreak > 0u && currentAllocated > resumeThreshold) {
-            m_hasDenoisedOutput = false;
-            m_nextDenoiseAttemptFrame = frameIndex + std::max(30u, frequency);
-            return;
-        }
-        if (m_denoiseFailureStreak > 0u && currentAllocated <= resumeThreshold) {
-            NSLog(@"[Denoise] Resuming OIDN after Metal residency dropped below denoise resume threshold "
-                  "(currentAllocatedSize=%.2f MiB threshold=%.2f MiB recommendedMaxWorkingSetSize=%.2f MiB)",
-                  static_cast<double>(currentAllocated) / (1024.0 * 1024.0),
-                  static_cast<double>(resumeThreshold) / (1024.0 * 1024.0),
-                  static_cast<double>(recommendedWorkingSet) / (1024.0 * 1024.0));
-            m_nextDenoiseAttemptFrame = 0;
-            m_denoiseFailureStreak = 0;
-        }
+    if (deferDenoiseForMemoryPressure(frameIndex, frequency)) {
+        return;
     }
 
     // Get the accumulated noisy image from presentation buffer
@@ -4701,6 +4702,105 @@ void RenderLoop::encodeDenoising(MTLCommandBufferHandle commandBuffer,
     m_nextDenoiseAttemptFrame = 0;
     m_denoiseFailureStreak = 0;
     m_hasDenoisedOutput = true;
+}
+
+bool RenderLoop::deferDenoiseForMemoryPressure(uint32_t frameIndex, uint32_t frequency) {
+    const uint64_t recommendedWorkingSet = RecommendedMaxWorkingSetBytes(m_device);
+    const uint64_t currentAllocated = CurrentAllocatedSizeBytes(m_device);
+    if (recommendedWorkingSet > 0u) {
+        const uint64_t suspendThreshold = ApplyPercent(recommendedWorkingSet, 102u, 100u);
+        const uint64_t resumeThreshold = ApplyPercent(recommendedWorkingSet, 98u, 100u);
+        if (currentAllocated > suspendThreshold) {
+            if (m_denoiseFailureStreak == 0u) {
+                NSLog(@"[Denoise] Deferring OIDN while Metal residency exceeds denoise pressure threshold "
+                      "(currentAllocatedSize=%.2f MiB threshold=%.2f MiB recommendedMaxWorkingSetSize=%.2f MiB)",
+                      static_cast<double>(currentAllocated) / (1024.0 * 1024.0),
+                      static_cast<double>(suspendThreshold) / (1024.0 * 1024.0),
+                      static_cast<double>(recommendedWorkingSet) / (1024.0 * 1024.0));
+            }
+            m_hasDenoisedOutput = false;
+            m_denoiseFailureStreak = std::min(m_denoiseFailureStreak + 1u, 6u);
+            m_nextDenoiseAttemptFrame = frameIndex + std::max(30u, frequency * (1u << m_denoiseFailureStreak));
+            return true;
+        }
+        if (m_denoiseFailureStreak > 0u && currentAllocated > resumeThreshold) {
+            m_hasDenoisedOutput = false;
+            m_nextDenoiseAttemptFrame = frameIndex + std::max(30u, frequency);
+            return true;
+        }
+        if (m_denoiseFailureStreak > 0u && currentAllocated <= resumeThreshold) {
+            NSLog(@"[Denoise] Resuming OIDN after Metal residency dropped below denoise resume threshold "
+                  "(currentAllocatedSize=%.2f MiB threshold=%.2f MiB recommendedMaxWorkingSetSize=%.2f MiB)",
+                  static_cast<double>(currentAllocated) / (1024.0 * 1024.0),
+                  static_cast<double>(resumeThreshold) / (1024.0 * 1024.0),
+                  static_cast<double>(recommendedWorkingSet) / (1024.0 * 1024.0));
+            m_nextDenoiseAttemptFrame = 0;
+            m_denoiseFailureStreak = 0;
+        }
+    }
+    return false;
+}
+
+void RenderLoop::encodeDenoisingAsync(MTLCommandBufferHandle commandBuffer,
+                                      Accumulation& accumulation,
+                                      const RenderSettings& settings,
+                                      uint32_t frameIndex) {
+    const uint32_t frequency = std::max(1u, settings.denoiseFrequency);
+
+    // Show a finished denoise if no history reset came after it started. A result from before a camera move,
+    // settings reset, scene switch or resize is dropped.
+    DenoiserContext::AsyncResult result;
+    if (m_denoiser->pollAsync(result) && !result.cancelled && result.generation == m_denoiseGeneration) {
+        if (!result.ok) {
+            NSLog(@"[Denoise] Denoising failed: %s", result.error.c_str());
+            m_hasDenoisedOutput = false;
+            m_denoiseFailureStreak = std::min(m_denoiseFailureStreak + 1u, 6u);
+            m_nextDenoiseAttemptFrame = frameIndex + std::max(30u, frequency * (1u << m_denoiseFailureStreak));
+        } else if (m_denoiser->encodeAsyncOutput(commandBuffer, result, accumulation.denoisedBuffer())) {
+            m_lastDenoisedFrame = result.frameIndex;
+            m_nextDenoiseAttemptFrame = 0;
+            m_denoiseFailureStreak = 0;
+            m_hasDenoisedOutput = true;
+        } else {
+            NSLog(@"[Denoise] Dropped a finished %ux%u denoise: the denoised texture no longer matches it",
+                  result.width, result.height);
+        }
+    }
+
+    // Start on the synchronous path's frames, except frame 0: during a camera drag every frame is frame 0, and
+    // those denoises would only be cancelled. At most one denoise is in flight: a frame that finds one is skipped.
+    if (frameIndex == 0u || (frameIndex % frequency) != 0u || frameIndex < m_nextDenoiseAttemptFrame) {
+        return;
+    }
+    if (!m_denoiser->asyncIdle()) {
+        return;
+    }
+    if (deferDenoiseForMemoryPressure(frameIndex, frequency)) {
+        return;
+    }
+
+    MTLTextureHandle colorInput = accumulation.present();
+    if (!colorInput) {
+        NSLog(@"[Denoise] No presentation buffer available");
+        return;
+    }
+    if (!accumulation.denoisedBuffer()) {
+        NSLog(@"[Denoise] No denoised output buffer available");
+        m_hasDenoisedOutput = false;
+        return;
+    }
+    MTLTextureHandle albedoInput = settings.denoiseUseAlbedo ? accumulation.albedoBuffer() : nullptr;
+    MTLTextureHandle normalInput = settings.denoiseUseNormal ? accumulation.normalBuffer() : nullptr;
+    const DenoiserContext::FilterType filterType = (settings.denoiseFilterType == 1)
+        ? DenoiserContext::FilterType::RTLightmap
+        : DenoiserContext::FilterType::RT;
+    if (!m_denoiser->beginAsync(
+            commandBuffer, colorInput, albedoInput, normalInput, filterType, m_denoiseGeneration, frameIndex)) {
+        NSLog(@"[Denoise] Denoising failed: %s", m_denoiser->lastError().c_str());
+        m_hasDenoisedOutput = false;
+        m_denoiseFailureStreak = std::min(m_denoiseFailureStreak + 1u, 6u);
+        m_nextDenoiseAttemptFrame = frameIndex + std::max(30u, frequency * (1u << m_denoiseFailureStreak));
+    }
 }
 
 void RenderLoop::encodeSvgfDenoising(MTLCommandBufferHandle commandBuffer,

@@ -22,7 +22,7 @@ inline bool restir_state_valid(const uint flags) {
 
 inline uint restir_debug_path_guiding_cell_hash(const float3 position, const float cellSize) {
     float invCell = 1.0f / max(cellSize, 1.0e-4f);
-    int3 cell = int3(floor(position * invCell));
+    int3 cell = cell_coordinate_floor(position * invCell);
     uint hx = as_type<uint>(cell.x) * 73856093u;
     uint hy = as_type<uint>(cell.y) * 19349663u;
     uint hz = as_type<uint>(cell.z) * 83492791u;
@@ -153,7 +153,7 @@ inline float3 restir_debug_view_color(constant PathtraceUniforms& uniforms,
                 return float3(0.0f);
             }
             const float cellSize = max(uniforms.worldReuseCellSize, 1.0e-4f);
-            const int3 cell = int3(floor(rec.point / cellSize));
+            const int3 cell = cell_coordinate_floor(rec.point / cellSize);
             const uint hash = uint(cell.x) * 73856093u ^
                               uint(cell.y) * 19349663u ^
                               uint(cell.z) * 83492791u ^
@@ -202,7 +202,7 @@ inline float3 restir_debug_view_color(constant PathtraceUniforms& uniforms,
                 return float3(0.0f);
             }
             const float invCell = 1.0f / max(uniforms.radianceCacheCellSize, 1.0e-4f);
-            const int3 cell = int3(floor(rec.point * invCell));
+            const int3 cell = cell_coordinate_floor(rec.point * invCell);
             const uint hx = as_type<uint>(cell.x) * 73856093u;
             const uint hy = as_type<uint>(cell.y) * 19349663u;
             const uint hz = as_type<uint>(cell.z) * 83492791u;
