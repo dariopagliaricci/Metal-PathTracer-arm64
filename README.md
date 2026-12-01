@@ -9,11 +9,12 @@ for parity checks. The renderer has deterministic headless output and a
 static-scene import pipeline. Its research lighting systems are off by default;
 each one is enabled through its own CLI flag.
 
-The current release is `v4.1.0`. Development happens in a private line, and each
+The current release is `v4.2.0`. Development happens in a private line, and each
 release is imported into this repository as a single snapshot commit. What
 changed since `v3.0.0` is in [CHANGELOG.md](CHANGELOG.md),
-[release_notes/v4.0.0.md](release_notes/v4.0.0.md) and
-[release_notes/v4.1.0.md](release_notes/v4.1.0.md).
+[release_notes/v4.0.0.md](release_notes/v4.0.0.md),
+[release_notes/v4.1.0.md](release_notes/v4.1.0.md) and
+[release_notes/v4.2.0.md](release_notes/v4.2.0.md).
 
 ## Current Status
 
@@ -25,15 +26,15 @@ Implemented/runnable, or Production-complete.
 | System | Label | Notes |
 | --- | --- | --- |
 | Metal megakernel path tracer, hardware ray tracing with a software BVH fallback | Production-complete | The default renderer. Headless output is deterministic. A fallback from hardware to software ray tracing is logged, and `--force-hwrt` / `--force-swrt` make a run fail instead. |
-| Metal wavefront execution (`--executionMode=wavefront`) | Implemented/runnable | Matches the megakernel on the scenes measured. Runs `ris_spatial` as plain RIS and logs it. |
-| Embree CPU reference backend | Implemented/runnable | For parity checks against Metal. Runs Metal's random-walk subsurface and the Bitterli scenes' source closures. Since v4.1.0 it also runs Metal's homogeneous media, hero-wavelength spectral mode and plain RIS; the RIS reuse modes render plain RIS and log a warning. Refuses by name the features it does not implement. |
+| Metal wavefront execution (`--executionMode=wavefront`) | Implemented/runnable | Matches the megakernel on the scenes measured. Runs `ris_spatial`'s reuse through `ris_world`'s merge (1 to 4 neighbours 1 pixel away). |
+| Embree CPU reference backend | Implemented/runnable | For parity checks against Metal. Runs Metal's random-walk subsurface and the Bitterli scenes' source closures. Since v4.1.0 it also runs Metal's homogeneous media, hero-wavelength spectral mode and plain RIS, and since v4.2.0 the reuse of `ris_spatial`, `ris_world`, `ris_temporal` and `ris_regir`. Refuses by name the features it does not implement. |
 | glTF 2.0 PBR, KHR transmission (thin-walled, without volume), KTX2 textures | Implemented/runnable | |
 | `PathTracerImport` (Assimp, static scenes) | Implemented/runnable | One texture V-origin rule for every source format. |
 | OIDN denoise | Production-complete | When the vendored native libraries are present; CMake disables it otherwise. |
 | SVGF denoise | Prototype | Gated. |
 | Direct light: `legacy`, `baseline_emissive` | Production-complete | |
 | Direct light: `ris` | Implemented/runnable | |
-| `ris_spatial` | Implemented/runnable | Unbiased on the megakernel (2.33004 against the exact 2.33005 on an analytic sun-plane test). Plain RIS on the wavefront, logged. |
+| `ris_spatial` | Implemented/runnable | Unbiased on the megakernel (2.33004 against the exact 2.33005 on an analytic sun-plane test), and on the wavefront since v4.1.0 (2.33004). |
 | `ris_world` | Implemented/runnable | Unbiased on both executors, with and without hardware ray tracing (2.33004 on the sun-plane test). |
 | ReGIR (`ris_regir`) and the DI+ReGIR hybrid (`restir_di_regir_hybrid`) | Prototype | Both give 2.33004 on the sun-plane test. |
 | ReSTIR DI, fused path (`restir_di`) | Implemented/runnable | Exact on the sun-plane test. |
