@@ -277,7 +277,7 @@ cmake --build build --target PathTracerImport PathTracerBistroAudit
 Optional OIDN CPU denoising runtime:
 
 ```bash
-OIDN_VERSION=2.4.1
+OIDN_VERSION=2.5.1
 curl -L \
   -o /tmp/oidn-${OIDN_VERSION}.arm64.macos.tar.gz \
   https://github.com/RenderKit/oidn/releases/download/v${OIDN_VERSION}/oidn-${OIDN_VERSION}.arm64.macos.tar.gz
