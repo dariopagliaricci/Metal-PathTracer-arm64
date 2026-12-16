@@ -9,8 +9,9 @@
 // every level back from the GPU and comparing it with this decoder. 565 endpoints are widened by bit replication, and
 // each palette entry is a 6-bit weighted blend (BC7's weights). These are this hardware's measured results, not the
 // D3D spec's rules, which allow some error in the blends. On every level of the DDS that Sun Temple, Emerald Square
-// and Zero Day load, BC1 and BC3 colour match the GPU within 1.2e-4 in linear light (the GPU's own sRGB decode), and
-// BC3 alpha matches byte for byte. BC5 (BC5_RGUnorm) keeps more than 8 bits on the GPU: it returns the blend
+// and Zero Day load, BC1 and BC3 colour match the GPU within 1.2e-4 in linear light against the exact sRGB curve, and
+// BC3 alpha matches byte for byte. That 1.2e-4 is the GPU's sRGB decode, a 12-bit table (shared/GpuSrgb.h): through
+// that table this decoder's colour codes give the GPU's values exactly (all levels of Sun Temple's 102 colour DDS). BC5 (BC5_RGUnorm) keeps more than 8 bits on the GPU: it returns the blend
 // unrounded. This decoder rounds it, so a value exactly halfway between two bytes can land 1 byte off (0.2% of
 // interpolated texels on a Sun Temple normal map). The earlier rounded endpoints and floored thirds made Embree's
 // copy up to 0.9% darker than the texture Metal samples.

@@ -24,6 +24,7 @@ constexpr const char* kSoftwareFallbackBvhSkippedStatus =
 #import "renderer/ImageWriter.h"
 #import "renderer/LoadEventPump.h"
 #include "shared/DdsTexture.h"
+#include "shared/GpuSrgb.h"
 #include "shared/Ktx2Texture.h"
 #include "shared/MipChain.h"
 
@@ -50,6 +51,7 @@ constexpr const char* kSoftwareFallbackBvhSkippedStatus =
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <condition_variable>
 #include <iostream>
 #include <limits>
@@ -148,6 +150,20 @@ bool KeepTriangleBufferForHardware() {
                std::strcmp(value, "NO") != 0;
     }();
     return keep;
+}
+
+// Whether the packed triangle buffer waits for the end of the acceleration structure build, where
+// stepAccelerationStructureBuild uploads it if the scene traces in software.
+// - Software tracing: always. The software BVH build does not read it, so its GPU copy is not allocated while the build
+//   holds its temporary arrays (lucy-plastic: 4.7 GiB of triangles next to about 10 GiB of build arrays went over the
+//   24 GB per-render cap).
+// - Hardware tracing: unless the hardware debug software fallback or PT_HWRT_KEEP_TRIANGLE_BUFFER needs it; it is then
+//   uploaded only if the build falls back to software.
+bool DeferTriangleBufferUpload(bool hardwareTracing, bool hardwareDebugSoftwareFallback) {
+    if (!hardwareTracing) {
+        return true;
+    }
+    return !hardwareDebugSoftwareFallback && !KeepTriangleBufferForHardware();
 }
 
 double BytesToMiB(uint64_t bytes) {
@@ -1304,6 +1320,15 @@ bool IsSrgbPixelFormat(MTLPixelFormat format) {
            format == MTLPixelFormatBC7_RGBAUnorm_sRGB;
 }
 
+// The sRGB formats whose GPU decode was read back and matched GpuSrgb::DecodeTable() (PR #266): RGBA8Unorm_sRGB on all
+// 256 codes, BC1 sRGB endpoints, and every level of the BC1/BC3 colour DDS Sun Temple loads. The texture loaders make
+// no other sRGB format today (BGRA8Unorm_sRGB, BC2 and BC7 sRGB are not made); for one, the GPU's decode is unknown.
+bool GpuSrgbTableMeasured(MTLPixelFormat format) {
+    return format == MTLPixelFormatRGBA8Unorm_sRGB ||
+           format == MTLPixelFormatBC1_RGBA_sRGB ||
+           format == MTLPixelFormatBC3_RGBA_sRGB;
+}
+
 NSUInteger MipDimension(NSUInteger base, NSUInteger level) {
     return std::max<NSUInteger>(1u, base >> level);
 }
@@ -1353,8 +1378,14 @@ uint64_t TextureAllocatedSizeBytes(id<MTLTexture> texture) {
 }
 
 // 8-bit RGBA (or BGRA) texels to RGBA floats in [0, 1], as CopyTextureLevelToFloat reads an 8-bit level. decodeSrgb
-// linearizes the colour channels.
-void Rgba8TexelsToFloats(const uint8_t* src, size_t width, size_t height, bool isBgra, bool decodeSrgb, float* out) {
+// linearizes the colour channels, by the exact curve or by the GPU's table (srgbDecode).
+void Rgba8TexelsToFloats(const uint8_t* src,
+                         size_t width,
+                         size_t height,
+                         bool isBgra,
+                         bool decodeSrgb,
+                         float* out,
+                         CpuSrgbDecode srgbDecode = CpuSrgbDecode::Exact) {
 ForEachRowBand(height, width, [&](size_t firstRow, size_t endRow) {
         for (size_t i = firstRow * width; i < endRow * width; ++i) {
             uint8_t r8 = src[i * 4u + 0u];
@@ -1368,7 +1399,11 @@ ForEachRowBand(height, width, [&](size_t firstRow, size_t endRow) {
             float r = static_cast<float>(r8) / 255.0f;
             float g = static_cast<float>(g8) / 255.0f;
             float b = static_cast<float>(b8) / 255.0f;
-            if (decodeSrgb) {
+            if (decodeSrgb && srgbDecode == CpuSrgbDecode::Gpu) {
+                r = GpuSrgb::ToLinear(r8);
+                g = GpuSrgb::ToLinear(g8);
+                b = GpuSrgb::ToLinear(b8);
+            } else if (decodeSrgb) {
                 r = SrgbToLinear(r);
                 g = SrgbToLinear(g);
                 b = SrgbToLinear(b);
@@ -1409,7 +1444,8 @@ ForEachRowBand(height, width, [&](size_t firstRow, size_t endRow) {
 bool CopyTextureLevelToFloat(id<MTLTexture> texture,
                              NSUInteger level,
                              bool decodeSrgb,
-                             std::vector<float>& outFloats) {
+                             std::vector<float>& outFloats,
+                             CpuSrgbDecode srgbDecode = CpuSrgbDecode::Exact) {
     if (!texture) {
         return false;
     }
@@ -1459,7 +1495,8 @@ bool CopyTextureLevelToFloat(id<MTLTexture> texture,
                                  format == MTLPixelFormatBGRA8Unorm_sRGB);
             const bool isSrgbFormat = (format == MTLPixelFormatRGBA8Unorm_sRGB ||
                                        format == MTLPixelFormatBGRA8Unorm_sRGB);
-            Rgba8TexelsToFloats(rawData.data(), width, height, isBgra, decodeSrgb && isSrgbFormat, outFloats.data());
+            Rgba8TexelsToFloats(rawData.data(), width, height, isBgra, decodeSrgb && isSrgbFormat, outFloats.data(),
+                                srgbDecode);
             return true;
         }
         default:
@@ -2856,6 +2893,7 @@ void SceneResources::initialize(MTLDeviceHandle device,
     m_materialTextureLabels.clear();
     m_textureInventory.clear();
     m_materialTextureIndex.clear();
+    m_textureBudgetSkippedKeys.clear();
     m_materialTextureMinAlphaByKey.clear();
     m_materialSamplerIndices.clear();
     m_materialTextureInfoBuffer = nil;
@@ -2883,6 +2921,12 @@ void SceneResources::setAssetPipelineReport(AssetPipelineReport report) {
 void SceneResources::resetTextureBudgetState() {
     m_textureBytesLoaded = 0;
     m_texturePolicySkippedCount = 0;
+    m_textureBudgetSkippedBySemantic.fill(0u);
+    m_textureBudgetKeptBySemantic.fill(0u);
+    m_textureBudgetSkippedBytes = 0;
+    m_textureBudgetKeptBytes = 0;
+    m_textureBudgetSkippedKeys.clear();
+    m_textureBudgetSkippedKeyReuses = 0;
     m_footprintMipChainCount = 0;
     m_textureBudgetExceeded = false;
     m_textureBudgetMessage.clear();
@@ -3191,8 +3235,7 @@ uint32_t SceneResources::resolveDeferredTextureIndex(const SceneResources& src,
         decoded.rgba = deferred.decodedRgba;
         const bool buildMipmaps = m_stagedUploadMode
             ? false
-            : (m_textureLoadPolicy.maxDimension == 0u &&
-               deferred.semantic != MaterialTextureSemantic::Normal &&
+            : (deferred.semantic != MaterialTextureSemantic::Normal &&
                deferred.semantic != MaterialTextureSemantic::Orm && !IsNativeScalarTexture(deferred.semantic));
         const MTLStorageMode finalStorage =
             (m_stagedUploadMode || !buildMipmaps || !m_commandQueue) ? MTLStorageModeShared
@@ -3206,20 +3249,18 @@ uint32_t SceneResources::resolveDeferredTextureIndex(const SceneResources& src,
                                                                buildMipmaps,
                                                                finalStorage,
                                                                localError);
-        if (deferred.semantic == MaterialTextureSemantic::Normal) texture = BuildTextureWithNormalMips(m_device, texture, !m_stagedUploadMode && m_textureLoadPolicy.maxDimension == 0u);
+        if (deferred.semantic == MaterialTextureSemantic::Normal) texture = BuildTextureWithNormalMips(m_device, texture, !m_stagedUploadMode);
         if (texture) {
             TextureInventoryEntry inventory{};
             inventory.label = deferred.label;
             inventory.formatLabel = PixelFormatLabel(texture.pixelFormat);
             inventory.semantic = deferred.semantic;
-            inventory.originalWidth = static_cast<uint32_t>(texture.width);
-            inventory.originalHeight = static_cast<uint32_t>(texture.height);
-            inventory.originalEstimatedBytes = EstimateTextureMemoryBytes(texture);
-            inventory.originalAllocatedBytes = TextureAllocatedSizeBytes(texture);
 
             std::string budgetReason;
-            const uint64_t estimatedBytes = EstimateTextureMemoryBytes(texture);
+            const uint64_t estimatedBytes = estimateRegisteredTextureBytes(texture, deferred.semantic);
             if (shouldSkipTextureForBudget(deferred.semantic, estimatedBytes, budgetReason)) {
+                ++m_texturePolicySkippedCount;
+                noteTextureBudgetSkip(deferred.label, deferred.semantic, estimatedBytes);
                 localError = budgetReason;
                 loadStatus = TextureLoadStatus::SkippedByPolicy;
             } else {
@@ -3373,6 +3414,41 @@ bool SceneResources::isTextureAllowedByPilotMode(MaterialTextureSemantic semanti
     }
 }
 
+namespace {
+constexpr const char* kWarnBudgetSkipReason = "warn policy skipped texture after exceeding the texture byte budget";
+static_assert(static_cast<size_t>(MaterialTextureSemantic::ScalarAlpha) + 1u == kMaterialTextureSemanticSlots,
+              "kMaterialTextureSemanticSlots must count every MaterialTextureSemantic");
+}  // namespace
+
+// The bytes a texture takes once registerMaterialTexture has built its mip chain, which the budget check weighs, so
+// that the check and m_textureBytesLoaded count the same size. registerMaterialTexture builds the full chain of an
+// uncompressed ORM texture (BuildTextureWithOrmMips) and of a one-level uncompressed texture (WithMaterialMipsOrWarn);
+// every other texture keeps its own levels.
+uint64_t SceneResources::estimateRegisteredTextureBytes(MTLTextureHandle texture, MaterialTextureSemantic semantic) const {
+    if (!texture) {
+        return 0u;
+    }
+    const NSUInteger bytesPerPixel = BytesPerPixel(texture.pixelFormat);
+    const bool buildsChain = m_device && !m_stagedUploadMode && !IsNativeScalarTexture(semantic) &&
+                             bytesPerPixel > 0u &&
+                             (semantic == MaterialTextureSemantic::Orm ||
+                              (texture.mipmapLevelCount <= 1u && m_commandQueue));
+    if (!buildsChain) {
+        return EstimateTextureMemoryBytes(texture);
+    }
+    const uint64_t layers = static_cast<uint64_t>(std::max<NSUInteger>(texture.arrayLength, 1u));
+    uint64_t totalBytes = 0u;
+    for (NSUInteger level = 0u;; ++level) {
+        const NSUInteger width = MipDimension(texture.width, level);
+        const NSUInteger height = MipDimension(texture.height, level);
+        totalBytes += static_cast<uint64_t>(width) * height * bytesPerPixel * layers;
+        if (width <= 1u && height <= 1u) {
+            break;
+        }
+    }
+    return totalBytes;
+}
+
 bool SceneResources::shouldSkipTextureForBudget(MaterialTextureSemantic semantic,
                                                 uint64_t estimatedBytes,
                                                 std::string& reason) {
@@ -3392,14 +3468,73 @@ bool SceneResources::shouldSkipTextureForBudget(MaterialTextureSemantic semantic
     m_textureBudgetExceeded = true;
     m_textureBudgetMessage = message.str();
 
+    // Warn skips only the maps whose absence is neutral: a normal map (the surface keeps its shading normal) and a
+    // separate occlusion map (occlusion 1). Every other map loads past the budget, because the factor it would leave
+    // alone is not neutral (O87): base colour; emissive (the factor alone glows at full strength all over, the white
+    // bus of emerald_square_day); metallic-roughness (glTF's metallicFactor defaults to 1, so the surface turns fully
+    // metallic); transmission (the factor alone turns the surface into glass); the scene file's scalar opacity and
+    // bump maps (a skipped one fails the scene load); generic textures.
     if (m_textureLoadPolicy.policy == TextureBudgetPolicy::Warn &&
-        semantic != MaterialTextureSemantic::BaseColor) {
-        reason = "warn policy skipped texture after exceeding --max-texture-bytes";
+        (semantic == MaterialTextureSemantic::Normal || semantic == MaterialTextureSemantic::Occlusion)) {
+        reason = kWarnBudgetSkipReason;
         return true;
     }
 
+    // Kept past the budget: registerMaterialTexture counts it at its loaded size, once it is registered.
     reason = m_textureBudgetMessage;
     return false;
+}
+
+void SceneResources::noteTextureBudgetSkip(const std::string& name,
+                                           MaterialTextureSemantic semantic,
+                                           uint64_t estimatedBytes) {
+    const size_t slot = static_cast<size_t>(semantic);
+    if (slot < m_textureBudgetSkippedBySemantic.size()) {
+        ++m_textureBudgetSkippedBySemantic[slot];
+    }
+    m_textureBudgetSkippedBytes += estimatedBytes;
+    constexpr double kMiB = 1024.0 * 1024.0;
+    NSLog(@"[TexturePolicy] budget skip slot=%s bytes=%.2f MiB loaded=%.2f MiB budget=%.2f MiB name=%s",
+          TextureSemanticLabel(semantic),
+          static_cast<double>(estimatedBytes) / kMiB,
+          static_cast<double>(m_textureBytesLoaded) / kMiB,
+          static_cast<double>(m_textureLoadPolicy.maxTextureBytes) / kMiB,
+          name.c_str());
+}
+
+uint64_t SceneResources::textureBudgetSkippedCount(MaterialTextureSemantic semantic) const {
+    const size_t slot = static_cast<size_t>(semantic);
+    return slot < m_textureBudgetSkippedBySemantic.size() ? m_textureBudgetSkippedBySemantic[slot] : 0u;
+}
+
+std::string SceneResources::textureBudgetSkipSummary() const {
+    const auto bySlot = [](const std::array<uint64_t, kMaterialTextureSemanticSlots>& counts, const char* name) {
+        uint64_t total = 0u;
+        std::ostringstream slots;
+        for (size_t slot = 0; slot < counts.size(); ++slot) {
+            const uint64_t count = counts[slot];
+            if (count == 0u) {
+                continue;
+            }
+            total += count;
+            slots << (slots.tellp() > 0 ? " " : "")
+                  << TextureSemanticLabel(static_cast<MaterialTextureSemantic>(slot)) << "=" << count;
+        }
+        std::ostringstream part;
+        part << name << "=" << total;
+        if (total > 0u) {
+            part << " (" << slots.str() << ")";
+        }
+        return part.str();
+    };
+    std::ostringstream line;
+    line << bySlot(m_textureBudgetSkippedBySemantic, "budgetSkipped")
+         << " budgetSkippedBytes=" << std::fixed << std::setprecision(2)
+         << static_cast<double>(m_textureBudgetSkippedBytes) / (1024.0 * 1024.0) << " MiB"
+         << " skippedMapReuses=" << m_textureBudgetSkippedKeyReuses << " "
+         << bySlot(m_textureBudgetKeptBySemantic, "keptPastBudget")
+         << " keptPastBudgetBytes=" << static_cast<double>(m_textureBudgetKeptBytes) / (1024.0 * 1024.0) << " MiB";
+    return line.str();
 }
 
 void SceneResources::rebuildMaterialTextureInfoBuffer() {
@@ -3455,7 +3590,7 @@ uint32_t SceneResources::registerMaterialTexture(MTLTextureHandle texture,
                   << TextureSemanticLabel(semantic) << ")" << std::endl;
         return kInvalidTextureIndex;
     }
-    const bool allowGeneratedMipmaps = (m_textureLoadPolicy.maxDimension == 0u) && !IsNativeScalarTexture(semantic);
+    const bool allowGeneratedMipmaps = !IsNativeScalarTexture(semantic);
     if (m_device && !m_stagedUploadMode && allowGeneratedMipmaps) {
         if (semantic == MaterialTextureSemantic::Orm) {
             id<MTLTexture> ormMipTexture =
@@ -3469,6 +3604,9 @@ uint32_t SceneResources::registerMaterialTexture(MTLTextureHandle texture,
             } else if (texture.mipmapLevelCount <= 1 &&
                        BytesPerPixel(texture.pixelFormat) > 0u &&
                        m_commandQueue) {
+                std::cerr << "[MaterialTexture] ORM mip chain failed for " << label
+                          << "; building the generic mip chain instead (a plain average of each level, "
+                             "not the ORM chain's roughness rule)" << std::endl;
                 texture = WithMaterialMipsOrWarn(m_device, m_commandQueue, texture, label);
             }
         } else if (texture.mipmapLevelCount <= 1 &&
@@ -3510,23 +3648,27 @@ uint32_t SceneResources::registerMaterialTexture(MTLTextureHandle texture,
     inventory.mipCount = static_cast<uint32_t>(texture.mipmapLevelCount);
     inventory.estimatedBytes = EstimateTextureMemoryBytes(texture);
     inventory.allocatedBytes = TextureAllocatedSizeBytes(texture);
-    if (inventory.originalWidth == 0u) {
-        inventory.originalWidth = inventory.width;
-    }
-    if (inventory.originalHeight == 0u) {
-        inventory.originalHeight = inventory.height;
-    }
-    if (inventory.originalEstimatedBytes == 0u) {
-        inventory.originalEstimatedBytes = inventory.estimatedBytes;
-    }
-    if (inventory.originalAllocatedBytes == 0u) {
-        inventory.originalAllocatedBytes = inventory.allocatedBytes;
-    }
     if (inventory.formatLabel.empty()) {
         inventory.formatLabel = PixelFormatLabel(texture.pixelFormat);
     }
     m_textureInventory.push_back(std::move(inventory));
     m_textureBytesLoaded += m_textureInventory.back().estimatedBytes;
+    if (m_textureLoadPolicy.maxTextureBytes != 0u && m_textureBytesLoaded > m_textureLoadPolicy.maxTextureBytes) {
+        // Loaded past the budget (O87): counted at its loaded size, mip chain included, and logged by name.
+        const uint64_t keptBytes = m_textureInventory.back().estimatedBytes;
+        const size_t slot = static_cast<size_t>(semantic);
+        if (slot < m_textureBudgetKeptBySemantic.size()) {
+            ++m_textureBudgetKeptBySemantic[slot];
+        }
+        m_textureBudgetKeptBytes += keptBytes;
+        constexpr double kMiB = 1024.0 * 1024.0;
+        NSLog(@"[TexturePolicy] budget kept slot=%s bytes=%.2f MiB loaded=%.2f MiB budget=%.2f MiB name=%s",
+              TextureSemanticLabel(semantic),
+              static_cast<double>(keptBytes) / kMiB,
+              static_cast<double>(m_textureBytesLoaded) / kMiB,
+              static_cast<double>(m_textureLoadPolicy.maxTextureBytes) / kMiB,
+              label.c_str());
+    }
     m_materialTextureIndex.emplace(key, index);
     rebuildMaterialTextureInfoBuffer();
     return index;
@@ -3546,7 +3688,7 @@ void SceneResources::beginMaterialImagePrefetch(const std::vector<MaterialImageP
     endMaterialImagePrefetch();
     if (!sources.empty()) {
         // The mipmapped normal-map case of addMaterialTextureFromFile, the one a chain built ahead serves.
-        const bool buildNormalChains = m_device && !m_stagedUploadMode && m_textureLoadPolicy.maxDimension == 0u;
+        const bool buildNormalChains = m_device && !m_stagedUploadMode;
         m_materialImagePrefetch = std::make_shared<MaterialImagePrefetch>(sources, buildNormalChains);
     }
 }
@@ -3620,14 +3762,24 @@ uint32_t SceneResources::addMaterialTextureFromFile(const std::string& path,
         TextureSemanticKeySuffix(semantic) +
         (deriveBlackKeyAlpha ? "|alpha:black-key" : "") +
         (deriveBorderBlackKeyAlpha ? "|alpha:border-black-key" : "") +
-        (flipFerrariF14TextureOrigin ? "|origin:ferrari-f14-flip" : "") +
-        "|maxDim:" + std::to_string(m_textureLoadPolicy.maxDimension);
+        (flipFerrariF14TextureOrigin ? "|origin:ferrari-f14-flip" : "");
     auto cached = m_materialTextureIndex.find(key);
     if (cached != m_materialTextureIndex.end()) {
         if (outStatus) {
             *outStatus = TextureLoadStatus::Loaded;
         }
         return cached->second;
+    }
+    if (m_textureBudgetSkippedKeys.count(key) != 0u) {
+        // The byte budget skipped this map for an earlier material: skip it again without a second decode (O87).
+        ++m_textureBudgetSkippedKeyReuses;
+        if (errorMessage) {
+            *errorMessage = kWarnBudgetSkipReason;
+        }
+        if (outStatus) {
+            *outStatus = TextureLoadStatus::SkippedByPolicy;
+        }
+        return kInvalidTextureIndex;
     }
 
     if (!m_device) {
@@ -3777,8 +3929,7 @@ uint32_t SceneResources::addMaterialTextureFromFile(const std::string& path,
         m_materialTextureMinAlphaByKey[key] = MinAlphaOfRgba8(decoded);
         const bool buildMipmaps = m_stagedUploadMode
             ? false
-            : (m_textureLoadPolicy.maxDimension == 0u &&
-               semantic != MaterialTextureSemantic::Normal &&
+            : (semantic != MaterialTextureSemantic::Normal &&
                semantic != MaterialTextureSemantic::Orm && !IsNativeScalarTexture(semantic));
         const MTLStorageMode finalStorage =
             (m_stagedUploadMode || !buildMipmaps || !m_commandQueue) ? MTLStorageModeShared
@@ -3804,42 +3955,9 @@ uint32_t SceneResources::addMaterialTextureFromFile(const std::string& path,
     inventory.label = canonicalPath;
     inventory.formatLabel = PixelFormatLabel(texture.pixelFormat);
     inventory.semantic = semantic;
-    inventory.originalWidth = static_cast<uint32_t>(texture.width);
-    inventory.originalHeight = static_cast<uint32_t>(texture.height);
-    inventory.originalEstimatedBytes = EstimateTextureMemoryBytes(texture);
-    inventory.originalAllocatedBytes = TextureAllocatedSizeBytes(texture);
-
-    if (!IsNativeScalarTexture(semantic) && m_textureLoadPolicy.maxDimension > 0u &&
-        (texture.width > m_textureLoadPolicy.maxDimension ||
-         texture.height > m_textureLoadPolicy.maxDimension)) {
-        NSUInteger sourceLevel = 0u;
-        while (sourceLevel + 1u < texture.mipmapLevelCount &&
-               (MipDimension(texture.width, sourceLevel) > m_textureLoadPolicy.maxDimension ||
-                MipDimension(texture.height, sourceLevel) > m_textureLoadPolicy.maxDimension)) {
-            ++sourceLevel;
-        }
-        if (sourceLevel > 0u && m_commandQueue) {
-            id<MTLTexture> reducedTexture =
-                CloneTextureFromSourceLevel(m_device, m_commandQueue, texture, sourceLevel);
-            if (reducedTexture) {
-                texture = reducedTexture;
-                inventory.clampedByDimension = true;
-                std::ostringstream decision;
-                decision << "clamped " << inventory.originalWidth << "x" << inventory.originalHeight
-                         << " -> " << texture.width << "x" << texture.height
-                         << " via mip level " << sourceLevel;
-                inventory.decision = decision.str();
-                if (TexturePolicyVerboseLoggingEnabled()) {
-                    std::cout << "[TexturePolicy] " << canonicalPath << " ("
-                              << TextureSemanticLabel(semantic)
-                              << "): " << inventory.decision << std::endl;
-                }
-            }
-        }
-    }
 
     if (semantic == MaterialTextureSemantic::Normal) {
-        const bool mipmapped = !m_stagedUploadMode && m_textureLoadPolicy.maxDimension == 0u;
+        const bool mipmapped = !m_stagedUploadMode;
         const bool chainAhead = mipmapped && !normalLevels.empty() && !levelZeroTransformed;
         texture = chainAhead ? CreateNormalMipTexture(m_device, texture.width, texture.height, normalLevels)
                              : BuildTextureWithNormalMips(m_device, texture, mipmapped);
@@ -3849,13 +3967,11 @@ uint32_t SceneResources::addMaterialTextureFromFile(const std::string& path,
     if (!normalLevels.empty() && m_materialImagePrefetch) m_materialImagePrefetch->noteNormalChainUnused();
     if (!colorLevels.empty() && m_materialImagePrefetch) m_materialImagePrefetch->noteColorChainUnused();
     std::string budgetReason;
-    const uint64_t estimatedBytes = EstimateTextureMemoryBytes(texture);
+    const uint64_t estimatedBytes = estimateRegisteredTextureBytes(texture, semantic);
     if (shouldSkipTextureForBudget(semantic, estimatedBytes, budgetReason)) {
         ++m_texturePolicySkippedCount;
-        if (TexturePolicyVerboseLoggingEnabled()) {
-            std::cout << "[TexturePolicy] skip " << canonicalPath << " ("
-                      << TextureSemanticLabel(semantic) << "): " << budgetReason << std::endl;
-        }
+        noteTextureBudgetSkip(canonicalPath, semantic, estimatedBytes);
+        m_textureBudgetSkippedKeys.insert(key);
         if (errorMessage) {
             *errorMessage = budgetReason;
         }
@@ -3921,14 +4037,24 @@ uint32_t SceneResources::addMaterialTextureFromData(const uint8_t* data,
         TextureSemanticKeySuffix(semantic) +
         (deriveBlackKeyAlpha ? "|alpha:black-key" : "") +
         (deriveBorderBlackKeyAlpha ? "|alpha:border-black-key" : "") +
-        (flipFerrariF14TextureOrigin ? "|origin:ferrari-f14-flip" : "") +
-        "|maxDim:" + std::to_string(m_textureLoadPolicy.maxDimension);
+        (flipFerrariF14TextureOrigin ? "|origin:ferrari-f14-flip" : "");
     auto cached = m_materialTextureIndex.find(key);
     if (cached != m_materialTextureIndex.end()) {
         if (outStatus) {
             *outStatus = TextureLoadStatus::Loaded;
         }
         return cached->second;
+    }
+    if (m_textureBudgetSkippedKeys.count(key) != 0u) {
+        // The byte budget skipped this map for an earlier material: skip it again without a second decode (O87).
+        ++m_textureBudgetSkippedKeyReuses;
+        if (errorMessage) {
+            *errorMessage = kWarnBudgetSkipReason;
+        }
+        if (outStatus) {
+            *outStatus = TextureLoadStatus::SkippedByPolicy;
+        }
+        return kInvalidTextureIndex;
     }
 
     if (!m_device) {
@@ -4027,8 +4153,7 @@ uint32_t SceneResources::addMaterialTextureFromData(const uint8_t* data,
         m_materialTextureMinAlphaByKey[key] = MinAlphaOfRgba8(decoded);
         const bool buildMipmaps = m_stagedUploadMode
             ? false
-            : (m_textureLoadPolicy.maxDimension == 0u &&
-               semantic != MaterialTextureSemantic::Normal &&
+            : (semantic != MaterialTextureSemantic::Normal &&
                semantic != MaterialTextureSemantic::Orm && !IsNativeScalarTexture(semantic));
         const MTLStorageMode finalStorage =
             (m_stagedUploadMode || !buildMipmaps || !m_commandQueue) ? MTLStorageModeShared
@@ -4054,42 +4179,9 @@ uint32_t SceneResources::addMaterialTextureFromData(const uint8_t* data,
     inventory.label = label;
     inventory.formatLabel = PixelFormatLabel(texture.pixelFormat);
     inventory.semantic = semantic;
-    inventory.originalWidth = static_cast<uint32_t>(texture.width);
-    inventory.originalHeight = static_cast<uint32_t>(texture.height);
-    inventory.originalEstimatedBytes = EstimateTextureMemoryBytes(texture);
-    inventory.originalAllocatedBytes = TextureAllocatedSizeBytes(texture);
-
-    if (!IsNativeScalarTexture(semantic) && m_textureLoadPolicy.maxDimension > 0u &&
-        (texture.width > m_textureLoadPolicy.maxDimension ||
-         texture.height > m_textureLoadPolicy.maxDimension)) {
-        NSUInteger sourceLevel = 0u;
-        while (sourceLevel + 1u < texture.mipmapLevelCount &&
-               (MipDimension(texture.width, sourceLevel) > m_textureLoadPolicy.maxDimension ||
-                MipDimension(texture.height, sourceLevel) > m_textureLoadPolicy.maxDimension)) {
-            ++sourceLevel;
-        }
-        if (sourceLevel > 0u && m_commandQueue) {
-            id<MTLTexture> reducedTexture =
-                CloneTextureFromSourceLevel(m_device, m_commandQueue, texture, sourceLevel);
-            if (reducedTexture) {
-                texture = reducedTexture;
-                inventory.clampedByDimension = true;
-                std::ostringstream decision;
-                decision << "clamped " << inventory.originalWidth << "x" << inventory.originalHeight
-                         << " -> " << texture.width << "x" << texture.height
-                         << " via mip level " << sourceLevel;
-                inventory.decision = decision.str();
-                if (TexturePolicyVerboseLoggingEnabled()) {
-                    std::cout << "[TexturePolicy] " << label << " ("
-                              << TextureSemanticLabel(semantic)
-                              << "): " << inventory.decision << std::endl;
-                }
-            }
-        }
-    }
 
     if (semantic == MaterialTextureSemantic::Normal) {
-        const bool mipmapped = !m_stagedUploadMode && m_textureLoadPolicy.maxDimension == 0u;
+        const bool mipmapped = !m_stagedUploadMode;
         const bool chainAhead = mipmapped && !normalLevels.empty() && !levelZeroTransformed;
         texture = chainAhead ? CreateNormalMipTexture(m_device, texture.width, texture.height, normalLevels)
                              : BuildTextureWithNormalMips(m_device, texture, mipmapped);
@@ -4099,13 +4191,11 @@ uint32_t SceneResources::addMaterialTextureFromData(const uint8_t* data,
     if (!normalLevels.empty() && m_materialImagePrefetch) m_materialImagePrefetch->noteNormalChainUnused();
     if (!colorLevels.empty() && m_materialImagePrefetch) m_materialImagePrefetch->noteColorChainUnused();
     std::string budgetReason;
-    const uint64_t estimatedBytes = EstimateTextureMemoryBytes(texture);
+    const uint64_t estimatedBytes = estimateRegisteredTextureBytes(texture, semantic);
     if (shouldSkipTextureForBudget(semantic, estimatedBytes, budgetReason)) {
         ++m_texturePolicySkippedCount;
-        if (TexturePolicyVerboseLoggingEnabled()) {
-            std::cout << "[TexturePolicy] skip " << label << " ("
-                      << TextureSemanticLabel(semantic) << "): " << budgetReason << std::endl;
-        }
+        noteTextureBudgetSkip(label, semantic, estimatedBytes);
+        m_textureBudgetSkippedKeys.insert(key);
         if (errorMessage) {
             *errorMessage = budgetReason;
         }
@@ -4125,7 +4215,9 @@ uint32_t SceneResources::addMaterialTextureFromData(const uint8_t* data,
     return index;
 }
 
-bool SceneResources::materialTextureCpuData(uint32_t index, MaterialTextureCpuData& out) const {
+bool SceneResources::materialTextureCpuData(uint32_t index,
+                                            MaterialTextureCpuData& out,
+                                            CpuSrgbDecode srgbDecode) const {
     out = MaterialTextureCpuData{};
     if (index == kInvalidTextureIndex) {
         return false;
@@ -4145,13 +4237,20 @@ bool SceneResources::materialTextureCpuData(uint32_t index, MaterialTextureCpuDa
         rgba.swap(flipped);
     };
 
-    // 8-bit RGBA to float, with sRGB colour decoded to linear.
-    auto decodeTexels = [](const std::vector<uint8_t>& rgba, size_t pixelCount, bool srgb, std::vector<float>& texels) {
+    // The sRGB decode of this copy: srgbDecode, except for a resident sRGB format whose GPU decode was not measured
+    // (below), which takes the exact curve with a warning.
+    CpuSrgbDecode decode = srgbDecode;
+
+    // 8-bit RGBA to float, with sRGB colour decoded to linear (by the GPU's table unless decode asks for the curve).
+    auto decodeTexels = [&decode](const std::vector<uint8_t>& rgba, size_t pixelCount, bool srgb,
+                                  std::vector<float>& texels) {
         texels.resize(pixelCount * 4u, 0.0f);
+        const bool gpuTable = srgb && decode == CpuSrgbDecode::Gpu;
         for (size_t i = 0; i < pixelCount; ++i) {
             for (size_t c = 0; c < 3u; ++c) {
-                const float value = static_cast<float>(rgba[i * 4u + c]) / 255.0f;
-                texels[i * 4u + c] = srgb ? SrgbToLinear(value) : value;
+                const uint8_t code = rgba[i * 4u + c];
+                const float value = static_cast<float>(code) / 255.0f;
+                texels[i * 4u + c] = gpuTable ? GpuSrgb::ToLinear(code) : srgb ? SrgbToLinear(value) : value;
             }
             texels[i * 4u + 3u] = static_cast<float>(rgba[i * 4u + 3u]) / 255.0f;
         }
@@ -4224,6 +4323,15 @@ bool SceneResources::materialTextureCpuData(uint32_t index, MaterialTextureCpuDa
         if (!texture) {
             return false;
         }
+        if (decode == CpuSrgbDecode::Gpu && IsSrgbPixelFormat(texture.pixelFormat) &&
+            !GpuSrgbTableMeasured(texture.pixelFormat)) {
+            decode = CpuSrgbDecode::Exact;
+            std::cerr << "[SceneResources] warning: material texture " << index << " ("
+                      << (index < m_materialTextureLabels.size() ? m_materialTextureLabels[index] : std::string())
+                      << ") is resident as sRGB pixel format " << static_cast<unsigned long>(texture.pixelFormat)
+                      << ", whose GPU decode was not measured (GpuSrgbTableMeasured). Its CPU copy decodes sRGB by"
+                      << " the exact curve, which can differ from what Metal samples on dark codes." << std::endl;
+        }
         auto sourceKtxFallback = [&]() {
             if (index >= m_materialTextureLabels.size()) return false;
             Ktx2::ImageData source;
@@ -4257,7 +4365,7 @@ bool SceneResources::materialTextureCpuData(uint32_t index, MaterialTextureCpuDa
             if (normalMap && texture.storageMode == MTLStorageModePrivate)
                 levelTexture = CloneTextureFromSourceLevel(m_device, m_commandQueue, texture, level);
             if (!CopyTextureLevelToFloat(levelTexture, levelTexture == readableTexture ? level : 0u,
-                                         /*decodeSrgb=*/true, rgba)) {
+                                         /*decodeSrgb=*/true, rgba, decode)) {
                 return sourceKtxFallback();
             }
             out.mipLevels[level].width = static_cast<uint32_t>(std::max<NSUInteger>(readableTexture.width >> level, 1u));
@@ -4880,6 +4988,7 @@ void SceneResources::setForceSoftwareBvh(bool force) {
     m_softwareFallbackBvhStatus.clear();
     m_meshInfoBuffer = nil;
     m_triangleBuffer = nil;
+    m_softwareTriangleUploadFailed = false;
     m_dirty = true;
 }
 
@@ -5261,6 +5370,7 @@ void SceneResources::clear() {
     m_emissivePrimitivesBuffer = nil;
     m_intersectionProvider = IntersectionProvider{};
     m_softwareFallbackBvhStatus.clear();
+    m_softwareTriangleUploadFailed = false;
     m_assetPipelineReport = AssetPipelineReport{};
     for (auto& mesh : m_meshes) {
         mesh.vertexBuffer = nil;
@@ -5270,9 +5380,11 @@ void SceneResources::clear() {
     m_materialTextures.clear();
     m_materialSamplers.clear();
     m_materialTextureSamplerIndices.clear();
+    m_materialTextureCpuSamplers.clear();
     m_materialTextureLabels.clear();
     m_textureInventory.clear();
     m_materialTextureIndex.clear();
+    m_textureBudgetSkippedKeys.clear();
     m_materialTextureMinAlphaByKey.clear();
     m_materialSamplerIndices.clear();
     m_deferredMaterialTextures.clear();
@@ -5294,7 +5406,7 @@ void SceneResources::clear() {
     m_incrementalUploadPackedOffset = 0u;
     m_stagedUploadMode = false;
     m_buffersUploadedViaStagedLoad = false;
-    m_deferTriangleBufferForHardware = false;
+    m_deferTriangleBufferUpload = false;
     m_incrementalSharedMeshBuffers.clear();
     m_resolvedDeferredTextureIndices.clear();
     m_materialTextureInfoBuffer = nil;
@@ -5361,6 +5473,11 @@ bool SceneResources::adoptCPUScene(SceneResources& src, std::string* /*errorMess
     m_packedSceneIndices = std::move(src.m_packedSceneIndices);
     m_assetPipelineReport = std::move(src.m_assetPipelineReport);
     m_texturePolicySkippedCount = src.m_texturePolicySkippedCount;
+    m_textureBudgetSkippedBySemantic = src.m_textureBudgetSkippedBySemantic;
+    m_textureBudgetKeptBySemantic = src.m_textureBudgetKeptBySemantic;
+    m_textureBudgetSkippedBytes = src.m_textureBudgetSkippedBytes;
+    m_textureBudgetKeptBytes = src.m_textureBudgetKeptBytes;
+    m_textureBudgetSkippedKeyReuses = src.m_textureBudgetSkippedKeyReuses;
     m_footprintMipChainCount = src.m_footprintMipChainCount;
     m_textureBudgetExceeded = src.m_textureBudgetExceeded;
     m_textureBudgetMessage = std::move(src.m_textureBudgetMessage);
@@ -5585,13 +5702,49 @@ void SceneResources::populateSceneAccelBuildInput(SceneAccelBuildInput& buildInp
     buildInput.meshCount = static_cast<uint32_t>(meshInputs.size());
 }
 
-void SceneResources::ensureSoftwareFallbackBvh(const char* reason) const {
-    if (!kSoftwareFallbackBvhOnFirstUse || !m_sceneAccel || m_accelBuildInProgress ||
+void SceneResources::ensureSoftwareFallbackBvh(const char* reason, bool tracesInSoftware) const {
+    if (!m_sceneAccel || m_accelBuildInProgress ||
         m_intersectionProvider.mode != PathTracerShaderTypes::IntersectionMode::HardwareRayTracing ||
-        m_sceneAccel->softwareFallbackBuilt()) {
+        (!kSoftwareFallbackBvhOnFirstUse && !tracesInSoftware)) {
         return;
     }
     const char* why = (reason && reason[0] != '\0') ? reason : "unnamed pass";
+    if (!m_sceneAccel->softwareFallbackBuilt() && !buildSoftwareFallbackBvhNow(why)) {
+        return;
+    }
+    if (tracesInSoftware) {
+        uploadTriangleBufferForSoftwareTrace(why);
+    }
+}
+
+void SceneResources::uploadTriangleBufferForSoftwareTrace(const char* why) const {
+    // Software traversal intersects m_packedTriangleData through the triangle buffer. A hardware run keeps the CPU
+    // copy but uploads no buffer (DeferTriangleBufferUpload); without this upload the pass would read the dummy
+    // buffer and find no triangle.
+    // A failed upload is not retried every frame: it warned once, and the next try waits for a scene change.
+    if (m_triangleBuffer || m_softwareTriangleUploadFailed || m_packedTriangleData.empty() || !m_device) {
+        return;
+    }
+    const NSUInteger triangleBytes =
+        static_cast<NSUInteger>(m_packedTriangleData.size() * sizeof(PathTracerShaderTypes::TriangleData));
+    m_triangleBuffer = [m_device newBufferWithBytes:m_packedTriangleData.data()
+                                             length:triangleBytes
+                                            options:MTLResourceStorageModeShared];
+    if (!m_triangleBuffer) {
+        m_softwareTriangleUploadFailed = true;
+        NSLog(@"[Accel] warning: software fallback triangles: %.1f MiB of packed triangle data could not be uploaded "
+              @"(%s); the pass reads the dummy buffer and finds no triangle. Not retried until the scene changes",
+              BytesToMiB(triangleBytes),
+              why);
+        return;
+    }
+    NSLog(@"[Accel] software fallback triangles: uploaded %.1f MiB of packed triangle data (%s); a hardware run "
+          @"uploads it only for a pass that traces in software",
+          BytesToMiB(triangleBytes),
+          why);
+}
+
+bool SceneResources::buildSoftwareFallbackBvhNow(const char* why) const {
     const CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
     SceneAccelBuildInput buildInput{};
     std::vector<SceneAccelMeshInput> meshInputs;
@@ -5640,7 +5793,7 @@ void SceneResources::ensureSoftwareFallbackBvh(const char* reason) const {
             NSLog(@"[Accel] warning: software fallback BVH: %s; the pass reads empty software buffers",
                   m_softwareFallbackBvhStatus.c_str());
         }
-        return;
+        return false;
     }
     const SoftwareBvhResources& software = m_intersectionProvider.software;
     const double bvhMiB =
@@ -5656,6 +5809,7 @@ void SceneResources::ensureSoftwareFallbackBvh(const char* reason) const {
           (CFAbsoluteTimeGetCurrent() - start) * 1000.0,
           bvhMiB,
           static_cast<double>(stagedBytes) / (1024.0 * 1024.0));
+    return true;
 }
 
 void SceneResources::buildCPUPackedSceneData() {
@@ -5698,7 +5852,9 @@ void SceneResources::rebuildEmissivePrimitiveInventory() {
             return proposal;
         }
         MaterialTextureCpuData cpu;
-        if (materialTextureCpuData(textureIndex, cpu)) {
+        // The exact curve this proposal was built with: the light-pick pdf is Metal's and Embree's both, and either
+        // decode gives an unbiased estimate; the GPU's table would only change the noise.
+        if (materialTextureCpuData(textureIndex, cpu, CpuSrgbDecode::Exact)) {
             proposal.width = cpu.width;
             proposal.height = cpu.height;
             proposal.sampler = cpu.samplerDesc;
@@ -5930,6 +6086,7 @@ void SceneResources::buildPackedSceneCpuData() {
     }
     m_packedMeshInfos.clear();
     m_packedTriangleData.clear();
+    m_softwareTriangleUploadFailed = false;
     m_packedSceneVertices.clear();
     m_packedSceneIndices.clear();
     m_packedMeshInfos.reserve(m_meshes.size());
@@ -6224,10 +6381,8 @@ bool SceneResources::beginIncrementalUpload() {
     m_incrementalUploadMeshIndex = 0u;
     m_incrementalUploadPackedOffset = 0u;
     m_stagedUploadMode = true;
-    m_deferTriangleBufferForHardware =
-        hardwareRaytracingEnabled() &&
-        !m_hardwareDebugSoftwareFallbackEnabled &&
-        !KeepTriangleBufferForHardware();
+    m_deferTriangleBufferUpload =
+        DeferTriangleBufferUpload(hardwareRaytracingEnabled(), m_hardwareDebugSoftwareFallbackEnabled);
     m_incrementalSharedMeshBuffers.clear();
     return true;
 }
@@ -6418,12 +6573,12 @@ bool SceneResources::stepIncrementalUpload(bool* outComplete) {
             advancePackedBuffer(&m_meshInfoBuffer,
                                 m_packedMeshInfos.data(),
                                 static_cast<NSUInteger>(m_packedMeshInfos.size() * sizeof(PathTracerShaderTypes::MeshInfo)),
-                                m_deferTriangleBufferForHardware
+                                m_deferTriangleBufferUpload
                                     ? UploadPhase::PackedVertices
                                     : UploadPhase::PackedTriangles);
             break;
         case UploadPhase::PackedTriangles:
-            if (m_deferTriangleBufferForHardware) {
+            if (m_deferTriangleBufferUpload) {
                 m_triangleBuffer = nil;
                 m_incrementalUploadPhase = UploadPhase::PackedVertices;
                 break;
@@ -6495,6 +6650,8 @@ bool SceneResources::stepIncrementalUpload(bool* outComplete) {
 bool SceneResources::beginAccelerationStructureBuild(uint32_t* outBlasBatchesTotal) {
     PathTracerLoadMemory::Log("accel build begin", LoadMemoryDeviceBytes(m_device));
     if (!m_dirty) {
+        // No build follows. A triangle buffer a staged upload left for the build's end (DeferTriangleBufferUpload) is
+        // uploaded by the stepAccelerationStructureBuild() call that follows, when it reports the build complete.
         if (outBlasBatchesTotal) {
             *outBlasBatchesTotal = 0u;
         }
@@ -6504,10 +6661,8 @@ bool SceneResources::beginAccelerationStructureBuild(uint32_t* outBlasBatchesTot
         return false;
     }
 
-    m_deferTriangleBufferForHardware =
-        hardwareRaytracingEnabled() &&
-        !m_hardwareDebugSoftwareFallbackEnabled &&
-        !KeepTriangleBufferForHardware();
+    m_deferTriangleBufferUpload =
+        DeferTriangleBufferUpload(hardwareRaytracingEnabled(), m_hardwareDebugSoftwareFallbackEnabled);
 
     if (!m_buffersUploadedViaStagedLoad) {
         // Non-staged (synchronous) path: upload all buffers on the main thread.
@@ -6518,7 +6673,7 @@ bool SceneResources::beginAccelerationStructureBuild(uint32_t* outBlasBatchesTot
         if (m_packedTriangleData.empty() && !m_meshes.empty()) {
             buildPackedSceneCpuData();
         }
-        uploadPackedSceneBuffers(!m_deferTriangleBufferForHardware);
+        uploadPackedSceneBuffers(!m_deferTriangleBufferUpload);
     }
     m_stagedAccelBuildInput = SceneAccelBuildInput{};
     populateSceneAccelBuildInput(m_stagedAccelBuildInput, m_stagedAccelMeshInputs);
@@ -6630,9 +6785,8 @@ bool SceneResources::stepAccelerationStructureBuild(uint32_t* outBlasBatchesDone
         if (m_sceneAccel->mode() == PathTracerShaderTypes::IntersectionMode::SoftwareBVH &&
             m_triangleBuffer == nil &&
             !m_packedTriangleData.empty()) {
-            // Hardware build can be configured to skip triangle-buffer upload to
-            // save memory; if we ended up in software fallback, triangle data is
-            // required for shading, so upload it now.
+            // The triangle buffer waited for the build (DeferTriangleBufferUpload): software tracing always defers
+            // it, and a hardware build that fell back to software needs it too. Shading reads it, so upload it now.
             uploadPackedSceneBuffers(true);
         }
         if (SceneLoadDiagnosticsEnabled()) {
@@ -6667,9 +6821,8 @@ void SceneResources::rebuildAccelerationStructures() {
     if (m_packedTriangleData.empty() && !m_meshes.empty()) {
         buildPackedSceneCpuData();
     }
-    m_deferTriangleBufferForHardware =
-        hardwareRaytracingEnabled() && !KeepTriangleBufferForHardware();
-    uploadPackedSceneBuffers(!m_deferTriangleBufferForHardware);
+    m_deferTriangleBufferUpload = DeferTriangleBufferUpload(hardwareRaytracingEnabled(), false);
+    uploadPackedSceneBuffers(!m_deferTriangleBufferUpload);
 
     if (m_sceneAccel) {
         uint32_t ignoredTotal = 0u;

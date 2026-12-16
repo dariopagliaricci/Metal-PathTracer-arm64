@@ -314,44 +314,6 @@ void ApplyProductionBridgeMetadata(std::vector<FrameResourceDesc>& resources) {
                 resource.debugReadbackPolicy = "direct_cpu_visible_or_staging";
                 resource.migrationRisk = "low";
                 break;
-            case RenderResourceGroup::ReSTIRDIDebugAOVs:
-                resource.currentOwner = "Debug";
-                resource.targetOwner = "Debug";
-                resource.storageClass = StorageClass::Private;
-                resource.targetStorageClass = StorageClass::Private;
-                resource.featureGate = "restirDebugEnabled && explicitRestirDi";
-                resource.debugReadbackPolicy = "staging";
-                resource.migrationRisk = "low";
-                break;
-            case RenderResourceGroup::ReSTIRDIReservoirCurrent:
-            case RenderResourceGroup::ReSTIRDIReservoirTemporal:
-            case RenderResourceGroup::ReSTIRDIReservoirSpatial:
-            case RenderResourceGroup::ReSTIRDIVisibility:
-                resource.currentOwner = "FrameGraph";
-                resource.targetOwner = "FrameGraph";
-                resource.storageClass = StorageClass::Private;
-                resource.targetStorageClass = StorageClass::Private;
-                resource.featureGate = "directLightMode=restir_di* && explicitRestirDi";
-                resource.debugReadbackPolicy = "staging_if_debug";
-                resource.migrationRisk = "medium";
-                resource.hotPath = true;
-                resource.temporaryShared = false;
-                break;
-            case RenderResourceGroup::ReSTIRDIReservoirPrevious:
-            case RenderResourceGroup::ReSTIRDINeighborPattern:
-                resource.currentOwner = "TransportMemory.ReSTIRDI";
-                resource.targetOwner = "TransportMemory.ReSTIRDI";
-                resource.storageClass = StorageClass::Private;
-                resource.targetStorageClass = StorageClass::Private;
-                resource.featureGate = "directLightMode=restir_di* && explicitRestirDi";
-                resource.debugReadbackPolicy =
-                    resource.group == RenderResourceGroup::ReSTIRDINeighborPattern
-                        ? "metadata_only"
-                        : "staging";
-                resource.migrationRisk = "medium";
-                resource.hotPath = true;
-                resource.temporaryShared = false;
-                break;
         }
     }
 }
@@ -637,20 +599,6 @@ const char* RenderResourceGroupLabel(RenderResourceGroup group) {
             return "DebugResources";
         case RenderResourceGroup::DenoiserScratchResources:
             return "DenoiserScratchResources";
-        case RenderResourceGroup::ReSTIRDIReservoirCurrent:
-            return "ReSTIRDIReservoirCurrent";
-        case RenderResourceGroup::ReSTIRDIReservoirPrevious:
-            return "ReSTIRDIReservoirPrevious";
-        case RenderResourceGroup::ReSTIRDIReservoirTemporal:
-            return "ReSTIRDIReservoirTemporal";
-        case RenderResourceGroup::ReSTIRDIReservoirSpatial:
-            return "ReSTIRDIReservoirSpatial";
-        case RenderResourceGroup::ReSTIRDIVisibility:
-            return "ReSTIRDIVisibility";
-        case RenderResourceGroup::ReSTIRDIDebugAOVs:
-            return "ReSTIRDIDebugAOVs";
-        case RenderResourceGroup::ReSTIRDINeighborPattern:
-            return "ReSTIRDINeighborPattern";
         case RenderResourceGroup::PathGuidingResources:
             return "PathGuidingResources";
         case RenderResourceGroup::RadianceCacheResources:
@@ -739,20 +687,6 @@ const char* RenderPassExecutionLabel(RenderPassExecutionId executionId) {
             return "OidnDenoise";
         case RenderPassExecutionId::Display:
             return "Display";
-        case RenderPassExecutionId::RestirDiInitializeReservoirs:
-            return "RestirDiInitializeReservoirs";
-        case RenderPassExecutionId::RestirDiInitialCandidates:
-            return "RestirDiInitialCandidates";
-        case RenderPassExecutionId::RestirDiTemporalReuse:
-            return "RestirDiTemporalReuse";
-        case RenderPassExecutionId::RestirDiSpatialReuse:
-            return "RestirDiSpatialReuse";
-        case RenderPassExecutionId::RestirDiVisibility:
-            return "RestirDiVisibility";
-        case RenderPassExecutionId::RestirDiApplyLighting:
-            return "RestirDiApplyLighting";
-        case RenderPassExecutionId::RestirDiDebugAov:
-            return "RestirDiDebugAov";
         case RenderPassExecutionId::MlBackendNoOp:
             return "MlBackendNoOp";
         case RenderPassExecutionId::MlBackendReconstructionTiny:
@@ -821,10 +755,10 @@ RenderPassGraphDesc BuildRenderPassGraph(const RenderSettings& settings,
                                          bool needsAccumulationClear,
                                          bool needsSceneRebuild,
                                          bool hasDisplayPass,
-                                         bool explicitRestirDiEnabled) {
+                                         bool restirDiConfidenceInputs) {
     RenderPassGraphDesc graph{};
     const bool restirDiEnabled =
-        explicitRestirDiEnabled &&
+        restirDiConfidenceInputs &&
         (settings.directLightMode == RenderSettings::DirectLightMode::RestirDi ||
          settings.directLightMode == RenderSettings::DirectLightMode::RestirDiRegirHybrid);
     const bool volumeTransportEnabled =
@@ -834,7 +768,6 @@ RenderPassGraphDesc BuildRenderPassGraph(const RenderSettings& settings,
     const bool mlBackendTinyEnabled =
         settings.mlBackendMode == RenderSettings::MlBackendMode::ReconstructionTiny;
     const bool restirDiWavefrontStageEnabled = false;
-    const bool restirDiScreenPassesEnabled = restirDiEnabled;
     const bool reconstructionConfidenceInputsEnabled =
         restirDiEnabled ||
         settings.pathGuidingMode == RenderSettings::PathGuidingMode::Prototype ||
@@ -1054,76 +987,6 @@ RenderPassGraphDesc BuildRenderPassGraph(const RenderSettings& settings,
             PixelFormatClass::RGBA32Float,
             HistoryPolicy::None));
     }
-    if (restirDiScreenPassesEnabled) {
-        graph.resources.push_back(MakeResource(
-            "ReSTIRDIReservoirCurrent",
-            RenderResourceGroup::ReSTIRDIReservoirCurrent,
-            RenderResourceKind::Buffer,
-            ResourceLifetime::History,
-            StorageClass::Private,
-            "width * height * RestirDIReservoirState current-frame candidates",
-            PixelFormatClass::StructuredBuffer,
-            HistoryPolicy::CurrentFrame,
-            TransportHistoryInvalidations()));
-        graph.resources.push_back(MakeResource(
-            "ReSTIRDIReservoirPrevious",
-            RenderResourceGroup::ReSTIRDIReservoirPrevious,
-            RenderResourceKind::Buffer,
-            ResourceLifetime::History,
-            StorageClass::Private,
-            "width * height * RestirDIReservoirState previous-frame temporal history",
-            PixelFormatClass::StructuredBuffer,
-            HistoryPolicy::CurrentPrevious,
-            TransportHistoryInvalidations()));
-        graph.resources.push_back(MakeResource(
-            "ReSTIRDIReservoirTemporal",
-            RenderResourceGroup::ReSTIRDIReservoirTemporal,
-            RenderResourceKind::Buffer,
-            ResourceLifetime::Transient,
-            StorageClass::Private,
-            "width * height * RestirDIReservoirState temporal-reuse intermediate",
-            PixelFormatClass::StructuredBuffer,
-            HistoryPolicy::None));
-        graph.resources.push_back(MakeResource(
-            "ReSTIRDIReservoirSpatial",
-            RenderResourceGroup::ReSTIRDIReservoirSpatial,
-            RenderResourceKind::Buffer,
-            ResourceLifetime::Transient,
-            StorageClass::Private,
-            "width * height * RestirDIReservoirState spatial-reuse intermediate",
-            PixelFormatClass::StructuredBuffer,
-            HistoryPolicy::None));
-        graph.resources.push_back(MakeResource(
-            "ReSTIRDIVisibility",
-            RenderResourceGroup::ReSTIRDIVisibility,
-            RenderResourceKind::Buffer,
-            ResourceLifetime::Transient,
-            StorageClass::Private,
-            "width * height * RestirDIVisibilityState selected-sample visibility/radiance",
-            PixelFormatClass::StructuredBuffer,
-            HistoryPolicy::None));
-        graph.resources.push_back(MakeResource(
-            "ReSTIRDINeighborPattern",
-            RenderResourceGroup::ReSTIRDINeighborPattern,
-            RenderResourceKind::Buffer,
-            ResourceLifetime::Persistent,
-            StorageClass::Private,
-            "spatialReuseNeighborCount * deterministic neighbor offsets",
-            PixelFormatClass::StructuredBuffer,
-            HistoryPolicy::Persistent,
-            {HistoryResetReason::FeatureToggleChanged}));
-        if (settings.restirDebugEnabled) {
-            graph.resources.push_back(MakeResource(
-                "ReSTIRDIDebugAOVs",
-                RenderResourceGroup::ReSTIRDIDebugAOVs,
-                RenderResourceKind::Buffer,
-                ResourceLifetime::DebugReadback,
-                StorageClass::Shared,
-                "width * height * reservoir debug AOV state",
-                PixelFormatClass::StructuredBuffer,
-                HistoryPolicy::DebugReadback));
-        }
-    }
     ApplyProductionBridgeMetadata(graph.resources);
     auto& passes = graph.passes;
 
@@ -1181,111 +1044,6 @@ RenderPassGraphDesc BuildRenderPassGraph(const RenderSettings& settings,
             RenderResourceGroup::VolumeTransportResources);
     }
 
-    if (restirDiScreenPassesEnabled) {
-        passes.push_back(MakePass(
-            "ReSTIR DI Reservoir Initialize",
-            RenderPassType::Compute,
-            FeatureMask({RenderPassFeature::Optional, RenderPassFeature::ProducesHistory}),
-            {RenderResourceGroup::FrameConstants},
-            {RenderResourceGroup::ReSTIRDIReservoirCurrent,
-             RenderResourceGroup::ReSTIRDIReservoirTemporal,
-             RenderResourceGroup::ReSTIRDIReservoirSpatial,
-             RenderResourceGroup::ReSTIRDIVisibility},
-            RenderPassExecutionId::RestirDiInitializeReservoirs,
-            "restirDiInitializeReservoirsKernel",
-            Dispatch(DispatchKind::FullScreen, "render width * render height"),
-            {"directLightMode"}));
-        passes.push_back(MakePass(
-            "ReSTIR DI Initial Candidates",
-            RenderPassType::Compute,
-            FeatureMask({RenderPassFeature::Optional, RenderPassFeature::UsesHistory, RenderPassFeature::ProducesHistory}),
-            {RenderResourceGroup::FrameConstants,
-             RenderResourceGroup::SceneBuffers,
-             RenderResourceGroup::LightBuffers,
-             RenderResourceGroup::GBufferResources},
-            {RenderResourceGroup::ReSTIRDIReservoirCurrent},
-            RenderPassExecutionId::RestirDiInitialCandidates,
-            "restirDiInitialCandidatesKernel",
-            Dispatch(DispatchKind::FullScreen, "render width * render height"),
-            {"directLightMode", "risCandidateCount", "spatialReuseNeighborCount", "worldReuseCellSize"},
-            {RenderResourceGroup::ReSTIRDIReservoirCurrent}));
-        passes.push_back(MakePass(
-            "ReSTIR DI Temporal Reuse",
-            RenderPassType::Compute,
-            FeatureMask({RenderPassFeature::Optional, RenderPassFeature::UsesHistory, RenderPassFeature::ProducesHistory}),
-            {RenderResourceGroup::FrameConstants,
-             RenderResourceGroup::GBufferResources,
-             RenderResourceGroup::ReSTIRDIReservoirCurrent,
-             RenderResourceGroup::ReSTIRDIReservoirPrevious},
-            {RenderResourceGroup::ReSTIRDIReservoirTemporal},
-            RenderPassExecutionId::RestirDiTemporalReuse,
-            "restirDiTemporalReuseKernel",
-            Dispatch(DispatchKind::FullScreen, "render width * render height"),
-            {"directLightMode"},
-            {RenderResourceGroup::ReSTIRDIReservoirPrevious}));
-        passes.push_back(MakePass(
-            "ReSTIR DI Spatial Reuse",
-            RenderPassType::Compute,
-            FeatureMask({RenderPassFeature::Optional, RenderPassFeature::UsesHistory, RenderPassFeature::ProducesHistory}),
-            {RenderResourceGroup::FrameConstants,
-             RenderResourceGroup::GBufferResources,
-             RenderResourceGroup::ReSTIRDIReservoirTemporal,
-             RenderResourceGroup::ReSTIRDINeighborPattern},
-            {RenderResourceGroup::ReSTIRDIReservoirSpatial},
-            RenderPassExecutionId::RestirDiSpatialReuse,
-            "restirDiSpatialReuseKernel",
-            Dispatch(DispatchKind::FullScreen, "render width * render height", "spatialReuseNeighborCount"),
-            {"directLightMode", "spatialReuseNeighborCount"}));
-        passes.push_back(MakePass(
-            "ReSTIR DI Visibility",
-            RenderPassType::Compute,
-            FeatureMask({RenderPassFeature::Optional, RenderPassFeature::UsesHistory, RenderPassFeature::ProducesHistory}),
-            {RenderResourceGroup::FrameConstants,
-             RenderResourceGroup::SceneBuffers,
-             RenderResourceGroup::ReSTIRDIReservoirSpatial},
-            {RenderResourceGroup::ReSTIRDIVisibility,
-             RenderResourceGroup::ReSTIRDIReservoirPrevious},
-            RenderPassExecutionId::RestirDiVisibility,
-            "restirDiVisibilityKernel",
-            Dispatch(DispatchKind::FullScreen, "render width * render height"),
-            {"directLightMode"}));
-        std::vector<RenderResourceGroup> debugInputs = {
-            RenderResourceGroup::FrameConstants,
-            RenderResourceGroup::ReSTIRDIReservoirCurrent,
-            RenderResourceGroup::ReSTIRDIReservoirTemporal,
-            RenderResourceGroup::ReSTIRDIReservoirSpatial,
-            RenderResourceGroup::ReSTIRDIVisibility,
-        };
-        if (settings.restirDebugEnabled) {
-            passes.push_back(MakePass(
-                "ReSTIR DI Reservoir Debug AOV",
-                RenderPassType::Compute,
-                FeatureMask({RenderPassFeature::Optional, RenderPassFeature::DebugOnly}),
-                debugInputs,
-                {RenderResourceGroup::ReSTIRDIDebugAOVs, RenderResourceGroup::DebugResources},
-                RenderPassExecutionId::RestirDiDebugAov,
-                "restirDiDebugAovKernel",
-                Dispatch(DispatchKind::FullScreen, "render width * render height"),
-                {"restirDebugEnabled", "restirDebugView"},
-                {RenderResourceGroup::ReSTIRDIReservoirPrevious}));
-        }
-        passes.push_back(MakePass(
-            "Legacy ReSTIR DI Fused Reference",
-            RenderPassType::Compute,
-            FeatureMask({RenderPassFeature::Optional, RenderPassFeature::DebugOnly}),
-            {RenderResourceGroup::FrameConstants,
-             RenderResourceGroup::SceneBuffers,
-             RenderResourceGroup::LightBuffers,
-             RenderResourceGroup::GBufferResources,
-             RenderResourceGroup::ReSTIRDIResources},
-            {RenderResourceGroup::ReSTIRDIResources, RenderResourceGroup::DebugResources},
-            RenderPassExecutionId::NoOp,
-            "legacy fused integrator-local ReSTIR DI path; retained until D shader passes replace it",
-            Dispatch(DispatchKind::FullScreen, "render width * render height"),
-                {"directLightMode", "risCandidateCount", "spatialReuseNeighborCount"},
-                {RenderResourceGroup::ReSTIRDIResources}));
-    }
-
     if (settings.executionMode == RenderSettings::ExecutionMode::Wavefront) {
         const uint32_t wavefrontMask = FeatureMask({RenderPassFeature::Wavefront});
         passes.push_back(MakePass(
@@ -1310,11 +1068,11 @@ RenderPassGraphDesc BuildRenderPassGraph(const RenderSettings& settings,
             "Wavefront Prepare Intersections",
             RenderPassType::Compute,
             wavefrontMask,
-            {RenderResourceGroup::FrameConstants, RenderResourceGroup::WavefrontResources},
+            {RenderResourceGroup::WavefrontResources},
             {RenderResourceGroup::WavefrontResources},
             RenderPassExecutionId::WavefrontStageMarker,
             "wavefrontPrepareIterationKernel",
-            Dispatch(DispatchKind::Linear, "width * height per depth", "active queue metadata")));
+            Dispatch(DispatchKind::Linear, "1 thread per depth", "active queue metadata")));
         passes.push_back(MakePass(
             "Wavefront Compact Queue",
             RenderPassType::Compute,
@@ -1465,21 +1223,6 @@ RenderPassGraphDesc BuildRenderPassGraph(const RenderSettings& settings,
             Dispatch(DispatchKind::External, "host metrics inspection"),
             {"restirDebugEnabled", "restirDebugView", "restirDebugCounters"},
             {RenderResourceGroup::DebugResources}));
-    }
-
-    if (restirDiScreenPassesEnabled) {
-        passes.push_back(MakePass(
-            "ReSTIR DI Apply Lighting",
-            RenderPassType::Compute,
-            FeatureMask({RenderPassFeature::Optional, RenderPassFeature::UsesHistory}),
-            {RenderResourceGroup::FrameConstants,
-             RenderResourceGroup::ReSTIRDIVisibility,
-             RenderResourceGroup::FinalOutputResources},
-            {RenderResourceGroup::FinalOutputResources},
-            RenderPassExecutionId::RestirDiApplyLighting,
-            "restirDiApplyLightingKernel",
-            Dispatch(DispatchKind::FullScreen, "render width * render height"),
-            {"directLightMode"}));
     }
 
     passes.push_back(MakePass(

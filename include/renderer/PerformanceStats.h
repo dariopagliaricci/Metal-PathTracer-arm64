@@ -38,7 +38,21 @@ struct PerformanceStats {
     // Scene stats
     uint32_t sphereCount = 0;
     uint32_t triangleCount = 0;
-    
+
+    // Material textures of the active scene and the window's texture byte budget (O85). The window sets these on
+    // the main thread right before it builds the panel (refreshTextureBudgetStats), never in a command buffer's
+    // completed handler. textureLoadedBytes is the budget's own count (material textures only, no environment map).
+    // textureBudgetBytes is 0 for a scene the window did not load through its scene-load worker, the only place that
+    // sets the budget: the startup scene without --initialScene and the procedural scene. The skipped maps are the
+    // textures the budget skipped (each map once), and their bytes. textureSceneLoading is true while the window
+    // loads or activates a scene, or holds a load queued behind a cancelled worker; the panel then shows no texture
+    // numbers.
+    uint64_t textureLoadedBytes = 0;
+    uint64_t textureBudgetBytes = 0;
+    uint64_t textureBudgetSkippedMaps = 0;
+    uint64_t textureBudgetSkippedBytes = 0;
+    bool textureSceneLoading = false;
+
     // BVH stats
     uint32_t bvhNodeCount = 0;
     uint32_t bvhPrimitiveCount = 0;
@@ -78,17 +92,19 @@ struct PerformanceStats {
     uint64_t mneeRectAddedCount = 0;
     uint64_t mneeContributionCount = 0;
     uint64_t mneeContributionLumaSumFixed = 0;
-    uint64_t hardwareSelfHitRejectedCount = 0;
     uint64_t hardwareMissDistanceBins[32] = {0};
     uint64_t hardwareExcludeRetryHistogram[4] = {0};
+    // This frame's O52 band counts (trace_scene_hardware_from): rejections before tMin past an alpha hole, and
+    // queries that spent the band budget and moved to tMin.
+    uint64_t hardwareBandRejectionCount = 0;
+    uint64_t hardwareBandBudgetSpentCount = 0;
+    // This frame's O84 count: alpha holes whose medium segment start stayed at an earlier hole's t.
+    uint64_t hardwareBandSegmentClampCount = 0;
     float hardwareMissLastDistance = 0.0f;
-    float hardwareSelfHitLastDistance = 0.0f;
     uint32_t hardwareMissLastInstanceId = 0;
     uint32_t hardwareMissLastPrimitiveId = 0;
     uint64_t hardwareFallbackHitCount = 0;
     uint64_t hardwareFirstHitFallbackCount = 0;
-    uint64_t hardwareShadowTMinRetryCount = 0;
-    uint64_t hardwareShadowNearForeignHitCount = 0;
     uint64_t throughputNanInfCount = 0;
     uint64_t radianceNanInfCount = 0;
     uint64_t clampEventCount = 0;
@@ -216,14 +232,6 @@ struct PerformanceStats {
     uint64_t pathSegmentCount = 0;
     uint64_t tracedRayCount = 0;
     uint64_t totalComputeDispatchCount = 0;
-    uint64_t restirDiInitializeDispatchCount = 0;
-    uint64_t restirDiInitialCandidateDispatchCount = 0;
-    uint64_t restirDiTemporalReuseDispatchCount = 0;
-    uint64_t restirDiSpatialReuseDispatchCount = 0;
-    uint64_t restirDiVisibilityDispatchCount = 0;
-    uint64_t restirDiApplyLightingDispatchCount = 0;
-    uint64_t restirDiDebugAovDispatchCount = 0;
-    bool restirDiHardwareTraceActive = false;
     std::string restirDiPathStatus;
     uint64_t integrationDispatchCount = 0;
     uint64_t presentationDispatchCount = 0;

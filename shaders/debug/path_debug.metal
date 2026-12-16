@@ -12,7 +12,11 @@ struct HitRecord {
     uint primitiveIndex;
     uint meshIndex;
     float2 barycentric;
-    uint padding;
+    // The distance the hardware query reported for a triangle hit. It can lie before or past t, the
+    // Moller-Trumbore distance, by far more than a few floats (up to 2.6e-2 past t on emerald_square_day). After
+    // an alpha hole, the hardware shadow loop starts its next hardware query at this distance itself (#326). Only
+    // trace_scene_hardware_from (also through trace_scene_hardware) sets it, for a triangle hit: read it only then.
+    float hardwareT;
 };
 
 // The source shadow-transmission fields only exist for the source-feature pipelines; the legacy set never writes them.
@@ -296,7 +300,7 @@ inline HitRecord make_empty_hit_record() {
     rec.primitiveIndex = kInvalidIndex;
     rec.meshIndex = kInvalidIndex;
     rec.barycentric = float2(0.0f);
-    rec.padding = 0u;
+    rec.hardwareT = 0.0f;
     return rec;
 }
 
@@ -458,7 +462,7 @@ inline HitRecord make_empty_hit_record() {
     rec.primitiveIndex = kInvalidIndex;
     rec.meshIndex = kInvalidIndex;
     rec.barycentric = float2(0.0f);
-    rec.padding = 0u;
+    rec.hardwareT = 0.0f;
     return rec;
 }
 

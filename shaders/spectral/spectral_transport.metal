@@ -173,6 +173,7 @@ inline float spectral_hash_to_unit(const uint hashValue) {
 }
 
 inline SpectralPathState spectral_make_path_state(constant PathtraceUniforms& uniforms,
+                                                  const uint frameIndex,
                                                   thread uint& rngState,
                                                   device PathtraceStats* stats) {
     SpectralPathState state = spectral_disabled_path_state();
@@ -183,7 +184,7 @@ inline SpectralPathState spectral_make_path_state(constant PathtraceUniforms& un
 
     const float2 range = spectral_wavelength_range_nm(uniforms);
     const uint spectralKey = pcg_hash(rngState ^
-                                      (uniforms.frameIndex * 747796405u) ^
+                                      (frameIndex * 747796405u) ^
                                       (uniforms.fixedRngSeed * 2891336453u) ^
                                       0x9E3779B9u);
     const uint stratum = spectralKey & 1023u;

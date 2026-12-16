@@ -1,6 +1,7 @@
 #import "renderer/UniformBuilder.h"
 #import "renderer/Accumulation.h"
 #import "renderer/SceneResources.h"
+#include "renderer/SettingsUtils.h"
 #include "renderer/SpectralSensor.h"
 
 #include <algorithm>
@@ -169,7 +170,20 @@ PathTracerShaderTypes::PathtraceUniforms UniformBuilder::buildPathtraceUniforms(
             ? static_cast<uint32_t>(PathTracerShaderTypes::SoftwareBvhType::Triangles)
             : static_cast<uint32_t>(PathTracerShaderTypes::SoftwareBvhType::None);
 #else
-        uniforms.softwareBvhType = static_cast<uint32_t>(PathTracerShaderTypes::SoftwareBvhType::None);
+        // A pass that traces in software on a hardware run (the wavefront software kernels and the megakernel software
+        // pipeline) builds the software BVH first (ensureSoftwareFallbackBvh). Its
+        // traversal reads the triangle BVH only with this type. With None it falls back to brute_force_hit_triangles,
+        // which tests every triangle of the bound triangle buffer, and no triangle when no buffer is bound. The type
+        // is per scene: once a pass has built the BVH, every later pass of the scene gets Triangles.
+        // In this build a hardware run uploads the triangle buffer only for a pass that traces in software (or with
+        // PT_HWRT_KEEP_TRIANGLE_BUFFER). A software trace that does not build the BVH reads None until another
+        // pass builds it:
+        // - The raw shadow trace of the direct-light audit (debugDirectLightAudit) in the hardware megakernel. That
+        //   pipeline binds the triangle buffer with no dummy, so until a build the trace tests no triangle. It fills
+        //   only the audit's traversal record; the alpha-aware hardware trace after it decides occlusion.
+        uniforms.softwareBvhType = (scene.triangleCount() > 0 && scene.softwareFallbackBvhBuilt())
+            ? static_cast<uint32_t>(PathTracerShaderTypes::SoftwareBvhType::Triangles)
+            : static_cast<uint32_t>(PathTracerShaderTypes::SoftwareBvhType::None);
 #endif
     }
     uniforms.primitiveCount = scene.primitiveCount();
@@ -202,11 +216,11 @@ PathTracerShaderTypes::PathtraceUniforms UniformBuilder::buildPathtraceUniforms(
     // Subsurface scattering configuration
     uniforms.sssMode = static_cast<uint32_t>(settings.sssMode);
     uniforms.sssMaxSteps = settings.sssMaxSteps;
+    uniforms.sssWalkRoulette = settings.sssWalkRoulette ? 1u : 0u;
     // Homogeneous volumes run restir_di and the hybrid as baseline_emissive (RestirDiDemotedByVolume).
     uniforms.directLightMode = static_cast<uint32_t>(MetalDirectLightMode(settings));
     uniforms.enableSpecularNee = settings.enableSpecularNee ? 1u : 0u;
     uniforms.enableMnee = settings.enableMnee ? 1u : 0u;
-    uniforms.enableMneeSecondary = settings.enableMneeSecondary ? 1u : 0u;
     uniforms.risCandidateCount = std::max(settings.risCandidateCount, 1u);
     uniforms.spatialReuseNeighborCount = std::max(settings.spatialReuseNeighborCount, 1u);
     uniforms.worldReuseCellSize = std::max(settings.worldReuseCellSize, 1.0e-4f);
@@ -266,24 +280,27 @@ PathTracerShaderTypes::PathtraceUniforms UniformBuilder::buildPathtraceUniforms(
         uniforms.radianceCacheMode = static_cast<uint32_t>(RenderSettings::RadianceCacheMode::Off);
     }
     // 1 = hero wavelength with three wavelengths per path, 2 = one wavelength per path (spectral_transport.metal).
+    // A combination spectral mode does not support (SpectralUnsupportedCombination) runs with spectral mode off, as a
+    // refused radiance cache runs with the cache off. PathTracerHeadless refuses such a run before it renders; the
+    // window turns spectral mode off, logs the refusal ([Spectral] line) and names the setting in its Spectral panel.
+    const bool spectralActive = settings.spectralRenderingMode != RenderSettings::SpectralRenderingMode::Off &&
+                                SpectralUnsupportedCombination(settings).empty();
     uniforms.spectralRenderingMode =
-        settings.spectralRenderingMode == RenderSettings::SpectralRenderingMode::Off
-            ? 0u
-            : (settings.spectralWavelengthsPerPath == 1u ? 2u : 1u);
+        !spectralActive ? 0u : (settings.spectralWavelengthsPerPath == 1u ? 2u : 1u);
     uniforms.spectralTexturePolicy = static_cast<uint32_t>(settings.spectralTexturePolicy);
     const SpectralSensor::WavelengthRange spectralRange =
         SpectralSensor::ClampRange(settings.spectralMinWavelengthNm, settings.spectralMaxWavelengthNm);
     // The white balance is written only in spectral mode, so spectral-off uniforms stay byte-identical.
     const simd::float3 spectralWhiteBalance =
-        settings.spectralRenderingMode != RenderSettings::SpectralRenderingMode::Off
-            ? SpectralSensor::WhiteBalanceCached(spectralRange)
-            : simd_make_float3(0.0f, 0.0f, 0.0f);
+        spectralActive ? SpectralSensor::WhiteBalanceCached(spectralRange) : simd_make_float3(0.0f, 0.0f, 0.0f);
     uniforms.spectralWavelengthRange =
         simd_make_float4(spectralRange.minNm,
                          spectralRange.maxNm,
                          std::max(settings.spectralDispersionStrength, 0.0f),
                          spectralWhiteBalance.x);
-    uniforms.spectralDebug = settings.spectralDebug ? 1u : 0u;
+    // spectralDebug only adds spectral diagnostics, so it is live only while spectral mode renders: a refused or
+    // turned-off spectral mode keeps the default-features pipeline and the megakernel sample loop.
+    uniforms.spectralDebug = (spectralActive && settings.spectralDebug) ? 1u : 0u;
     uniforms.spectralWhiteBalanceG = spectralWhiteBalance.y;
     uniforms.spectralWhiteBalanceB = spectralWhiteBalance.z;
     uniforms.restirDebugEnabled = settings.restirDebugEnabled ? 1u : 0u;
@@ -454,6 +471,22 @@ PathTracerShaderTypes::PathtraceUniforms UniformBuilder::buildPathtraceUniforms(
         }
     }
 
+    return uniforms;
+}
+
+PathTracerShaderTypes::PathtraceUniforms UniformBuilder::buildWavefrontPathtraceUniforms(
+    const RenderSettings& settings,
+    const Accumulation& accumulation,
+    const SceneResources& scene,
+    CGSize renderSize) {
+    PathTracerShaderTypes::PathtraceUniforms uniforms =
+        buildPathtraceUniforms(settings, accumulation, scene, renderSize);
+    // O89: the wavefront has no bounce MNEE (RenderLoop logs a warning when the setting is on). Its kernels read
+    // enableMnee only in use_visible_emitter_mis (shaders/tracing/visibility.metal), and only after a delta scatter
+    // the wavefront paired with a specular connection. The wavefront pairs one only with enableSpecularNee on
+    // (specNeeEligible in shaders/wavefront/kernels.metal), and then that term is already true. So the gate changes
+    // no wavefront value, and at 0 the frame can use the default-features shade pipeline.
+    uniforms.enableMnee = 0u;
     return uniforms;
 }
 

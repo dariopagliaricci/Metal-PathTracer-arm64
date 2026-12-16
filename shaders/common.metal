@@ -30,6 +30,8 @@ constant uint kMaterialResourceCausticConnectionIndex =
     kMaterialResourceCausticLightVertexIndex + 1u;
 constant uint kMaterialResourceCausticConnectionResultIndex =
     kMaterialResourceCausticConnectionIndex + 1u;
+constant uint kMaterialResourceResolvedSurfaceIndex =
+    kMaterialResourceCausticConnectionResultIndex + 1u;
 constant uint kWavefrontShadowCapacityMultiplier = 4u;
 constant uint kRestirPathReservoirDepthCount = 8u;
 constant uint kMaterialFlagDisableOrm = 1u << 0;
@@ -203,29 +205,7 @@ struct ConnectionResult {
     uint4 classification;
 };
 
-struct RestirDIReservoirState {
-    float4 positionPdf;
-    float4 normalTargetPdf;
-    float4 emissionWeight;
-    uint4 sampleMeta;
-    uint4 surfaceMeta;
-    uint candidateCount;
-    uint temporalAccepted;
-    uint spatialAccepted;
-    uint reserved0;
-};
-
-struct RestirDIVisibilityState {
-    float4 contributionVisibility;
-    uint4 sampleMeta;
-};
-
-struct RestirDIInitUniforms {
-    uint pixelCount;
-    uint frameIndex;
-    uint reserved0;
-    uint reserved1;
-};
+struct WavefrontResolvedSurface;
 
 struct MaterialTextureArgumentBuffer {
     array<texture2d<float, access::sample>, kMaxMaterialTextures> textures [[id(0)]];
@@ -239,6 +219,9 @@ struct MaterialTextureArgumentBuffer {
     device LightSubpathVertex* causticLightVertices [[id(kMaterialResourceCausticLightVertexIndex)]];
     device PathConnection* causticConnections [[id(kMaterialResourceCausticConnectionIndex)]];
     device ConnectionResult* causticConnectionResults [[id(kMaterialResourceCausticConnectionResultIndex)]];
+    // Resolved wavefront shade only. The shade kernel has no free buffer slot, so the resolved surfaces
+    // reach it here and buffer 17 keeps the real material texture infos.
+    device const WavefrontResolvedSurface* resolvedSurfaces [[id(kMaterialResourceResolvedSurfaceIndex)]];
 };
 
 struct SphereData {
@@ -424,7 +407,6 @@ struct PathtraceUniforms {
     uint directLightMode;
     uint enableSpecularNee;
     uint enableMnee;
-    uint enableMneeSecondary;
     uint risCandidateCount;
     uint spatialReuseNeighborCount;
     float worldReuseCellSize;
@@ -506,6 +488,9 @@ struct PathtraceUniforms {
     float debugVisorOverrideF0;
     uint debugEnvNearest;
     uint disableNormalVarianceRoughness;
+    // Renderer token sssWalkRoulette: sssMaxSteps is the soft limit of a random walk, past which Russian roulette
+    // ends it or weights its exit (bsdf/closures_eval.metal). 0 keeps sssMaxSteps as the hard limit.
+    uint sssWalkRoulette;
 };
 
 // Mirrors the static_asserts in include/MetalShaderTypes.h.
@@ -625,10 +610,13 @@ constant uint kPathtraceParityMaxEntries = 16u;
 // include/MetalShaderTypes.h): 64-bit counters as (lo, hi) words, accumulated from the last history reset.
 constant uint kRadianceCacheStatCount = 48u;
 // PathtraceStats::sssWalkStats, per material (index material * kSssWalkStatCount + stat): random walks started, then
-// how each ended. Indices 1 to 4 are the walk's own event codes (kSssWalkExit, kSssWalkAbsorbed, kSssWalkOpenMesh,
-// kSssWalkStepLimit in bsdf/closures_eval.metal).
+// how each ended. Indices 1 to 5 are the walk's own event codes (kSssWalkExit, kSssWalkAbsorbed, kSssWalkOpenMesh,
+// kSssWalkStepLimit, kSssWalkRoulette in bsdf/closures_eval.metal).
 constant uint kSssWalkStatWalks = 0u;
-constant uint kSssWalkStatCount = 5u;
+constant uint kSssWalkStatCount = 6u;
+// Under sssWalkRoulette no walk traces more segments than this (mirror of include/MetalShaderTypes.h). A walk that
+// gets here ends as kSssWalkStepLimit, with no light.
+constant uint kSssWalkRouletteCap = 1048576u;
 constant uint kRadianceCacheStatTrainRecords = 0u;
 constant uint kRadianceCacheStatTrainAccepted = 1u;
 constant uint kRadianceCacheStatTrainClamped = 2u;
@@ -690,20 +678,13 @@ struct PathtraceStats {
     atomic_uint mneeEligibleCount;
     atomic_uint mneeEnvAttemptCount;
     atomic_uint mneeEnvAddedCount;
-    atomic_uint mneeEnvChainUnsupportedCount;
-    atomic_uint mneeEnvChainNonDeltaBlockCount;
-    atomic_uint mneeEnvChainSampleRejectCount;
-    atomic_uint mneeEnvChainWeightRejectCount;
-    atomic_uint mneeEnvChainMaxBounceCount;
     atomic_uint mneeRectAttemptCount;
     atomic_uint mneeRectAddedCount;
     atomic_uint mneeContributionCount;
     atomic_uint mneeContributionLumaSumLo;
     atomic_uint mneeContributionLumaSumHi;
-    atomic_uint hardwareSelfHitRejectedCount;
     atomic_uint hardwareMissDistanceBins[32];
     atomic_uint hardwareMissLastDistanceBits;
-    atomic_uint hardwareSelfHitLastDistanceBits;
     atomic_uint hardwareExcludeRetryHistogram[4];
     atomic_uint hardwareMissLastInstanceId;
     atomic_uint hardwareMissLastPrimitiveId;
@@ -775,8 +756,6 @@ struct PathtraceStats {
     atomic_uint spectralMaterialLookupCount;
     atomic_uint spectralDispersionEventCount;
     atomic_uint spectralFallbackCount;
-    atomic_uint hardwareShadowTMinRetryCount;
-    atomic_uint hardwareShadowNearForeignHitCount;
     atomic_uint wavefrontActiveRayCount;
     atomic_uint wavefrontNextRayCount;
     atomic_uint wavefrontShadowRayCount;
@@ -798,6 +777,15 @@ struct PathtraceStats {
     atomic_uint spectralCollapseCount;
     atomic_uint spectralWavelengthChannelSampleCount;
     atomic_uint defaultFeatureGateViolationCount;
+    // Path-ray alpha holes that used a depth because their trace had passed 64 holes (the limit of every backend).
+    atomic_uint alphaHoleLimitCount;
+    atomic_uint hardwareBandRejectionCount;
+    atomic_uint hardwareBandBudgetSpentCount;
+    // Alpha holes whose medium segment start stayed at an earlier hole's t (O84).
+    atomic_uint hardwareBandSegmentClampCount;
+    atomic_uint wavefrontShadowOriginRetraceCount;
+    atomic_uint shadowOriginAttemptsUsedUpCount;
+    atomic_uint shadowAlphaSkipsUsedUpCount;
     RadianceCacheStatCounter radianceCacheStats[kRadianceCacheStatCount];
     // Whole-render like radianceCacheStats: every random walk and its outcome, per material, so a mesh that is not
     // closed or a step limit that cuts walks short shows in the render log and the metadata with the material's name.
@@ -823,14 +811,17 @@ inline void sss_walk_note_outcome(device PathtraceStats* stats, const uint outco
 
 struct WavefrontRay {
     float4 originMinT;
-    float4 directionMaxT;
+    // xyz: the direction. w: the hardware distance of the counted alpha hole the ray resumes past, negative when
+    // there is none (the shade kernel's alpha-discard branch sets it). A path ray has no maximum distance: the
+    // intersect kernels trace it to kInfinity.
+    float4 directionHoleHardwareT;
     float4 rayDiffDOdx; // xyz differential; w optical-origin distance correction (tagged interfaces)
-    float4 rayDiffDOdy;
-    float4 rayDiffDDdx;
-    float4 rayDiffDDdy;
+    float4 rayDiffDOdy; // xyz differential; w after an alpha hole: the hole's t, where the medium segment starts
+    float4 rayDiffDDdx; // xyz differential; w the hole's mesh past a counted alpha hole (wavefront_hole_exclusion)
+    float4 rayDiffDDdy; // xyz differential; w the hole's primitive past a counted alpha hole
     uint4 mediumState;
     float2 cone;
-    uint excludeMeshIndex;
+    uint excludeMeshIndex;      // the ray's origin triangle, kept past alpha holes (O58)
     uint excludePrimitiveIndex;
     uint pixelIndex;
     uint pathIndex;
@@ -879,14 +870,33 @@ static_assert(__builtin_offsetof(PathState, spectralWavelengthNm) == 180u, "spec
 static_assert(__builtin_offsetof(PathState, spectralFlags) == 188u, "spectral PathState layout");
 static_assert(__builtin_offsetof(PathState, spectralPadding1) == 192u, "spectral PathState layout");
 
+// Path-ray alpha holes that pass with no depth in one trace, that is between two vertices that use a depth: the
+// megakernel (alphaHoleTraceSkips), the wavefront's intersect loop and Embree (kPathAlphaHoleTraceLimit) share it. The
+// next hole uses a depth and counts in PathtraceStats::alphaHoleLimitCount.
+constant uint kPathAlphaHoleTraceLimit = 64u;
+
+// WavefrontHitRecord::hit: bit 0 is the hit, and bit 1 is set when the hit is two-sided (pack_wavefront_hit). The
+// intersect loop adds the flags below in bits 2 and 3.
+// The loop drew the BLEND test of this hit and kept the hit, so no later resolve draws it again.
+constant uint kWavefrontHitFlagBlendDecided = 4u;
+// The loop stopped at this hit because the trace had passed kPathAlphaHoleTraceLimit holes.
+constant uint kWavefrontHitFlagHoleLimit = 8u;
+
 struct WavefrontHitRecord {
     float4 pointT;
     float4 normalFrontFace;
     float4 shadingNormalPrimitiveType;
+    // Material, primitive index, mesh index, and the bits of the hit's hardware distance (a float; negative when
+    // the hit has none, see pack_wavefront_hit).
     uint4 ids;
     float2 barycentric;
+    // 0 for a miss. For a hit, bit 0 is set, bit 1 when the hit is two-sided, and bits 2 and 3 hold the intersect
+    // loop's flags (kWavefrontHitFlagBlendDecided, kWavefrontHitFlagHoleLimit).
     uint hit;
-    uint padding;
+    // The tMin of the next trace on the same ray past this hit, which the shade kernel's resume past a counted alpha
+    // hole takes (rule P1; hardware_resume_min_past_hole for a hardware hit). Only the intersect kernels know the
+    // tMin and the hardware start of the trace that returned the hit.
+    float resumeMinT;
 };
 
 struct WavefrontResolvedSurface {
@@ -931,6 +941,7 @@ constant uint kWavefrontQueueMedium = 9u;
 constant uint kWavefrontQueueCacheQuery = 10u;
 constant uint kWavefrontQueueCacheTraining = 11u;
 constant uint kWavefrontQueueGuidingTraining = 12u;
+constant uint kWavefrontQueueShadowPath = 13u;
 constant uint kWavefrontQueueStoragePhysical = 1u;
 constant uint kWavefrontQueueStorageMetadataOnly = 2u;
 

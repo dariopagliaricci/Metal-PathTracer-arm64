@@ -1,5 +1,7 @@
 #import "renderer/Pipelines.h"
 #import "renderer/MetalContext.h"
+#import "renderer/FrameGapEvents.h"
+#import "renderer/PipelineArchivePrune.h"
 #import "renderer/ScopedUserActivity.h"
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -266,9 +268,69 @@ NSString* BinaryArchivePathForSource(const std::string& shaderSource, bool sourc
     return [directory stringByAppendingPathComponent:filename];
 }
 
+// Marks this shader version's archives as used now, and once per process deletes the versions that no run used for
+// kPipelineArchiveMaxAgeDays (PipelineArchivePrune.h defines "used" and the safety rules). The prune is logged, with
+// what it removed and what it kept, also when it removes nothing.
+void MaintainPipelineArchives(NSString* archivePath, uint64_t hash) {
+    const std::string directory = [[archivePath stringByDeletingLastPathComponent] fileSystemRepresentation];
+    const PathTracer::PipelineArchiveMarkResult mark = PathTracer::MarkPipelineArchivesUsed(directory, hash);
+    if (mark.openError != 0) {
+        NSLog(@"[PipelineCache] Could not read the cache folder %s to mark this build's archives as used (%s); "
+              @"another build's run can prune them",
+              directory.c_str(), strerror(mark.openError));
+    } else if (mark.marked < mark.found) {
+        NSLog(@"[PipelineCache] Could not mark %zu of %zu archive files of this build's version %016llx as used (%s); "
+              @"another build's run can prune them",
+              mark.found - mark.marked, mark.found, static_cast<unsigned long long>(hash), strerror(mark.markError));
+    }
+    static std::once_flag pruneOnce;
+    std::call_once(pruneOnce, [&] {
+        const CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+        const PathTracer::PipelineArchivePruneResult result = PathTracer::PrunePipelineArchives(
+            directory, hash, time(nullptr), static_cast<time_t>(PathTracer::kPipelineArchiveMaxAgeDays) * 24 * 3600);
+        const double ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0;
+        if (result.openError != 0) {
+            NSLog(@"[PipelineCache] Prune: could not read the cache folder %s (%s); nothing removed",
+                  directory.c_str(), strerror(result.openError));
+            return;
+        }
+        NSLog(@"[PipelineCache] Prune: removed %zu archive files (%llu bytes, %.1f MB) of shader versions not "
+              @"used for %d days (versions: %zu); kept %zu files (%.1f MB), with this build's version %016llx, "
+              @"in %s; %.0f ms",
+              result.removedFiles, static_cast<unsigned long long>(result.removedBytes),
+              static_cast<double>(result.removedBytes) / 1048576.0, PathTracer::kPipelineArchiveMaxAgeDays,
+              result.removedFamilies, result.keptFiles, static_cast<double>(result.keptBytes) / 1048576.0,
+              static_cast<unsigned long long>(hash), directory.c_str(), ms);
+        if (result.failedFiles > 0) {
+            NSLog(@"[PipelineCache] Could not remove %zu old archive files; they stay and the next run tries again",
+                  result.failedFiles);
+        }
+        if (result.raceKeptFamilies > 0) {
+            NSLog(@"[PipelineCache] Kept %zu old shader versions that another run used during the prune",
+                  result.raceKeptFamilies);
+        }
+    });
+}
+
 }  // namespace
 
 namespace PathTracer {
+
+// Test only (Pipelines.h): the software megakernel runs this many samples per frame (0 keeps one), so that its sample
+// loop can be checked bit for bit against one dispatch per sample (hardware tracing is not bit-reproducible).
+// Headless batches the same number (MetalHeadlessRenderer.mm).
+uint32_t TestSoftwareMegakernelSamplesPerFrame() {
+    static const uint32_t samples = [] {
+        const char* value = std::getenv("PT_TEST_SWRT_SAMPLES_PER_FRAME");
+        if (!value || !*value) {
+            return 0u;
+        }
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+        return end == value ? 0u : static_cast<uint32_t>(parsed);
+    }();
+    return samples;
+}
 
 std::string ResolvedShaderDirectory() {
     std::lock_guard<std::mutex> lock(g_shaderDirectoryMutex);
@@ -295,12 +357,22 @@ struct Pipelines::LazyIntegrateState {
     std::atomic<bool> cancelled{false};
     std::atomic<bool> backgroundStarted{false};
     std::atomic<bool> wavefrontFirst{false};  // the background build takes the shade pipelines first
+    std::atomic<bool> defaultShadeFirst{false};  // ... and of those, the default-features direct-surface one first
+    std::atomic<int> preferredIntegrate{-1};  // a window frame waits for this integrate variant: built next
+    // Which Pipelines object owns this state, and which library it was built from. The window has two objects (the
+    // base one, and the source-feature one for scenes with source features), each with its own library and its own
+    // lazy variants under the same labels, and a library build replaces the state; the build logs name both, so two
+    // builds under one label can be told apart.
+    const char* owner = "base";
+    uint32_t libraryGeneration = 0u;
     // Foreground callers blocked on `mutex`. The background build does not start its next variant while one waits:
     // std::mutex is not fair, so a background loop that re-locks at once kept a waiting frame blocked through every
     // variant it had left (103 s on a cold start, measured), not only the one compiling when the frame asked.
     std::mutex waitersMutex;
     std::condition_variable waitersChanged;
     int foregroundWaiters = 0;  // guarded by waitersMutex
+    // Set by setBackgroundBuildPaused (guarded by waitersMutex): the loop does not start its next variant while set.
+    bool backgroundPaused = false;
     std::mutex recordsMutex;
     std::vector<CompilationRecord> records;
 
@@ -327,6 +399,9 @@ constexpr int kWavefrontShadeResolvedDefaultFeatures = 4;
 constexpr int kWavefrontShade = 5;
 constexpr int kWavefrontShadeResolved = 6;
 constexpr int kLazyVariantCount = 7;
+
+// Counts the lazy states created in this process (one per library build of a Pipelines object), for the build logs.
+std::atomic<uint32_t> g_lazyLibraryGeneration{0u};
 
 bool LazyVariantNeedsRaytracing(int variant) {
     return variant == kIntegrateHardware || variant == kIntegrateHardwareDefaultFeatures;
@@ -377,6 +452,13 @@ static bool BuildIntegrateVariantLocked(Pipelines::LazyIntegrateState& state, in
         bool enabled = true;
         [constants setConstantValue:&enabled type:MTLDataTypeBool atIndex:2];
     }
+    if (variant == kIntegrateSoftware) {
+        // The software kernel's sample loop (index 3): compiled in only when the test switch runs more than one
+        // software sample per frame. RenderLoop::encodeIntegration runs one otherwise, and the loop, compiled in,
+        // cost that one sample time (O63).
+        bool softwareSampleLoop = TestSoftwareMegakernelSamplesPerFrame() > 1u;
+        [constants setConstantValue:&softwareSampleLoop type:MTLDataTypeBool atIndex:3];
+    }
     if (LazyVariantIsShade(variant)) {
         // The shade kernel's surface source (index 1): resolved by the resolve-surface pass, or resolved inline.
         bool resolvedSurface = LazyVariantShadesResolvedSurface(variant);
@@ -388,8 +470,9 @@ static bool BuildIntegrateVariantLocked(Pipelines::LazyIntegrateState& state, in
                                                             error:&functionError] autorelease];
     if (!function) {
         if (!archiveHitOnly) {
-            NSLog(defaultFeatures || LazyVariantIsShade(variant) ? @"Unable to specialize compute function '%@': %@"
-                                                                 : @"Unable to find compute function '%@': %@",
+            NSLog(defaultFeatures || LazyVariantIsShade(variant) || variant == kIntegrateSoftware
+                      ? @"Unable to specialize compute function '%@': %@"
+                      : @"Unable to find compute function '%@': %@",
                   functionName, functionError);
             // Recorded as a failed build, as a pipeline-creation failure is: the background loop moves on, and a
             // frame that needs this variant stops the run instead of waiting for it.
@@ -477,6 +560,9 @@ static bool BuildIntegrateVariantLocked(Pipelines::LazyIntegrateState& state, in
         record.success = pipeline != nil;
         record.rayTracingSupportFlag = rayTracingFlag;
         record.specialization = defaultFeatures ? "function_constant:default_features"
+                              : variant == kIntegrateSoftware
+                                  ? (TestSoftwareMegakernelSamplesPerFrame() > 1u ? "function_constant:sample_loop_on"
+                                                                                 : "function_constant:sample_loop_off")
                               : variant == kWavefrontShade ? "function_constant:direct_surface"
                               : variant == kWavefrontShadeResolved ? "function_constant:resolved_surface"
                               : rayTracingFlag ? "raytracing_descriptor_enabled" : "default_descriptor";
@@ -494,7 +580,10 @@ static bool BuildIntegrateVariantLocked(Pipelines::LazyIntegrateState& state, in
         return false;
     }
     if (compiled) {
-        NSLog(@"[Pipelines] Built %@ on first use in %.0f ms", label, ms);
+        NSLog(@"[Pipelines] Built %@ on first use in %.0f ms (%s pipelines, library %u)", label, ms, state.owner,
+              state.libraryGeneration);
+        FrameGapEvents::record("built %s (%s pipelines, library %u) in %.0f ms", [label UTF8String], state.owner,
+                               state.libraryGeneration, ms);
     }
     state.pipelines[variant] = pipeline;  // +1 from new..., released with the state
     state.ready[variant].store(true, std::memory_order_release);
@@ -515,8 +604,9 @@ MTLComputePipelineStateHandle Pipelines::integrateVariant(const std::shared_ptr<
             if (!foreground) {
                 lock.lock();
             } else {
-                NSLog(@"[Pipelines] Waiting for %@: another integrate pipeline is compiling",
-                      IntegrateVariantLabel(variant));
+                NSLog(@"[Pipelines] Waiting for %@ (%s pipelines, library %u): another integrate pipeline is "
+                      @"compiling",
+                      IntegrateVariantLabel(variant), state->owner, state->libraryGeneration);
                 const CFAbsoluteTime waitStart = CFAbsoluteTimeGetCurrent();
                 {
                     std::lock_guard<std::mutex> waiters(state->waitersMutex);
@@ -528,8 +618,12 @@ MTLComputePipelineStateHandle Pipelines::integrateVariant(const std::shared_ptr<
                     --state->foregroundWaiters;
                 }
                 state->waitersChanged.notify_all();
-                NSLog(@"[Pipelines] Waited %.1f s for %@", CFAbsoluteTimeGetCurrent() - waitStart,
-                      IntegrateVariantLabel(variant));
+                const double waitedSeconds = CFAbsoluteTimeGetCurrent() - waitStart;
+                NSLog(@"[Pipelines] Waited %.1f s for %@ (%s pipelines, library %u)", waitedSeconds,
+                      IntegrateVariantLabel(variant), state->owner, state->libraryGeneration);
+                FrameGapEvents::record("waited %.1f s for %s (%s pipelines, library %u)", waitedSeconds,
+                                       [IntegrateVariantLabel(variant) UTF8String], state->owner,
+                                       state->libraryGeneration);
             }
         }
         if (!state->ready[variant].load() && !state->failed[variant].load()) {
@@ -600,6 +694,80 @@ MTLComputePipelineStateHandle Pipelines::wavefrontShadeResolved() const {
     return integrateVariant(m_lazyIntegrate, kWavefrontShadeResolved, true);
 }
 
+bool Pipelines::wavefrontShadeDefaultFeaturesReady() const {
+    return m_lazyIntegrate && m_lazyIntegrate->ready[kWavefrontShadeDefaultFeatures].load(std::memory_order_acquire);
+}
+
+bool Pipelines::wavefrontShadeDefaultFeaturesFailed() const {
+    return m_lazyIntegrate && m_lazyIntegrate->failed[kWavefrontShadeDefaultFeatures].load();
+}
+
+bool Pipelines::wavefrontShadeResolvedDefaultFeaturesReady() const {
+    return m_lazyIntegrate &&
+           m_lazyIntegrate->ready[kWavefrontShadeResolvedDefaultFeatures].load(std::memory_order_acquire);
+}
+
+bool Pipelines::wavefrontShadeResolvedDefaultFeaturesFailed() const {
+    return m_lazyIntegrate && m_lazyIntegrate->failed[kWavefrontShadeResolvedDefaultFeatures].load();
+}
+
+void Pipelines::preferDefaultFeaturesShade(bool preferDefault) const {
+    if (m_lazyIntegrate) {
+        m_lazyIntegrate->defaultShadeFirst.store(preferDefault);
+    }
+}
+
+bool Pipelines::integrateVariantPending(int variant) const {
+    if (!m_lazyIntegrate || variant < kIntegrateSoftware || variant > kIntegrateHardwareDefaultFeatures) {
+        return false;
+    }
+    const LazyIntegrateState& state = *m_lazyIntegrate;
+    if (LazyVariantNeedsRaytracing(variant) && !state.deviceSupportsRaytracing) {
+        return false;
+    }
+    return !state.ready[variant].load(std::memory_order_acquire) && !state.failed[variant].load();
+}
+
+bool Pipelines::integrateVariantsPending() const {
+    for (int variant = kIntegrateSoftware; variant <= kIntegrateHardwareDefaultFeatures; ++variant) {
+        if (integrateVariantPending(variant)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Pipelines::integrateVariantFailed(int variant) const {
+    return m_lazyIntegrate && variant >= kIntegrateSoftware && variant <= kIntegrateHardwareDefaultFeatures &&
+           m_lazyIntegrate->failed[variant].load();
+}
+
+void Pipelines::clearPreferredIntegrate() const {
+    if (m_lazyIntegrate) {
+        m_lazyIntegrate->preferredIntegrate.store(-1);
+    }
+}
+
+void Pipelines::buildIntegrateVariantFirst(int variant) const {
+    if (!m_lazyIntegrate || variant < kIntegrateSoftware || variant > kIntegrateHardwareDefaultFeatures) {
+        return;
+    }
+    m_lazyIntegrate->preferredIntegrate.store(variant);
+    buildIntegrateVariantsInBackground();
+}
+
+std::string Pipelines::integrateVariantLabel(int variant) const {
+    if (variant < kIntegrateSoftware || variant > kIntegrateHardwareDefaultFeatures) {
+        return "integrate pipeline";
+    }
+    std::string label = [IntegrateVariantLabel(variant) UTF8String];
+    if (m_lazyIntegrate) {
+        label += " (" + std::string(m_lazyIntegrate->owner) + " pipelines, library " +
+                 std::to_string(m_lazyIntegrate->libraryGeneration) + ")";
+    }
+    return label;
+}
+
 bool Pipelines::wavefrontShadeReady(bool resolvedSurface) const {
     return m_lazyIntegrate && m_lazyIntegrate->ready[kWavefrontShade].load(std::memory_order_acquire) &&
            (!resolvedSurface || m_lazyIntegrate->ready[kWavefrontShadeResolved].load(std::memory_order_acquire));
@@ -633,14 +801,37 @@ void Pipelines::buildIntegrateVariantsInBackground(bool wavefrontFirst) const {
     if (!missing) {
         return;
     }
-    NSLog(@"[Pipelines] Building the integrate pipelines not built yet in the background");
+    NSLog(@"[Pipelines] Building the integrate pipelines not built yet in the background (%s pipelines, library %u, "
+          @"%s first)",
+          state->owner, state->libraryGeneration, state->wavefrontFirst.load() ? "shade" : "integrate");
+    bool startsPaused = false;
+    {
+        std::lock_guard<std::mutex> waiters(state->waitersMutex);
+        startsPaused = state->backgroundPaused;
+    }
+    if (startsPaused) {
+        // setBackgroundBuildPaused logs only once the loop has started, so a pause set before it would go unlogged.
+        NSLog(@"[Pipelines] Background build starts paused (%s pipelines, library %u): the window's scene uses the "
+              @"other library, which still has pipelines to build",
+              state->owner, state->libraryGeneration);
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        // Without it, macOS naps a hidden or occluded window and these compiles ran ~3x slower (a cold HW integrate
-        // variant: 68 s instead of 21 s); a switch that needs one waits for it.
-        ScopedUserActivity activity(@"Building integrate pipelines in the background");
         // The next variant not built yet, in the current order: a wavefront frame waiting for a shade pipeline moves
-        // the shade ones first (wavefrontFirst), also after the loop has started.
-        auto nextVariant = [&state]() -> int {
+        // the shade ones first (wavefrontFirst), also after the loop has started, and the default-features one first
+        // of those when that frame needs only it (defaultShadeFirst; on bitterli_living_room_3 the general shade
+        // took 12.7 s and the default-features one 8.6 s, compiled in that order before).
+        // preferredPick says whether the pick is the variant a window frame waits for: the loop compiles it at
+        // user-initiated QoS. It comes from the same read of preferredIntegrate as the pick, so a request that changes
+        // between the pick and the compile cannot drop the boost of the variant picked for it.
+        auto nextVariant = [&state](bool& preferredPick) -> int {
+            preferredPick = false;
+            // A window frame that waits for an integrate variant (buildIntegrateVariantFirst) has it built next.
+            const int preferred = state->preferredIntegrate.load();
+            if (preferred >= 0 && !state->ready[preferred].load() && !state->failed[preferred].load() &&
+                (!LazyVariantNeedsRaytracing(preferred) || state->deviceSupportsRaytracing)) {
+                preferredPick = true;
+                return preferred;
+            }
             static constexpr int kIntegrateFirst[] = {kIntegrateHardwareDefaultFeatures, kIntegrateHardware,
                                                       kIntegrateSoftware, kWavefrontShadeDefaultFeatures,
                                                       kWavefrontShadeResolvedDefaultFeatures, kWavefrontShade,
@@ -649,7 +840,14 @@ void Pipelines::buildIntegrateVariantsInBackground(bool wavefrontFirst) const {
                                                   kWavefrontShadeResolved, kWavefrontShadeResolvedDefaultFeatures,
                                                   kIntegrateHardwareDefaultFeatures, kIntegrateHardware,
                                                   kIntegrateSoftware};
-            const int* order = state->wavefrontFirst.load() ? kShadeFirst : kIntegrateFirst;
+            static constexpr int kDefaultShadeFirst[] = {kWavefrontShadeDefaultFeatures, kWavefrontShade,
+                                                         kWavefrontShadeResolved,
+                                                         kWavefrontShadeResolvedDefaultFeatures,
+                                                         kIntegrateHardwareDefaultFeatures, kIntegrateHardware,
+                                                         kIntegrateSoftware};
+            const int* order = !state->wavefrontFirst.load()      ? kIntegrateFirst
+                             : state->defaultShadeFirst.load() ? kDefaultShadeFirst
+                                                               : kShadeFirst;
             for (int i = 0; i < kLazyVariantCount; ++i) {
                 const int variant = order[i];
                 if (!state->ready[variant].load() && !state->failed[variant].load() &&
@@ -659,19 +857,109 @@ void Pipelines::buildIntegrateVariantsInBackground(bool wavefrontFirst) const {
             }
             return -1;
         };
-        for (int variant = nextVariant(); variant >= 0; variant = nextVariant()) {
+        const CFAbsoluteTime loopStart = CFAbsoluteTimeGetCurrent();
+        int attempted = 0;
+        bool preferredPick = false;
+        for (int variant = nextVariant(preferredPick); variant >= 0; variant = nextVariant(preferredPick)) {
             {
                 // A waiting frame takes the mutex before the next variant starts, so it waits for at most the one
                 // variant compiling when it asked.
                 std::unique_lock<std::mutex> waiters(state->waitersMutex);
-                state->waitersChanged.wait(waiters, [&state]() { return state->foregroundWaiters == 0; });
+                state->waitersChanged.wait(waiters, [&state]() {
+                    return state->cancelled.load() || (state->foregroundWaiters == 0 && !state->backgroundPaused);
+                });
             }
             if (state->cancelled.load()) {
+                NSLog(@"[Pipelines] Background build stopped (%s pipelines, library %u): its library was replaced or "
+                      @"shut down",
+                      state->owner, state->libraryGeneration);
                 return;
             }
-            integrateVariant(state, variant, /*foreground=*/false);
+            // Pick again after the wait: a pause lasts while the window shows the other library's scene, and the
+            // frame that resumes this loop can wait for another variant (preferredIntegrate) or for a shade
+            // (wavefrontFirst). The variant picked before the pause would otherwise compile first.
+            const int picked = variant;
+            variant = nextVariant(preferredPick);
+            if (variant < 0) {
+                break;
+            }
+            if (variant != picked) {
+                const char* reason =
+                    preferredPick ? "a window frame waits for it"
+                    : state->failed[picked].load() ? "the build of the variant picked before failed during the wait"
+                    : state->ready[picked].load()  ? "the variant picked before was built during the wait"
+                    : state->wavefrontFirst.load() ? "the loop's order takes the shade pipelines first"
+                                                   : "no frame waits for the variant picked before any more";
+                NSLog(@"[Pipelines] Background build picks %s instead of %s after its wait: %s (%s pipelines, "
+                      @"library %u)",
+                      [IntegrateVariantLabel(variant) UTF8String], [IntegrateVariantLabel(picked) UTF8String], reason,
+                      state->owner, state->libraryGeneration);
+            }
+            // Held only while a variant compiles, not while the loop waits or is paused: a paused loop is not a
+            // running build, and it must not keep the system awake or count in the frame-gap report.
+            // Without the activity, macOS naps a hidden or occluded window and these compiles ran ~3x slower (a cold
+            // HW integrate variant: 68 s instead of 21 s); a switch that needs one waits for it.
+            ScopedUserActivity activity(@"Building integrate pipelines in the background");
+            FrameGapEvents::BackgroundBuild runningBuild;
+            if (preferredPick) {
+                // A window frame waits for this variant (buildIntegrateVariantFirst): compile it at the priority of
+                // a user-initiated wait, not at this queue's utility one, which the Metal compiler service inherits.
+                // At utility the cold software variant took 23-24 s instead of the 15 s it took on the window's thread.
+                dispatch_block_t compile =
+                    dispatch_block_create_with_qos_class(DISPATCH_BLOCK_ENFORCE_QOS_CLASS, QOS_CLASS_USER_INITIATED, 0, ^{
+                        integrateVariant(state, variant, /*foreground=*/false);
+                    });
+                compile();
+                Block_release(compile);
+            } else {
+                integrateVariant(state, variant, /*foreground=*/false);
+            }
+            ++attempted;
         }
+        NSLog(@"[Pipelines] Background build finished (%s pipelines, library %u): %d variants in %.1f s",
+              state->owner, state->libraryGeneration, attempted, CFAbsoluteTimeGetCurrent() - loopStart);
+        FrameGapEvents::record("background build finished (%s pipelines, library %u)", state->owner,
+                               state->libraryGeneration);
     });
+}
+
+void Pipelines::setBackgroundBuildPaused(bool paused) const {
+    std::shared_ptr<LazyIntegrateState> state = m_lazyIntegrate;
+    if (!state) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> waiters(state->waitersMutex);
+        if (state->backgroundPaused == paused) {
+            return;
+        }
+        state->backgroundPaused = paused;
+    }
+    state->waitersChanged.notify_all();
+    if (state->backgroundStarted.load() && !backgroundBuildComplete()) {
+        NSLog(@"[Pipelines] Background build %s (%s pipelines, library %u): %s", paused ? "paused" : "resumed",
+              state->owner, state->libraryGeneration,
+              paused ? "the window's scene uses the other library, which still has pipelines to build"
+                     : "the other library has nothing left to build, or the window's scene uses this one");
+    }
+}
+
+bool Pipelines::backgroundBuildStarted() const {
+    return m_lazyIntegrate && m_lazyIntegrate->backgroundStarted.load();
+}
+
+bool Pipelines::backgroundBuildComplete() const {
+    std::shared_ptr<LazyIntegrateState> state = m_lazyIntegrate;
+    if (!state) {
+        return true;
+    }
+    for (int variant = 0; variant < kLazyVariantCount; ++variant) {
+        if (!state->ready[variant].load() && !state->failed[variant].load() &&
+            (!LazyVariantNeedsRaytracing(variant) || state->deviceSupportsRaytracing)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 Pipelines::CompilationReport Pipelines::compilationReport() const {
@@ -705,6 +993,9 @@ bool Pipelines::compileShaders(MTLDeviceHandle device) {
     m_binaryArchive = nil;
     m_binaryArchivePath.clear();
     NSString* archivePath = BinaryArchivePathForSource(shaderSource, m_sourceFeatures);
+    if (archivePath) {
+        MaintainPipelineArchives(archivePath, HashShaderSource(shaderSource));
+    }
     if (archivePath && [m_device respondsToSelector:@selector(newBinaryArchiveWithDescriptor:error:)]) {
         MTLBinaryArchiveDescriptor* archiveDescriptor = [[MTLBinaryArchiveDescriptor alloc] init];
         if ([[NSFileManager defaultManager] fileExistsAtPath:archivePath]) {
@@ -713,6 +1004,7 @@ bool Pipelines::compileShaders(MTLDeviceHandle device) {
         NSError* archiveError = nil;
         m_binaryArchive = [m_device newBinaryArchiveWithDescriptor:archiveDescriptor
                                                              error:&archiveError];
+        [archiveDescriptor release];
         if (m_binaryArchive) {
             m_binaryArchivePath = std::string([archivePath UTF8String]);
             m_compilationReport.metalBinaryArchiveUsed = true;
@@ -763,6 +1055,10 @@ bool Pipelines::compileShaders(MTLDeviceHandle device) {
     CFAbsoluteTime compileStart = CFAbsoluteTimeGetCurrent();
     m_library = [m_device newLibraryWithSource:sourceNSString options:options error:&error];
     m_compilationReport.libraryCompileMs = (CFAbsoluteTimeGetCurrent() - compileStart) * 1000.0;
+    // Without ARC both are +1 references. The source string is the whole shader tree (about 4.4 MB); a headless loop
+    // that builds a renderer per frame leaked one per renderer.
+    [sourceNSString release];
+    [options release];
     if (m_verboseTiming) {
         NSLog(@"[Timing] PipelineLibraryCompileMs=%.2f", m_compilationReport.libraryCompileMs);
     }
@@ -820,6 +1116,7 @@ bool Pipelines::createComputePipelines() {
         id<MTLFunction> function = [m_library newFunctionWithName:functionName
                                                    constantValues:noConstants
                                                             error:&functionError];
+        [noConstants release];
         if (!function) {
             NSLog(@"Unable to find compute function '%@': %@", functionName, functionError);
             recordPipeline(label, functionName, @"compute", 0.0, false, false, @"function_missing");
@@ -859,6 +1156,9 @@ bool Pipelines::createComputePipelines() {
                                                  reflection:nil
                                                       error:&localError];
         double pipelineMs = (CFAbsoluteTimeGetCurrent() - pipelineStart) * 1000.0;
+        // The pipeline holds what it needs; the descriptor also held the archive alive through binaryArchives.
+        [descriptor release];
+        [function release];
         recordPipeline(label,
                        functionName,
                        @"compute",
@@ -886,6 +1186,7 @@ bool Pipelines::createComputePipelines() {
         id<MTLFunction> integrateFunction = [m_library newFunctionWithName:@"pathtraceIntegrateKernel"
                                                             constantValues:noConstants
                                                                      error:&functionError];
+        [noConstants release];
         if (!integrateFunction) {
             NSLog(@"Unable to find compute function '%@': %@", @"pathtraceIntegrateKernel", functionError);
             recordPipeline(@"Path Trace Integrate", @"pathtraceIntegrateKernel", @"compute", 0.0, false, false,
@@ -896,11 +1197,12 @@ bool Pipelines::createComputePipelines() {
             [integrateFunction respondsToSelector:@selector(newArgumentEncoderWithBufferIndex:)]) {
             m_materialResourcesArgumentEncoder = [integrateFunction newArgumentEncoderWithBufferIndex:23];
         }
+        [integrateFunction release];
     }
-    if (m_lazyIntegrate) {
-        m_lazyIntegrate->cancelled.store(true);
-    }
+    cancelBackgroundBuild();
     m_lazyIntegrate = std::make_shared<LazyIntegrateState>();
+    m_lazyIntegrate->owner = m_sourceFeatures ? "source-feature" : "base";
+    m_lazyIntegrate->libraryGeneration = ++g_lazyLibraryGeneration;
     m_lazyIntegrate->device = [m_device retain];
     m_lazyIntegrate->library = [m_library retain];
     m_lazyIntegrate->mainArchive = [(id<MTLBinaryArchive>)m_binaryArchive retain];
@@ -1096,6 +1398,8 @@ bool Pipelines::createComputePipelines() {
                                                              reflection:nil
                                                                   error:&presentError];
     double presentMs = (CFAbsoluteTimeGetCurrent() - presentStart) * 1000.0;
+    [presentDesc release];
+    [presentFunction release];
     recordPipeline(@"Present",
                    @"pathtracePresentKernel",
                    @"compute",
@@ -1138,69 +1442,6 @@ bool Pipelines::createComputePipelines() {
         return false;
     }
 
-    m_restirDiInitializeReservoirsPipeline =
-        createComputePipeline(@"restirDiInitializeReservoirsKernel",
-                              @"ReSTIR DI Initialize Reservoirs");
-    if (!m_restirDiInitializeReservoirsPipeline) {
-        return false;
-    }
-
-    m_restirDiInitialCandidatesPipeline =
-        createComputePipeline(@"restirDiInitialCandidatesKernel",
-                              @"ReSTIR DI Initial Candidates");
-    if (!m_restirDiInitialCandidatesPipeline) {
-        return false;
-    }
-    if (deviceSupportsRaytracing) {
-        m_restirDiInitialCandidatesHardwarePipeline =
-            createComputePipeline(@"restirDiInitialCandidatesHardwareKernel",
-                                  @"ReSTIR DI Initial Candidates (HW)");
-    } else {
-        m_restirDiInitialCandidatesHardwarePipeline = nullptr;
-    }
-
-    m_restirDiTemporalReusePipeline =
-        createComputePipeline(@"restirDiTemporalReuseKernel",
-                              @"ReSTIR DI Temporal Reuse");
-    if (!m_restirDiTemporalReusePipeline) {
-        return false;
-    }
-
-    m_restirDiSpatialReusePipeline =
-        createComputePipeline(@"restirDiSpatialReuseKernel",
-                              @"ReSTIR DI Spatial Reuse");
-    if (!m_restirDiSpatialReusePipeline) {
-        return false;
-    }
-
-    m_restirDiVisibilityPipeline =
-        createComputePipeline(@"restirDiVisibilityKernel",
-                              @"ReSTIR DI Visibility");
-    if (!m_restirDiVisibilityPipeline) {
-        return false;
-    }
-    if (deviceSupportsRaytracing) {
-        m_restirDiVisibilityHardwarePipeline =
-            createComputePipeline(@"restirDiVisibilityHardwareKernel",
-                                  @"ReSTIR DI Visibility (HW)");
-    } else {
-        m_restirDiVisibilityHardwarePipeline = nullptr;
-    }
-
-    m_restirDiApplyLightingPipeline =
-        createComputePipeline(@"restirDiApplyLightingKernel",
-                              @"ReSTIR DI Apply Lighting");
-    if (!m_restirDiApplyLightingPipeline) {
-        return false;
-    }
-
-    m_restirDiDebugAovPipeline =
-        createComputePipeline(@"restirDiDebugAovKernel",
-                              @"ReSTIR DI Debug AOV");
-    if (!m_restirDiDebugAovPipeline) {
-        return false;
-    }
-
     // Clear kernel
     id<MTLFunction> clearFunction = [m_library newFunctionWithName:@"pathtraceClearKernel"];
     if (!clearFunction) {
@@ -1228,6 +1469,8 @@ bool Pipelines::createComputePipelines() {
                                                            reflection:nil
                                                                 error:&clearError];
     double clearMs = (CFAbsoluteTimeGetCurrent() - clearStart) * 1000.0;
+    [clearDesc release];
+    [clearFunction release];
     recordPipeline(@"Clear",
                    @"pathtraceClearKernel",
                    @"compute",
@@ -1266,12 +1509,15 @@ bool Pipelines::createDisplayPipeline(MTLPixelFormat displayFormat) {
         [m_library newFunctionWithName:@"displayFragment"
                         constantValues:displayConstants
                                  error:&fragmentFunctionError];
+    [displayConstants release];
     if (!vertexFunction || !fragmentFunction) {
         if (fragmentFunctionError) {
             NSLog(@"Unable to specialize display fragment shader: %@", fragmentFunctionError);
         } else {
             NSLog(@"Unable to find display shader functions");
         }
+        [vertexFunction release];
+        [fragmentFunction release];
         return false;
     }
     m_compilationReport.functionConstantsUsed = true;
@@ -1298,6 +1544,9 @@ bool Pipelines::createDisplayPipeline(MTLPixelFormat displayFormat) {
     CFAbsoluteTime displayStart = CFAbsoluteTimeGetCurrent();
     m_displayPipeline = [m_device newRenderPipelineStateWithDescriptor:descriptor error:&error];
     double displayMs = (CFAbsoluteTimeGetCurrent() - displayStart) * 1000.0;
+    [descriptor release];
+    [vertexFunction release];
+    [fragmentFunction release];
     CompilationRecord record{};
     record.key = "Display";
     record.functionName = "displayVertex+displayFragment";
@@ -1383,50 +1632,71 @@ bool Pipelines::reload(const MetalContext& context, MTLPixelFormat displayFormat
     return success;
 }
 
+void Pipelines::cancelBackgroundBuild() {
+    if (!m_lazyIntegrate) {
+        return;
+    }
+    m_lazyIntegrate->cancelled.store(true);
+    std::lock_guard<std::mutex> waiters(m_lazyIntegrate->waitersMutex);
+    m_lazyIntegrate->waitersChanged.notify_all();  // a paused loop wakes and stops
+}
+
+// Releases a +1 Objective-C reference held in a member and clears the member (this file is built without ARC).
+template <typename Handle>
+static void ReleaseAndClear(Handle& handle) {
+    [(id)handle release];
+    handle = nil;
+}
+
+// A Pipelines object that is destroyed without shutdown() (or after it, when m_lazyIntegrate is already null) must not
+// leave a paused background loop waiting on a library nobody uses. It touches no Objective-C object: the loop holds
+// its own shared state and its own retains.
+Pipelines::~Pipelines() {
+    cancelBackgroundBuild();
+}
+
 void Pipelines::shutdown() {
-    m_displayPipeline = nil;
-    m_clearPipeline = nil;
-    m_restirDiDebugAovPipeline = nil;
-    m_restirDiApplyLightingPipeline = nil;
-    m_restirDiVisibilityHardwarePipeline = nil;
-    m_restirDiVisibilityPipeline = nil;
-    m_restirDiSpatialReusePipeline = nil;
-    m_restirDiTemporalReusePipeline = nil;
-    m_restirDiInitialCandidatesHardwarePipeline = nil;
-    m_restirDiInitialCandidatesPipeline = nil;
-    m_restirDiInitializeReservoirsPipeline = nil;
-    m_svgfAtrousPipeline = nil;
-    m_svgfTemporalPipeline = nil;
-    m_svgfCompositeSplitPipeline = nil;
-    m_presentPipeline = nil;
-    m_wavefrontAccumulatePipeline = nil;
-    m_wavefrontRadianceCacheTrainPipeline = nil;
-    m_wavefrontSwapQueuesPipeline = nil;
-    m_wavefrontShadowHardwarePipeline = nil;
-    m_wavefrontShadowPipeline = nil;
-    m_wavefrontRestirDiDirectLightingPipeline = nil;
-    m_wavefrontShadeBsdfProbePipeline = nil;
-    m_wavefrontShadeClosureProbePipeline = nil;
-    m_wavefrontShadeScalarProbePipeline = nil;
-    m_wavefrontShadeMetadataProbePipeline = nil;
-    m_wavefrontShadeSurfaceProbePipeline = nil;
-    m_wavefrontShadeIndirectProbePipeline = nil;
-    m_wavefrontShadeResolveSurfacePipeline = nil;
-    m_wavefrontIntersectHardwarePipeline = nil;
-    m_wavefrontIntersectPipeline = nil;
-    m_wavefrontGeneratePrimaryPipeline = nil;
-    m_wavefrontPrepareIterationPipeline = nil;
-    m_wavefrontCompactQueuePipeline = nil;
-    m_wavefrontBuildDispatchArgsPipeline = nil;
-    m_wavefrontResetPipeline = nil;
+    // This file is built without ARC: every member below holds a +1 reference (new... or alloc/init), so setting it
+    // to nil alone leaked it. The lazy integrate state holds its own retains of the device, library and archive.
+    ReleaseAndClear(m_displayPipeline);
+    ReleaseAndClear(m_clearPipeline);
+    ReleaseAndClear(m_mlReconstructionTinyPipeline);
+    ReleaseAndClear(m_svgfAtrousPipeline);
+    ReleaseAndClear(m_svgfTemporalPipeline);
+    ReleaseAndClear(m_svgfCompositeSplitPipeline);
+    ReleaseAndClear(m_presentPipeline);
+    ReleaseAndClear(m_wavefrontAccumulatePipeline);
+    ReleaseAndClear(m_wavefrontRadianceCacheTrainPipeline);
+    ReleaseAndClear(m_wavefrontSwapQueuesPipeline);
+    ReleaseAndClear(m_wavefrontShadowIndexedHardwarePipeline);
+    ReleaseAndClear(m_wavefrontShadowHardwarePipeline);
+    ReleaseAndClear(m_wavefrontShadowIndexedPipeline);
+    ReleaseAndClear(m_wavefrontShadowPipeline);
+    ReleaseAndClear(m_wavefrontBuildShadowIndicesPipeline);
+    ReleaseAndClear(m_wavefrontRestirDiDirectLightingPipeline);
+    ReleaseAndClear(m_wavefrontShadeBsdfProbePipeline);
+    ReleaseAndClear(m_wavefrontShadeClosureProbePipeline);
+    ReleaseAndClear(m_wavefrontShadeScalarProbePipeline);
+    ReleaseAndClear(m_wavefrontShadeMetadataProbePipeline);
+    ReleaseAndClear(m_wavefrontShadeSurfaceProbePipeline);
+    ReleaseAndClear(m_wavefrontShadeIndirectProbePipeline);
+    ReleaseAndClear(m_wavefrontShadeResolveSurfacePipeline);
+    ReleaseAndClear(m_wavefrontIntersectHardwarePipeline);
+    ReleaseAndClear(m_wavefrontIntersectPipeline);
+    ReleaseAndClear(m_wavefrontGeneratePrimaryPipeline);
+    ReleaseAndClear(m_wavefrontPrepareIterationPipeline);
+    ReleaseAndClear(m_wavefrontCompactQueuePipeline);
+    ReleaseAndClear(m_wavefrontBuildDispatchArgsPipeline);
+    ReleaseAndClear(m_wavefrontResetPipeline);
+    ReleaseAndClear(m_materialResourcesArgumentEncoder);
     if (m_lazyIntegrate) {
-        m_lazyIntegrate->cancelled.store(true);
+        cancelBackgroundBuild();
         m_lazyIntegrate.reset();
     }
-    m_binaryArchive = nil;
+    ReleaseAndClear(m_binaryArchive);
     m_binaryArchivePath.clear();
-    m_library = nil;
-    m_device = nil;
+    ReleaseAndClear(m_library);
+    m_device = nil;  // not retained here: compileShaders takes the caller's device
 }
 
 }  // namespace PathTracer

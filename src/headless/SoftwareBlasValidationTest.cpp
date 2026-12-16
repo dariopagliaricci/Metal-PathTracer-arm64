@@ -3,14 +3,19 @@
 // primitive index list (the triCount copy that spatial splits break), a primitive index past the triangle count,
 // an invalid child, and a stack smaller than the tree depth. BuildSoftwareBlasTree keeps the reference tree for
 // standard, measures the hq tree's depth, and rebuilds an hq tree deeper than the stack with the reference builder.
+// LargeBlockAlloc maps large blocks (TinyBVH's included), so freeing them drops the footprint at once.
 
 #define TINYBVH_IMPLEMENTATION
-#include "tiny_bvh.h"
+#include "renderer/TinyBvh.h"
 #include "renderer/SoftwareBlasPacking.h"
 
+#include <mach/mach.h>
+
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 using PathTracer::PackSoftwareBlasNode;
@@ -96,6 +101,21 @@ bool Contains(const SoftwareBlasCheck& check, const char* text) {
     return check.error.find(text) != std::string::npos && check.error.find("node ") == 0;
 }
 
+// The process's physical footprint, the number the OS's memory limits and the per-render guard read.
+uint64_t PhysFootprintBytes() {
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) {
+        return 0u;
+    }
+    return info.phys_footprint;
+}
+
+// LargeBlockAlloc's header: the mapped size for a block from mmap, 0 for one from posix_memalign.
+size_t LargeBlockHeader(const void* ptr) {
+    return *reinterpret_cast<const size_t*>(static_cast<const uint8_t*>(ptr) - PathTracer::kLargeBlockHeaderBytes);
+}
+
 }  // namespace
 
 int main() {
@@ -175,6 +195,125 @@ int main() {
     expect(fallback.depthFallback && fallback.hqMaxLeafDepth >= 4u && SameTree(viaHqShallow, reference) &&
                fallback.maxLeafDepth == valid.maxLeafDepth,
            "hq tree deeper than the stack falls back to the reference tree", none);
+
+    // 9. LargeBlockAlloc (renderer/LargeBlockAllocator.h), which TinyBVH and the software build's vectors use. Blocks of
+    //    16 MiB or more come from mmap, and freeing one drops the footprint at once; smaller blocks use posix_memalign.
+    //    The trees above are too small for the mmap branch, so it is run here.
+    {
+        constexpr size_t kBig = size_t(64) << 20;  // 64 MiB
+        constexpr uint64_t kSeen = uint64_t(48) << 20;  // at least 3/4 of it must show in the footprint
+        const uint64_t before = PhysFootprintBytes();
+        void* big = PathTracer::LargeBlockAlloc(64u, kBig);
+        expect(big != nullptr && (reinterpret_cast<uintptr_t>(big) % 64u) == 0u &&
+                   LargeBlockHeader(big) == kBig + PathTracer::kLargeBlockHeaderBytes,
+               "64 MiB block comes from mmap, 64-byte aligned", none);
+        if (big) {
+            std::memset(big, 0x5a, kBig);
+            const uint64_t touched = PhysFootprintBytes();
+            const uint8_t* bytes = static_cast<const uint8_t*>(big);
+            expect(bytes[0] == 0x5a && bytes[kBig - 1u] == 0x5a && touched >= before + kSeen,
+                   "touched 64 MiB block is in the footprint", none);
+            PathTracer::LargeBlockFree(big);
+            const uint64_t freed = PhysFootprintBytes();
+            expect(freed + kSeen <= touched, "freed 64 MiB block leaves the footprint at once", none);
+            std::printf("     footprint MiB: before %.1f, touched %.1f, freed %.1f\n", before / 1048576.0,
+                        touched / 1048576.0, freed / 1048576.0);
+        }
+
+        void* small = PathTracer::LargeBlockAlloc(64u, 1024u);
+        expect(small != nullptr && (reinterpret_cast<uintptr_t>(small) % 64u) == 0u && LargeBlockHeader(small) == 0u,
+               "1 KiB block comes from posix_memalign, 64-byte aligned", none);
+        PathTracer::LargeBlockFree(small);
+
+        // MappedBlockAlloc maps a small block too (the size estimate's kept BLAS trees), so freeing it unmaps it.
+        void* mappedSmall = PathTracer::MappedBlockAlloc(64u, 1024u);
+        expect(mappedSmall != nullptr && (reinterpret_cast<uintptr_t>(mappedSmall) % 64u) == 0u &&
+                   LargeBlockHeader(mappedSmall) == 1024u + PathTracer::kLargeBlockHeaderBytes,
+               "1 KiB block from MappedBlockAlloc is mapped, 64-byte aligned", none);
+        static_cast<uint8_t*>(mappedSmall)[1023] = 1u;
+        PathTracer::LargeBlockFree(mappedSmall);
+        PathTracer::MappedBlockVector<uint32_t> mappedVec(300u, 7u);
+        expect(LargeBlockHeader(mappedVec.data()) != 0u && mappedVec[299] == 7u, "small MappedBlockVector is mapped",
+               none);
+        // MappedBlockBytes (the kept trees' bytes in the size estimate's log): size and header in whole pages.
+        const size_t page = static_cast<size_t>(getpagesize());
+        expect(PathTracer::MappedBlockBytes(0u) == 0u && PathTracer::MappedBlockBytes(1024u) == page &&
+                   PathTracer::MappedBlockBytes(page - PathTracer::kLargeBlockHeaderBytes) == page &&
+                   PathTracer::MappedBlockBytes(page - PathTracer::kLargeBlockHeaderBytes + 1u) == 2u * page &&
+                   PathTracer::MappedBlockVectorBytes(mappedVec) == page,
+               "MappedBlockBytes counts the size and the header in whole pages", none);
+
+        // A vector that grows past 16 MiB moves from a posix_memalign block to a mapped one and keeps its contents.
+        PathTracer::LargeBlockVector<uint32_t> grown;
+        constexpr uint32_t kEntries = 8u << 20;  // 32 MiB of uint32_t
+        for (uint32_t v = 0; v < kEntries; ++v) {
+            grown.push_back(v * 2654435761u);
+        }
+        bool same = true;
+        for (uint32_t v = 0; v < kEntries; ++v) {
+            same = same && grown[v] == v * 2654435761u;
+        }
+        expect(same && LargeBlockHeader(grown.data()) != 0u, "vector grown past 16 MiB is mapped and intact", none);
+
+        // TinyBVH allocates through the same hooks: a mesh whose node array passes 16 MiB gets a mapped node array,
+        // and the tree validates.
+        const uint32_t bigTriCount = 400000u;
+        const std::vector<tinybvh::bvhvec4> bigVerts = MakeTriangles(bigTriCount, false);
+        tinybvh::BVH bigTree;
+        (void)PathTracer::BuildSoftwareBlasTree(bigTree, bigVerts.data(), bigTriCount, false, false);
+        const Packed bigPacked = Pack(bigTree, bigTree.idxCount);
+        const SoftwareBlasCheck bigValid = Validate(bigPacked, bigPacked.primIndexCount, bigTriCount, kStack);
+        expect(bigValid.ok && LargeBlockHeader(bigTree.bvhNode) != 0u,
+               "TinyBVH node array over 16 MiB is mapped, and the tree is valid", bigValid);
+    }
+
+    // 10. The build packs the size estimate's kept trees instead of building them again (SceneAccel.mm), so a kept
+    //     tree must be the tree a new build gives. Two builds of the same vertices, at each build quality, below and
+    //     above TinyBVH's threaded-build threshold (MT_BUILD_THRESHOLD, 50000 triangles):
+    //     - below it, and hq_optimized at any size (Optimize lays the nodes out again): the same bytes;
+    //     - standard and hq above it: the threaded build takes node slots from a shared counter, so the node order
+    //       can change from build to build. The tree must still be the same (SameSoftwareBlasShape).
+    //     A tree with one leaf's primitive order changed must not pass SameSoftwareBlasShape.
+    {
+        const uint32_t sizes[2] = {triCount, 120000u};
+        const char* qualities[3] = {"standard", "hq", "hq_optimized"};
+        for (const uint32_t size : sizes) {
+            const std::vector<tinybvh::bvhvec4> v = MakeTriangles(size, true);
+            for (int q = 0; q < 3; ++q) {
+                tinybvh::BVH first;
+                tinybvh::BVH second;
+                (void)PathTracer::BuildSoftwareBlasTree(first, v.data(), size, q > 0, q == 2);
+                (void)PathTracer::BuildSoftwareBlasTree(second, v.data(), size, q > 0, q == 2);
+                const bool sameBytes = SameTree(first, second);
+                const bool sameShape = PathTracer::SameSoftwareBlasShape(
+                    first.bvhNode, first.usedNodes, first.primIdx, first.idxCount, second.bvhNode, second.usedNodes,
+                    second.primIdx, second.idxCount);
+                const bool bytesRequired = size < 50000u || q == 2;
+                const std::string what = std::string("two ") + qualities[q] + " builds of " + std::to_string(size) +
+                                         " triangles give the same tree" + (bytesRequired ? ", byte for byte" : "");
+                expect(sameShape && (sameBytes || !bytesRequired), what.c_str(), none);
+                std::printf("     same bytes %s, same tree %s\n", sameBytes ? "yes" : "no", sameShape ? "yes" : "no");
+                if (q == 1 && size == triCount) {
+                    tinybvh::BVH changed;
+                    (void)PathTracer::BuildSoftwareBlasTree(changed, v.data(), size, true, false);
+                    uint32_t leaf = 2u;  // node 0 is the root, node 1 is unused
+                    while (leaf < changed.usedNodes && changed.bvhNode[leaf].triCount < 2u) {
+                        ++leaf;
+                    }
+                    bool caught = false;
+                    if (leaf < changed.usedNodes) {
+                        uint32_t* p = changed.primIdx + changed.bvhNode[leaf].leftFirst;
+                        std::swap(p[0], p[1]);
+                        caught = p[0] != p[1] && !PathTracer::SameSoftwareBlasShape(
+                                                     first.bvhNode, first.usedNodes, first.primIdx, first.idxCount,
+                                                     changed.bvhNode, changed.usedNodes, changed.primIdx,
+                                                     changed.idxCount);
+                    }
+                    expect(caught, "a leaf with two primitive indices swapped is not the same tree", none);
+                }
+            }
+        }
+    }
 
     std::printf("%s: %d failure(s)\n", g_failures == 0 ? "OK" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -50,17 +50,18 @@ inline float source_F(float c, float farOverNear, PT_THREAD float& ct) {
 }
 
 inline float source_thin_R(float c, float ior) {
+    if (ior == 1.0f) return 0.0f;
     float ct;
     if (source_F(c, ior, ct) >= 1.0f) return 1.0f;
-    float rs = (c-ior*ct)/(c+ior*ct);
-    float rp = (ior*c-ct)/(ior*c+ct);
+    float ds = c + ior * ct;
+    float dp = ior * c + ct;
+    if (!(ds > 0.0f) || !(dp > 0.0f)) return 0.0f;
+    float rs = (c - ior * ct) / ds;
+    float rp = (ior * c - ct) / dp;
     rs *= rs; rp *= rp;
     return rs/(1.0f+rs) + rp/(1.0f+rp);
 }
 
-inline bool source_is_thin(PT_IN(MaterialData) m) {
-    return source_model(m) == 3.0f && m.typeEta.w > 0.5f;
-}
 inline float3 source_thin_forward(PT_IN(MaterialData) m, float3 n, float3 wo) {
     float c = clamp(fabs(dot(safe_normalize(n),safe_normalize(wo))),0.0f,1.0f), ct;
     float R = source_thin_R(c,m.sourceFresnel.w);

@@ -146,6 +146,12 @@ struct RenderSettings {
     uint32_t maxDepth = 50;
     ViewportQualityPreset viewportQualityPreset = ViewportQualityPreset::Interactive;
     bool viewportQualityPresetOverridden = false;
+    // The window's own path depth: a viewport preset or the Max Depth slider sets it. A scene load in the window
+    // traces the scene's maxDepth token when the scene sets one, as headless does, and this depth when it does not
+    // (O86, Dario 2026-12-14). Headless never reads it.
+    uint32_t viewportMaxDepth = 50;
+    // True when the scene file sets maxDepth (SceneManager::parseRenderer); ResetPerSceneRenderSettings clears it.
+    bool maxDepthFromScene = false;
     bool enableRussianRoulette = true;
     // Add filtered normal-map variance to PBR roughness. Disable only for an
     // explicitly calibrated scene; texture filtering and mapped normals remain active.
@@ -182,12 +188,20 @@ struct RenderSettings {
     bool wavefrontShadeClosureProbeEnabled = false;
     bool wavefrontShadeBsdfProbeEnabled = false;
     bool wavefrontShadowIndirectEnabled = false;
+    // The megakernel runs the frame's samples in one dispatch when no live gate shares state between pixels
+    // (RenderLoop::encodeIntegration). Off (--megakernelSampleLoop=0): one dispatch per sample.
+    bool megakernelSampleLoop = true;
     bool enableSoftwareRayTracing = false;
+    // Headless --gpuTiming: timestamps around every encoder for [Perf] gpuBuckets. They cost about 4.5% of GPU time
+    // (sponza, both wavefront indirect flags, 1080p, 256 spp), so they are off unless a run asks for them.
+    bool gpuTimingEnabled = false;
     SssMode sssMode = SssMode::Off;
     uint32_t sssMaxSteps = 32;
+    // Renderer token sssWalkRoulette. Off: a random walk still inside its mesh after sssMaxSteps segments ends with no
+    // light. On: sssMaxSteps is a soft limit, past which Russian roulette ends the walk or weights its exit.
+    bool sssWalkRoulette = false;
     bool enableSpecularNee = true;
     bool enableMnee = false;
-    bool enableMneeSecondary = true;
     DirectLightMode directLightMode = DirectLightMode::LegacyRect;
     uint32_t risCandidateCount = 8;
     uint32_t spatialReuseNeighborCount = 4;
@@ -365,6 +379,13 @@ struct RenderSettings {
         }
     }
 
+    // The Max Depth slider: the user's depth applies now and to every later scene that sets no maxDepth of its own.
+    void setViewportMaxDepth(uint32_t depth) {
+        maxDepth = depth;
+        viewportMaxDepth = depth;
+        markViewportQualityPresetOverride();
+    }
+
     void applyViewportQualityPreset(ViewportQualityPreset preset) {
         viewportQualityPreset = preset;
         viewportQualityPresetOverridden = false;
@@ -372,6 +393,7 @@ struct RenderSettings {
             case ViewportQualityPreset::Interactive:
                 samplesPerFrame = 1u;
                 maxDepth = 32u;
+                viewportMaxDepth = maxDepth;
                 renderScale = 0.5f;
                 executionMode = ExecutionMode::Megakernel;
                 wavefrontSchedulingPolicy = WavefrontSchedulingPolicy::Preview;
@@ -385,6 +407,7 @@ struct RenderSettings {
             case ViewportQualityPreset::Balanced:
                 samplesPerFrame = 2u;
                 maxDepth = 50u;
+                viewportMaxDepth = maxDepth;
                 renderScale = 0.75f;
                 executionMode = ExecutionMode::Megakernel;
                 wavefrontSchedulingPolicy = WavefrontSchedulingPolicy::Final;
@@ -398,6 +421,7 @@ struct RenderSettings {
             case ViewportQualityPreset::FinalPreview:
                 samplesPerFrame = 4u;
                 maxDepth = 50u;
+                viewportMaxDepth = maxDepth;
                 renderScale = 1.0f;
                 executionMode = ExecutionMode::Megakernel;
                 wavefrontSchedulingPolicy = WavefrontSchedulingPolicy::Offline;
@@ -415,6 +439,16 @@ struct RenderSettings {
         }
     }
 };
+
+// The path depth of a scene load in the window (O86, Dario 2026-12-14). The scene's maxDepth token wins, as in
+// headless. A scene without one gets the window's own depth (viewportMaxDepth: the viewport preset's or the Max Depth
+// slider's), never the depth of the scene shown before it. The window calls it on every scene load; headless does not.
+inline void ApplyWindowSceneLoadDepth(RenderSettings& loaded, const RenderSettings& viewport) {
+    loaded.viewportMaxDepth = viewport.viewportMaxDepth;
+    if (!loaded.maxDepthFromScene) {
+        loaded.maxDepth = viewport.viewportMaxDepth;
+    }
+}
 
 // Radiance cache support matrix (see the README's radiance cache notes). The cache trains on the radiance a
 // plain path sample adds after a cached vertex; a feature that replaces that suffix with something else makes the

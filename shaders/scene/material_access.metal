@@ -14,8 +14,13 @@
                                                 float tMax,
                                                 uint excludeMeshIndex,
                                                 uint excludePrimitiveIndex,
-                                                thread HitRecord& rec) {
-    if (excludeMeshIndex == kInvalidIndex || excludePrimitiveIndex == kInvalidIndex) {
+                                                thread HitRecord& rec,
+                                                uint holeExcludeMeshIndex = kInvalidIndex,
+                                                uint holeExcludePrimitiveIndex = kInvalidIndex) {
+    // excludeMeshIndex/excludePrimitiveIndex: the ray's origin triangle. holeExclude*: the alpha hole a loop resumes
+    // past on the same ray (rule P1), excluded besides the origin triangle (O58), as trace_scene_hardware_from does.
+    if ((excludeMeshIndex == kInvalidIndex || excludePrimitiveIndex == kInvalidIndex) &&
+        (holeExcludeMeshIndex == kInvalidIndex || holeExcludePrimitiveIndex == kInvalidIndex)) {
         return trace_scene_software(uniforms,
                                     spheres,
                                     rectangles,
@@ -71,8 +76,10 @@
         }
 
         bool excluded = (tempRec.primitiveType == kPrimitiveTypeTriangle &&
-                         tempRec.meshIndex == excludeMeshIndex &&
-                         tempRec.primitiveIndex == excludePrimitiveIndex);
+                         ((tempRec.meshIndex == excludeMeshIndex &&
+                           tempRec.primitiveIndex == excludePrimitiveIndex) ||
+                          (tempRec.meshIndex == holeExcludeMeshIndex &&
+                           tempRec.primitiveIndex == holeExcludePrimitiveIndex)));
         if (!excluded) {
             rec = tempRec;
             return true;
@@ -507,7 +514,6 @@ inline bool triangle_has_valid_vertex_tangents(
         dot(t2.xyz, t2.xyz) > 1.0e-6f;
 }
 
-inline bool source_is_thin(const MaterialData m);
 inline float3 source_thin_forward(const MaterialData m, float3 n, float3 wo);
 
 inline bool scene_has_source_opacity(constant PathtraceUniforms& uniforms,
@@ -1028,19 +1034,28 @@ inline WavefrontSurfaceState resolve_wavefront_surface_state(
                                                                                       hasSurfacePartials1 ? uvPerWorld1 : 0.0f);
 
         float3 baseFactor = material.baseColorRoughness.xyz;
+        // PBR base colour is filtered only where ray differentials exist and read at mip 0 elsewhere. They exist at the
+        // primary hit, and after it on the Pavilion's planar glass prefix (SingleScatterSpecular materials while the
+        // camera differential stays smooth); Embree has them at the primary hit only. The ray-cone LOD after a bounce
+        // mixes in texels that the hit cannot see (the RGB of cutout holes, texels outside the mesh's UV islands):
+        // san_miguel_2_0 was 7.5% darker than with mip 0 everywhere, 84% of it after the primary hit.
+        // A MASK or BLEND material reads its colour at mip 0 at every hit, the primary hit too: its coverage test reads
+        // the hit point's alpha at mip 0 (path_cutout_alpha), and a filtered colour mixes in the RGB of the texels that
+        // test rejects. MASK foliage at a distance was the other 16% of san_miguel_2_0's change.
+        const bool baseColorCoverageAtMip0 = material.pbrExtras.w > 0.5f;
+        const bool baseColorFiltered = baseColorCtx.hasIgehyGradients && !baseColorCoverageAtMip0;
         float baseColorLod =
-            material_texture_lod_with_fallback(materialTextures,
-                                               materialTextureInfos,
-                                               uniforms,
-                                               material.textureIndices0.x,
-                                               baseColorCtx.hasIgehyGradients,
-                                               baseColorCtx.dUVdx,
-                                               baseColorCtx.dUVdy,
-                                               baseColorCtx.uvPerWorld,
-                                               surfaceFootprintWorld);
-        if ((material.materialFlags & kMaterialFlagForceBaseColorMip0) != 0u) {
-            baseColorLod = 0.0f;
-        }
+            (baseColorFiltered && (material.materialFlags & kMaterialFlagForceBaseColorMip0) == 0u)
+            ? material_texture_lod_with_fallback(materialTextures,
+                                                 materialTextureInfos,
+                                                 uniforms,
+                                                 material.textureIndices0.x,
+                                                 baseColorCtx.hasIgehyGradients,
+                                                 baseColorCtx.dUVdx,
+                                                 baseColorCtx.dUVdy,
+                                                 baseColorCtx.uvPerWorld,
+                                                 surfaceFootprintWorld)
+            : 0.0f;
         float4 baseColorSample =
             sample_material_texture_filtered(materialTextures,
                                             materialSamplers,
@@ -1050,7 +1065,7 @@ inline WavefrontSurfaceState resolve_wavefront_surface_state(
                                             baseColorCtx.uv,
                                             float4(1.0f),
                                             baseColorLod,
-                                            baseColorCtx.hasIgehyGradients,
+                                            baseColorFiltered,
                                             baseColorCtx.dUVdx,
                                             baseColorCtx.dUVdy);
         if ((material.materialFlags & kMaterialFlagBlackKeyAlphaFromRgb) != 0u) {

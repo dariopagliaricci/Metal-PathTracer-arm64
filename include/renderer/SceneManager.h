@@ -40,6 +40,7 @@ public:
         RenderSettings parsedSettings{};
         std::string scenePath;
         std::string sceneDirectoryOverride;
+        bool refused = false;  // the load stopped on a refused material (O97), not on a parse error
     };
 
     SceneManager();
@@ -152,5 +153,15 @@ private:
     std::unordered_map<std::string, size_t> m_sceneIndexById;
     std::string m_currentSceneId;
 };
+
+/// Sets these settings to their RenderSettings{} defaults: the camera fields a scene sets, the background, the clamps,
+/// software ray tracing, Russian roulette, the source transport, the denoiser guides, the glTF load options, the
+/// direct-light mode, the subsurface settings, the spectral mode, dispersion strength and wavelengths per path, and
+/// maxDepthFromScene. A scene load calls it before it reads the scene's tokens, and the window's switch to the
+/// procedural scene calls it, so no scene keeps these values from the scene shown before it.
+/// It does not reset every renderer token. exposure, tonemapMode, acesVariant, reinhardWhitePoint, the bloom fields,
+/// enableSpecularNee, enableMnee, causticTransportMode, textureLodBias, risCandidateCount,
+/// referencePointExactNee, fixedRngSeed and the debug normal fields still carry over to a scene that does not set them.
+void ResetPerSceneRenderSettings(RenderSettings& settings);
 
 }  // namespace PathTracer

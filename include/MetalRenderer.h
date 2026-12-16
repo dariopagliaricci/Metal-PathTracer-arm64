@@ -42,14 +42,17 @@ public:
         // SceneResources::softwareFallbackBvhStatus(): the hardware run's software BVH, built or skipped, and why.
         std::string softwareFallbackBvh;
         // Whole-render random-walk subsurface counters, PathtraceStats::sssWalkStats layout.
-        uint64_t sssWalkStats[5] = {};
+        uint64_t sssWalkStats[6] = {};
         // The same counts per material that walked, with the material's name and the render's step limit.
         struct SssWalkMaterialStats {
             std::string material;
-            uint64_t stats[5] = {};
+            uint64_t stats[6] = {};
         };
         std::vector<SssWalkMaterialStats> sssWalkMaterials;
         uint32_t sssMaxSteps = 0;
+        bool sssWalkRoulette = false;
+        // SubsurfaceWalkRouletteCap of the frame's settings (0: token off).
+        uint32_t sssWalkRouletteCap = 0;
         std::string wavefrontDirectLightFallback;
         std::string wavefrontMegakernelFallback;
         std::string deviceName;
@@ -81,13 +84,6 @@ public:
         uint64_t currentAllocatedBytes = 0;
         uint64_t recommendedMaxWorkingSetBytes = 0;
         uint64_t totalComputeDispatchCount = 0;
-        uint64_t restirDiInitializeDispatchCount = 0;
-        uint64_t restirDiInitialCandidateDispatchCount = 0;
-        uint64_t restirDiTemporalReuseDispatchCount = 0;
-        uint64_t restirDiSpatialReuseDispatchCount = 0;
-        uint64_t restirDiVisibilityDispatchCount = 0;
-        uint64_t restirDiApplyLightingDispatchCount = 0;
-        uint64_t restirDiDebugAovDispatchCount = 0;
         uint64_t integrationDispatchCount = 0;
         uint64_t presentationDispatchCount = 0;
         uint64_t wavefrontResetDispatchCount = 0;
@@ -103,10 +99,6 @@ public:
         uint64_t wavefrontQueueBytesTotal = 0;
         uint64_t wavefrontBudgetBytes = 0;
         double wavefrontBudgetUsagePercent = 0.0;
-        uint64_t restirDiResourceBytesTotal = 0;
-        uint64_t restirDiReservoirBytesEach = 0;
-        uint64_t restirDiVisibilityBytes = 0;
-        uint64_t restirDiDebugBytes = 0;
         std::string restirDiPathStatus;
         uint64_t transportMemoryBytesTotal = 0;
         uint64_t transportMemoryBytesPrivate = 0;
@@ -253,16 +245,21 @@ public:
         uint64_t throughputNanInfCount = 0;
         uint64_t radianceNanInfCount = 0;
         uint64_t clampEventCount = 0;
+        // O52: hardware queries started before tMin past an alpha hole; hits rejected in that band, and queries that
+        // spent the band budget and moved to tMin. Metal hardware tracing only (Embree has no band).
+        uint64_t hardwareBandRejectionCount = 0;
+        uint64_t hardwareBandBudgetSpentCount = 0;
+        // O84: alpha holes whose medium segment start stayed at an earlier hole's t.
+        uint64_t hardwareBandSegmentClampCount = 0;
         uint64_t specNeeEnvAddedCount = 0;
         uint64_t specNeeRectAddedCount = 0;
         uint64_t mneeEligibleCount = 0;
         uint64_t mneeEnvAttemptCount = 0;
         uint64_t mneeEnvAddedCount = 0;
-        uint64_t mneeEnvChainUnsupportedCount = 0;
-        uint64_t mneeEnvChainNonDeltaBlockCount = 0;
-        uint64_t mneeEnvChainSampleRejectCount = 0;
-        uint64_t mneeEnvChainWeightRejectCount = 0;
-        uint64_t mneeEnvChainMaxBounceCount = 0;
+        // The software alpha-aware shadow loop (O71): see PathtraceStats in MetalShaderTypes.h.
+        uint64_t wavefrontShadowOriginRetraceCount = 0;
+        uint64_t shadowOriginAttemptsUsedUpCount = 0;
+        uint64_t shadowAlphaSkipsUsedUpCount = 0;
         uint64_t mneeRectAddedCount = 0;
         uint64_t mneeContributionCount = 0;
         uint64_t restirDiRegirCandidateCount = 0;
@@ -331,6 +328,8 @@ public:
         uint64_t spectralFallbackCount = 0;
         uint64_t spectralCollapseCount = 0;
         uint64_t spectralWavelengthChannelSampleCount = 0;
+        // Path-ray alpha holes that used a depth because their trace had passed 64 holes: a bias, reported.
+        uint64_t alphaHoleLimitCount = 0;
         std::vector<float> maxThroughputByBounce;
     };
 
@@ -338,9 +337,15 @@ public:
     ~MetalRenderer();
 
     bool init(void* windowHandle, const MetalRendererOptions& options);
-    void drawFrame();
+    // A wavefront budget refusal returns a diagnostic to headless and shows it in the window.
+    void drawFrame(std::string* budgetError = nullptr);
     void resize(int width, int height);
     void resetAccumulation();
+    // The research and debug gates that the current settings turn on, by uniform name, comma-separated ("" when
+    // none is): UniformBuilder::liveFeatureGates on the uniforms buildPathtraceUniforms makes from the settings. A
+    // wavefront frame clears enableMnee (buildWavefrontPathtraceUniforms, O89), so on a wavefront run the list can name
+    // enableMnee while the frame has it off. Host only.
+    std::string liveFeatureGates();
     void setTonemapMode(uint32_t mode);
     void shutdown();
 

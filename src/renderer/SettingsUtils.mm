@@ -1,5 +1,6 @@
 #include "renderer/SettingsUtils.h"
 
+#include <algorithm>
 #include <iomanip>
 #include <sstream>
 #include "renderer/SceneResources.h"
@@ -95,7 +96,8 @@ std::string SpectralUnsupportedCombination(const RenderSettings& settings) {
     // Medium coefficients are RGB and would need per-wavelength conversion.
     if (settings.volumeTransportMode != RenderSettings::VolumeTransportMode::Off) return "volumeTransportMode=homogeneous";
     // Delta chains (specular NEE, MNEE) sample unconverted materials with an undispersed IOR.
-    if (settings.enableSpecularNee) return "enableSpecularNee=1 (pass --enableSpecularNee=0)";
+    // The setting only: PathTracerHeadless adds its flag to the text, the window's Spectral panel names its checkbox.
+    if (settings.enableSpecularNee) return "enableSpecularNee=1";
     if (settings.enableMnee) return "enableMnee=1";
     if (settings.svgfDenoiseEnabled) return "svgfDenoise=1";
     if (settings.mlBackendMode != RenderSettings::MlBackendMode::Off) return "mlBackendMode (not off)";
@@ -142,8 +144,89 @@ std::vector<std::string> SubsurfaceNotScatteringDiagnostics(const SceneResources
     return lines;
 }
 
+uint32_t SubsurfaceWalkRouletteCap(const RenderSettings& settings) {
+    if (!settings.sssWalkRoulette) {
+        return 0u;
+    }
+    // The values the uniforms carry (UniformBuilder): the soft limit is at least 1, the clamp value at least 0.
+    return PathTracerShaderTypes::SssWalkRouletteCap(settings.sssMaxSteps > 0u ? settings.sssMaxSteps : 1u,
+                                                     settings.fireflyClampEnabled,
+                                                     std::max(settings.throughputClamp, 0.0f));
+}
+
+std::vector<std::string> SubsurfaceWalkRouletteDiagnostics(const RenderSettings& settings) {
+    namespace st = PathTracerShaderTypes;
+    std::vector<std::string> lines;
+    if (!settings.sssWalkRoulette) {
+        return lines;
+    }
+    if (settings.sssMode != RenderSettings::SssMode::RandomWalk) {
+        lines.push_back("sssWalkRoulette=1 has no effect: the sss mode is not randomwalk, so no random walk runs.");
+        return lines;
+    }
+    const uint32_t softLimit = settings.sssMaxSteps > 0u ? settings.sssMaxSteps : 1u;
+    const uint32_t cap = SubsurfaceWalkRouletteCap(settings);
+    const float clampValue = std::max(settings.throughputClamp, 0.0f);
+    const bool capFollowsClamp = st::SssWalkRouletteCapFollowsClamp(settings.fireflyClampEnabled, clampValue);
+    if (cap <= softLimit) {
+        std::ostringstream line;
+        line << "sssWalkRoulette=1 has no effect: ";
+        if (softLimit >= st::kSssWalkRouletteCap) {
+            line << "sssMaxSteps=" << softLimit << " is at or above the roulette's hard cap of "
+                 << st::kSssWalkRouletteCap << " segments";
+        } else {
+            line << "the roulette's cap is throughputClamp x sssMaxSteps while the firefly clamp is on, and"
+                 << " throughputClamp=" << clampValue << " leaves no segment above sssMaxSteps=" << softLimit;
+        }
+        line << ", so every walk stops at sssMaxSteps, as with sssWalkRoulette=0.";
+        lines.push_back(line.str());
+        return lines;
+    }
+    {
+        std::ostringstream line;
+        line << "sssWalkRoulette=1: sssMaxSteps=" << softLimit << " is the soft limit of a random walk, and every"
+             << " walk ends at the cap of " << cap << " segments. A walk still inside its mesh at the cap ends its"
+             << " path with no light and is counted as a step-limit ending. Cap rule: ";
+        if (capFollowsClamp) {
+            line << "throughputClamp=" << clampValue << " x sssMaxSteps, because the firefly clamp is on (it would"
+                 << " cut a larger walk weight without counting the loss), and never above "
+                 << st::kSssWalkRouletteCap << " segments.";
+        } else if (settings.fireflyClampEnabled) {
+            line << "the hard cap of " << st::kSssWalkRouletteCap << " segments, because throughputClamp=0 turns"
+                 << " the firefly clamp's throughput clamp off.";
+        } else {
+            line << "the hard cap of " << st::kSssWalkRouletteCap << " segments, because the firefly clamp is off.";
+        }
+        lines.push_back(line.str());
+    }
+    if (!settings.fireflyClampEnabled) {
+        return lines;
+    }
+    if (clampValue > 0.0f) {
+        std::ostringstream line;
+        line << "sssWalkRoulette=1: a walk that leaves its mesh on segment n past the soft limit sssMaxSteps="
+             << softLimit << " carries the weight n / " << softLimit << ", at most "
+             << static_cast<double>(cap) / static_cast<double>(softLimit) << " at the cap. The firefly clamp"
+             << " (throughputClamp=" << clampValue << ") scales that walk's path down when the weight times the"
+             << " brightness of the path's throughput is above " << clampValue
+             << ", and the light above the clamp is lost. That needs a path throughput brighter than "
+             << clampValue * static_cast<float>(softLimit) / static_cast<float>(cap) << " at the cap.";
+        lines.push_back(line.str());
+    }
+    if (settings.fireflyClampMode == RenderSettings::FireflyClampMode::MaxComponent &&
+        settings.fireflyClampMaxContribution > 0.0f) {
+        std::ostringstream line;
+        line << "sssWalkRoulette=1 with fireflyClampMode=maxcomponent: the fixed limit fireflyClampMaxContribution="
+             << settings.fireflyClampMaxContribution
+             << " does not grow with the roulette's weight, so it also cuts the direct light of walks that leave"
+             << " past the soft limit. The luminance mode does not cut that light.";
+        lines.push_back(line.str());
+    }
+    return lines;
+}
+
 std::string SubsurfaceWalkLossDiagnostic(const std::string& material, uint64_t walks, uint64_t openMesh,
-                                         uint64_t stepLimit, uint32_t sssMaxSteps) {
+                                         uint64_t stepLimit, uint32_t sssMaxSteps, uint32_t sssWalkRouletteCap) {
     if (walks == 0u || (openMesh == 0u && stepLimit == 0u)) {
         return {};
     }
@@ -156,9 +239,22 @@ std::string SubsurfaceWalkLossDiagnostic(const std::string& material, uint64_t w
     std::ostringstream line;
     line << "material '" << material << "': ";
     if (stepLimit > 0u) {
-        line << stepLimit << " of " << walks << " random walks (" << percent(stepLimit)
-             << ") ended at the step limit: sssMaxSteps=" << sssMaxSteps
-             << " is cutting walks, and a cut walk ends its path with no light.";
+        line << stepLimit << " of " << walks << " random walks (" << percent(stepLimit);
+        if (sssWalkRouletteCap > sssMaxSteps) {
+            line << ") ended at the roulette's cap of " << sssWalkRouletteCap
+                 << " segments (sssWalkRoulette=1, soft limit sssMaxSteps=" << sssMaxSteps
+                 << "), and a walk cut there ends its path with no light.";
+            if (sssWalkRouletteCap < PathTracerShaderTypes::kSssWalkRouletteCap) {
+                line << " A higher sssMaxSteps or throughputClamp raises the cap.";
+            }
+        } else if (sssWalkRouletteCap != 0u) {
+            line << ") ended at the step limit: sssMaxSteps=" << sssMaxSteps
+                 << " is cutting walks (sssWalkRoulette=1 has no effect: the roulette's cap is not above the soft"
+                    " limit), and a cut walk ends its path with no light.";
+        } else {
+            line << ") ended at the step limit: sssMaxSteps=" << sssMaxSteps
+                 << " is cutting walks, and a cut walk ends its path with no light.";
+        }
     }
     if (openMesh > 0u) {
         line << (stepLimit > 0u ? " " : "") << openMesh << " of " << walks << " random walks (" << percent(openMesh)
@@ -287,8 +383,8 @@ RadiometricChangeResult DetectRadiometricChange(const RenderSettings& prev,
     // --- SSS mode (integrator behavior) ---
     if (prev.sssMode     != next.sssMode)     return change("SSS_MODE");
     if (prev.sssMaxSteps != next.sssMaxSteps) return change("SSS_STEPS");
+    if (prev.sssWalkRoulette != next.sssWalkRoulette) return change("SSS_WALK_ROULETTE");
     if (prev.enableMnee  != next.enableMnee)  return change("MNEE");
-    if (prev.enableMneeSecondary != next.enableMneeSecondary) return change("MNEE_SECONDARY");
     if (prev.directLightMode != next.directLightMode) return change("DIRECT_LIGHT_MODE");
     if (prev.risCandidateCount != next.risCandidateCount) return change("RIS_CANDIDATE_COUNT");
     if (prev.spatialReuseNeighborCount != next.spatialReuseNeighborCount) return change("SPATIAL_REUSE_NEIGHBOR_COUNT");

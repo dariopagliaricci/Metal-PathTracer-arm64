@@ -9,7 +9,7 @@
 #import "renderer/LoadEventPump.h"
 
 #define TINYBVH_IMPLEMENTATION
-#include "tiny_bvh.h"
+#include "renderer/TinyBvh.h"
 #include "renderer/SoftwareBlasPacking.h"
 
 #include <algorithm>
@@ -105,6 +105,28 @@ std::atomic<int>& SoftwareBvhBuildQualityOverride() {
     return value;
 }
 
+// hq_optimized since Dario chose it for after the v4.2.0 release. #209 measured it at 0.934-0.994 of standard's SWRT
+// time per sample (5 scenes, both executors), with frame means 1.000000 and no leaf-depth fallback; its BLAS builds
+// take 2.3-3.2x as long as standard's.
+constexpr SoftwareBvhBuildQuality kDefaultSoftwareBvhBuildQuality = SoftwareBvhBuildQuality::HqOptimized;
+
+bool EnvSoftwareBvhBuildQuality(SoftwareBvhBuildQuality& outQuality) {
+    const char* env = std::getenv("PT_SOFTWARE_BVH_QUALITY");
+    if (!env) {
+        return false;
+    }
+    if (ParseSoftwareBvhBuildQuality(env, outQuality)) {
+        return true;
+    }
+    static std::once_flag warned;
+    std::call_once(warned, [env]() {
+        NSLog(@"[SoftwareBVH] warning: PT_SOFTWARE_BVH_QUALITY=%s is not standard, hq or hq_optimized; using the "
+              @"default (%s)",
+              env, SoftwareBvhBuildQualityName(kDefaultSoftwareBvhBuildQuality));
+    });
+    return false;
+}
+
 }  // namespace
 
 void SetSoftwareBvhBuildQuality(SoftwareBvhBuildQuality quality) {
@@ -116,27 +138,29 @@ SoftwareBvhBuildQuality SoftwareBvhBuildQualitySetting() {
     if (forced >= 0) {
         return static_cast<SoftwareBvhBuildQuality>(forced);
     }
-    if (const char* env = std::getenv("PT_SOFTWARE_BVH_QUALITY")) {
-        SoftwareBvhBuildQuality quality = SoftwareBvhBuildQuality::Standard;
-        if (ParseSoftwareBvhBuildQuality(env, quality)) {
-            return quality;
-        }
-        static std::once_flag warned;
-        std::call_once(warned, [env]() {
-            NSLog(@"[SoftwareBVH] warning: PT_SOFTWARE_BVH_QUALITY=%s is not standard, hq or hq_optimized; "
-                  @"using standard",
-                  env);
-        });
+    SoftwareBvhBuildQuality quality = kDefaultSoftwareBvhBuildQuality;
+    if (EnvSoftwareBvhBuildQuality(quality)) {
+        return quality;
     }
-    return SoftwareBvhBuildQuality::Standard;
+    return kDefaultSoftwareBvhBuildQuality;
+}
+
+bool SoftwareBvhBuildQualityRequested() {
+    SoftwareBvhBuildQuality quality = kDefaultSoftwareBvhBuildQuality;
+    return SoftwareBvhBuildQualityOverride().load() >= 0 || EnvSoftwareBvhBuildQuality(quality);
 }
 
 namespace {
 
 constexpr NSUInteger kIncrementalBlasBatchSize = 1u;
 
-// Builds one software BLAS at the given build quality. Both build sites (rebuild and estimateBuildStats) call this,
-// so the estimate counts the tree that is built.
+// Software BLAS builds run in parallel in chunks of at most this many BLAS and this many triangles, or one larger mesh
+// alone, which bounds the trees held at once (rebuild() and estimateBuildStats()).
+constexpr size_t kParallelBlasBuilds = 8u;
+constexpr uint64_t kParallelBlasChunkTriangles = 3u * 1024u * 1024u;
+
+// Builds one software BLAS at the given build quality. Both build sites (rebuild and estimateBuildStats) call this
+// through BuildSoftwareBlasForMesh, so the estimate counts the tree that is built.
 // - standard: TinyBVH 1.9.2's Build() runs the Bonsai builder on Apple Silicon, which gives other trees than 1.6.7.
 //   With useSIMDifavailable off it runs the scalar reference binned SAH builder, the algorithm of 1.6.7's Build(), so
 //   the trees keep 1.6.7's splits. One difference remains: 1.9.2 does not split a node whose bounds have zero surface
@@ -201,6 +225,112 @@ struct MeshGeometryKeyHasher {
         const size_t h4 = std::hash<uint32_t>{}(key.indexCount);
         return h0 ^ (h1 << 1u) ^ (h2 << 2u) ^ (h3 << 3u) ^ (h4 << 4u);
     }
+};
+
+MeshGeometryKey GeometryKeyOf(const SceneAccelMeshInput& mesh) {
+    return MeshGeometryKey{
+        .vertexBuffer = (__bridge const void*)mesh.vertexBuffer,
+        .indexBuffer = (__bridge const void*)mesh.indexBuffer,
+        .vertexStride = mesh.vertexStride,
+        .vertexCount = mesh.vertexCount,
+        .indexCount = mesh.indexCount,
+    };
+}
+
+// One software BLAS: copies of TinyBVH's nodes and primitive order (or only their counts), and the mesh's
+// object-space bounds. SoftwareBvhAccel::rebuild() packs it; estimateBuildStats() counts it and can keep it for the
+// rebuild() that follows. The copies are mapped whatever their size, so each one leaves the footprint when the build
+// has packed it. From malloc, the kept trees of a scene with many small meshes stayed in the footprint after the
+// build freed them (Emerald: 0.31 GiB more than building them again).
+struct BuiltSoftwareBlas {
+    MappedBlockVector<tinybvh::BVH::BVHNode> nodes;
+    MappedBlockVector<uint32_t> primIdx;
+    uint32_t usedNodeCount = 0u;
+    uint32_t primIndexCount = 0u;  // TinyBVH's idxCount; spatial splits make it larger than the triangle count
+    simd::float3 localMin{};
+    simd::float3 localMax{};
+    SoftwareBlasBuild build;  // hq requests: measured leaf depth, and whether it fell back to standard
+};
+
+// Builds the BLAS of one mesh from its object-space vertices. rebuild() and estimateBuildStats() both call this, so
+// the estimate counts, and can keep, the tree the build packs. With copyTree false only the counts and bounds are kept.
+void BuildSoftwareBlasForMesh(const SceneAccelMeshInput& mesh, SoftwareBvhBuildQuality quality, bool copyTree,
+                              BuiltSoftwareBlas& out) {
+    // The stack settings of TinyBVH's build pool (external/tinybvh/PATCHES.md, patch 1), said once per process.
+    static std::once_flag poolLogged;
+    std::call_once(poolLogged, []() {
+        uint32_t workers = 0;
+        size_t workerStack = 0, reserve = 0;
+        uint64_t waitsWithoutHelp = 0;
+        tinybvh::tinybvh_builtin_pool_info(workers, workerStack, reserve, waitsWithoutHelp);
+        NSLog(@"[SoftwareBVH] TinyBVH build pool: %u workers, worker stack %zu KB%s; a waiting thread runs other "
+              @"build jobs only with %zu KB of stack left",
+              workers, workerStack >> 10, workerStack ? "" : " (system default)", reserve >> 10);
+    });
+    const uint32_t triCount = mesh.indexCount / 3u;
+    const uint8_t* vbase = reinterpret_cast<const uint8_t*>([mesh.vertexBuffer contents]);
+    const uint32_t* indices = reinterpret_cast<const uint32_t*>([mesh.indexBuffer contents]);
+    // tinyBVH expects bvhvec4 format: 3 vertices per triangle, each as (x,y,z,w)
+    LargeBlockVector<tinybvh::bvhvec4> blasVerts;
+    blasVerts.reserve(triCount * 3u);
+    simd::float3 localMin{std::numeric_limits<float>::max(),
+                          std::numeric_limits<float>::max(),
+                          std::numeric_limits<float>::max()};
+    simd::float3 localMax{-std::numeric_limits<float>::max(),
+                          -std::numeric_limits<float>::max(),
+                          -std::numeric_limits<float>::max()};
+
+    for (uint32_t t = 0; t < triCount; ++t) {
+        const uint32_t i0 = indices[t * 3u + 0u];
+        const uint32_t i1 = indices[t * 3u + 1u];
+        const uint32_t i2 = indices[t * 3u + 2u];
+        if (i0 >= mesh.vertexCount || i1 >= mesh.vertexCount || i2 >= mesh.vertexCount) {
+            // Invalid triangle - add degenerate
+            blasVerts.push_back(tinybvh::bvhvec4(0, 0, 0, 0));
+            blasVerts.push_back(tinybvh::bvhvec4(0, 0, 0, 0));
+            blasVerts.push_back(tinybvh::bvhvec4(0, 0, 0, 0));
+            continue;
+        }
+        const float* p0 = reinterpret_cast<const float*>(vbase + static_cast<size_t>(i0) * mesh.vertexStride);
+        const float* p1 = reinterpret_cast<const float*>(vbase + static_cast<size_t>(i1) * mesh.vertexStride);
+        const float* p2 = reinterpret_cast<const float*>(vbase + static_cast<size_t>(i2) * mesh.vertexStride);
+
+        // Keep in local/object space
+        simd::float3 v0{p0[0], p0[1], p0[2]};
+        simd::float3 v1{p1[0], p1[1], p1[2]};
+        simd::float3 v2{p2[0], p2[1], p2[2]};
+
+        blasVerts.push_back(tinybvh::bvhvec4(v0.x, v0.y, v0.z, 0.0f));
+        blasVerts.push_back(tinybvh::bvhvec4(v1.x, v1.y, v1.z, 0.0f));
+        blasVerts.push_back(tinybvh::bvhvec4(v2.x, v2.y, v2.z, 0.0f));
+
+        // Track local-space AABB
+        localMin = simd::min(localMin, simd::min(v0, simd::min(v1, v2)));
+        localMax = simd::max(localMax, simd::max(v0, simd::max(v1, v2)));
+    }
+
+    tinybvh::BVH blas;
+    out.build = buildSoftwareBlas(blas, blasVerts.data(), triCount, quality);
+    out.usedNodeCount = blas.usedNodes;
+    out.primIndexCount = blas.idxCount;
+    if (copyTree) {
+        out.nodes.assign(blas.bvhNode, blas.bvhNode + blas.usedNodes);
+        out.primIdx.assign(blas.primIdx, blas.primIdx + blas.idxCount);
+    }
+    out.localMin = localMin;
+    out.localMax = localMax;
+}
+
+// The trees one estimateBuildStats() built, kept for the next rebuild() of the same SoftwareBvhAccel
+// (setKeepEstimateTrees). That rebuild() takes them: it packs them if the build quality and the geometry are the same,
+// or drops them and builds again. So they never outlive the build that follows the estimate.
+struct EstimateSoftwareBlasTrees {
+    SoftwareBvhBuildQuality quality = SoftwareBvhBuildQuality::Standard;
+    std::vector<MeshGeometryKey> geometry;  // each tree's geometry, in build order (first instance of each geometry)
+    // The trees' vertex and index buffers, held so that no other buffer can take their addresses (the key) before
+    // the build.
+    std::vector<id<MTLBuffer>> buffers;
+    std::vector<BuiltSoftwareBlas> trees;
 };
 
 struct HardwareBuildPlan {
@@ -537,6 +667,16 @@ public:
     // always built at standard quality, so the build quality setting never slows or changes hardware loads.
     void setHardwareCompanion(bool companion) { m_hardwareCompanion = companion; }
 
+    // On for the scene's own software BVH (CreateSceneAccel): estimateBuildStats() keeps the trees it builds, and the
+    // rebuild() that follows packs them instead of building them again. Off (the default) for MetalRtAccel's software
+    // fallback, which may be built much later or never (#195), so its estimate holds no trees.
+    void setKeepEstimateTrees(bool keep) {
+        m_keepEstimateTrees = keep;
+        if (!keep) {
+            m_estimateTrees.reset();
+        }
+    }
+
     SoftwareBvhBuildQuality effectiveBuildQuality() const {
         return m_hardwareCompanion ? SoftwareBvhBuildQuality::Standard : SoftwareBvhBuildQualitySetting();
     }
@@ -547,6 +687,8 @@ public:
         m_buildStats = SceneAccelBuildStats{};
         outProvider.hardware = HardwareRtResources{};
         PopulateSoftwarePolicyStats(m_buildStats);
+        // This build takes the trees of the size estimate before it, if any: it packs them or drops them.
+        std::unique_ptr<EstimateSoftwareBlasTrees> estimateTrees = std::move(m_estimateTrees);
 
         if (!input.device) {
             outProvider.mode = PathTracerShaderTypes::IntersectionMode::SoftwareBVH;
@@ -560,8 +702,8 @@ public:
             struct Aabb { simd::float3 min; simd::float3 max; };
             const CFAbsoluteTime blasStart = CFAbsoluteTimeGetCurrent();
 
-            std::vector<PathTracerShaderTypes::BvhNode> packedBlasNodes;
-            std::vector<uint32_t> packedBlasPrimIndices;
+            LargeBlockVector<PathTracerShaderTypes::BvhNode> packedBlasNodes;
+            LargeBlockVector<uint32_t> packedBlasPrimIndices;
             std::vector<PathTracerShaderTypes::SoftwareInstanceInfo> instanceInfos;
             std::vector<Aabb> instanceAabbs;
             instanceInfos.reserve(input.meshCount);
@@ -590,84 +732,24 @@ public:
             uint32_t maxLeafDepth = 0u;
             double validationMs = 0.0;
             std::vector<std::string> validationFailures;
-            // One BLAS, built from the mesh's object-space vertices exactly as the serial loop below used to build it,
-            // returned as copies of tinybvh's nodes and primitive order so the loop can pack it in its original place.
-            struct BuiltBlas {
-                std::vector<tinybvh::BVH::BVHNode> nodes;
-                std::vector<uint32_t> primIdx;
-                uint32_t usedNodeCount = 0u;
-                simd::float3 localMin{};
-                simd::float3 localMax{};
-                SoftwareBlasBuild build;  // hq requests: measured leaf depth, and whether it fell back to standard
-            };
+            // With validation on, each kept tree the build packs is compared with a new build of its mesh.
+            uint32_t reuseChecked = 0u;
+            uint32_t reuseSameBytes = 0u;
+            uint32_t reuseSameTree = 0u;  // the same tree in another node order (TinyBVH's threaded build)
             // hq and hq_optimized: the build always measures each tree's leaf depth (BuildSoftwareBlasTree).
             const bool hqBuild = buildQuality != SoftwareBvhBuildQuality::Standard;
             uint32_t hqMaxLeafDepth = 0u;  // deepest leaf over the kept trees
             std::vector<std::string> depthFallbacks;  // BLAS rebuilt at standard because the hq tree was too deep
             std::vector<std::string> depthFailures;   // BLAS whose standard rebuild is still too deep
-            auto buildBlas = [buildQuality](const SceneAccelMeshInput& mesh, BuiltBlas& out) {
-                const uint32_t triCount = mesh.indexCount / 3u;
-                const uint8_t* vbase = reinterpret_cast<const uint8_t*>([mesh.vertexBuffer contents]);
-                const uint32_t* indices = reinterpret_cast<const uint32_t*>([mesh.indexBuffer contents]);
-                simd::float3 localMin{};
-                simd::float3 localMax{};
-                // Build per-mesh triangles in OBJECT SPACE for BLAS
-                // tinyBVH expects bvhvec4 format: 3 vertices per triangle, each as (x,y,z,w)
-                std::vector<tinybvh::bvhvec4> blasVerts;
-                blasVerts.reserve(triCount * 3);
-                localMin = simd::float3{std::numeric_limits<float>::max(),
-                                      std::numeric_limits<float>::max(),
-                                      std::numeric_limits<float>::max()};
-                localMax = simd::float3{-std::numeric_limits<float>::max(),
-                                      -std::numeric_limits<float>::max(),
-                                      -std::numeric_limits<float>::max()};
-
-                for (uint32_t t = 0; t < triCount; ++t) {
-                    uint32_t i0 = indices[t * 3u + 0u];
-                    uint32_t i1 = indices[t * 3u + 1u];
-                    uint32_t i2 = indices[t * 3u + 2u];
-                    if (i0 >= mesh.vertexCount || i1 >= mesh.vertexCount || i2 >= mesh.vertexCount) {
-                        // Invalid triangle - add degenerate
-                        blasVerts.push_back(tinybvh::bvhvec4(0,0,0,0));
-                        blasVerts.push_back(tinybvh::bvhvec4(0,0,0,0));
-                        blasVerts.push_back(tinybvh::bvhvec4(0,0,0,0));
-                        continue;
-                    }
-                    const float* p0 = reinterpret_cast<const float*>(vbase + static_cast<size_t>(i0) * mesh.vertexStride);
-                    const float* p1 = reinterpret_cast<const float*>(vbase + static_cast<size_t>(i1) * mesh.vertexStride);
-                    const float* p2 = reinterpret_cast<const float*>(vbase + static_cast<size_t>(i2) * mesh.vertexStride);
-
-                    // Keep in local/object space
-                    simd::float3 v0{p0[0], p0[1], p0[2]};
-                    simd::float3 v1{p1[0], p1[1], p1[2]};
-                    simd::float3 v2{p2[0], p2[1], p2[2]};
-
-                    blasVerts.push_back(tinybvh::bvhvec4(v0.x, v0.y, v0.z, 0.0f));
-                    blasVerts.push_back(tinybvh::bvhvec4(v1.x, v1.y, v1.z, 0.0f));
-                    blasVerts.push_back(tinybvh::bvhvec4(v2.x, v2.y, v2.z, 0.0f));
-
-                    // Track local-space AABB
-                    localMin = simd::min(localMin, simd::min(v0, simd::min(v1, v2)));
-                    localMax = simd::max(localMax, simd::max(v0, simd::max(v1, v2)));
-                }
-
-                // Build BLAS using tinyBVH
-                tinybvh::BVH blas;
-                out.build = buildSoftwareBlas(blas, blasVerts.data(), triCount, buildQuality);
-
-                // Convert tinyBVH nodes to our format and pack them
-                out.usedNodeCount = blas.usedNodes;
-                out.nodes.assign(blas.bvhNode, blas.bvhNode + blas.usedNodes);
-                out.primIdx.assign(blas.primIdx, blas.primIdx + blas.idxCount);
-                out.localMin = localMin;
-                out.localMax = localMax;
+            // One BLAS, built from the mesh's object-space vertices exactly as the serial loop below used to build it,
+            // returned as copies of tinybvh's nodes and primitive order so the loop can pack it in its original place.
+            auto buildBlas = [buildQuality](const SceneAccelMeshInput& mesh, BuiltSoftwareBlas& out) {
+                BuildSoftwareBlasForMesh(mesh, buildQuality, true, out);
             };
             // The BLAS of different geometries are built in parallel, in chunks of at most kParallelBlasBuilds BLAS and
             // kParallelBlasChunkTriangles triangles, or one larger mesh alone (which bounds the copies held before packing), in the order their first
             // instance appears; the loop below then packs each one where the serial build put it, so the packed arrays
             // are byte-for-byte the serial ones.
-            constexpr size_t kParallelBlasBuilds = 8u;
-            constexpr uint64_t kParallelBlasChunkTriangles = 3u * 1024u * 1024u;
             std::vector<uint32_t> blasJobs;  // first instance of each geometry, in instance order
             {
                 std::unordered_map<MeshGeometryKey, uint32_t, MeshGeometryKeyHasher> seen;
@@ -677,19 +759,48 @@ public:
                         ![mesh.vertexBuffer contents] || ![mesh.indexBuffer contents]) {
                         continue;
                     }
-                    const MeshGeometryKey key{
-                        .vertexBuffer = (__bridge const void*)mesh.vertexBuffer,
-                        .indexBuffer = (__bridge const void*)mesh.indexBuffer,
-                        .vertexStride = mesh.vertexStride,
-                        .vertexCount = mesh.vertexCount,
-                        .indexCount = mesh.indexCount,
-                    };
-                    if (seen.emplace(key, i).second) {
+                    if (seen.emplace(GeometryKeyOf(mesh), i).second) {
                         blasJobs.push_back(i);
                     }
                 }
             }
-            std::vector<BuiltBlas> chunkBlas;
+            // The size estimate just before this build built the same trees: the same builder at the same quality, one
+            // per geometry, in this order. If the quality and the geometry are still the same, pack those trees instead
+            // of building them again; otherwise drop them and build, and say why.
+            bool reuseEstimateTrees = false;
+            if (estimateTrees) {
+                const char* notReused = nullptr;
+                if (estimateTrees->quality != buildQuality) {
+                    notReused = "the build quality changed";
+                } else if (estimateTrees->geometry.size() != blasJobs.size()) {
+                    notReused = "the meshes changed";
+                } else {
+                    for (size_t j = 0; j < blasJobs.size(); ++j) {
+                        if (!(estimateTrees->geometry[j] == GeometryKeyOf(input.meshes[blasJobs[j]]))) {
+                            notReused = "the meshes changed";
+                            break;
+                        }
+                    }
+                }
+                if (notReused) {
+                    NSLog(@"[SoftwareBVH] the size estimate's %zu BLAS (build quality %s) are not reused: %s; "
+                          @"building them again",
+                          estimateTrees->trees.size(), SoftwareBvhBuildQualityName(estimateTrees->quality), notReused);
+                    estimateTrees.reset();
+                } else {
+                    reuseEstimateTrees = true;
+                    // The packed sizes are known, so the packed arrays are allocated once.
+                    uint64_t nodeTotal = 0u;
+                    uint64_t primIndexTotal = 0u;
+                    for (const BuiltSoftwareBlas& tree : estimateTrees->trees) {
+                        nodeTotal += tree.usedNodeCount;
+                        primIndexTotal += tree.primIndexCount;
+                    }
+                    packedBlasNodes.reserve(nodeTotal);
+                    packedBlasPrimIndices.reserve(primIndexTotal);
+                }
+            }
+            std::vector<BuiltSoftwareBlas> chunkBlas;
             size_t chunkBegin = 0u;
             size_t chunkEnd = 0u;
             size_t nextBlasJob = 0u;
@@ -707,7 +818,7 @@ public:
                 }
                 chunkBlas.clear();
                 chunkBlas.resize(chunkEnd - chunkBegin);
-                BuiltBlas* results = chunkBlas.data();
+                BuiltSoftwareBlas* results = chunkBlas.data();
                 const uint32_t* jobs = blasJobs.data() + chunkBegin;
                 const SceneAccelMeshInput* meshes = input.meshes;
                 const auto* build = &buildBlas;
@@ -736,13 +847,7 @@ public:
                     continue;
                 }
 
-                const MeshGeometryKey geometryKey{
-                    .vertexBuffer = (__bridge const void*)mesh.vertexBuffer,
-                    .indexBuffer = (__bridge const void*)mesh.indexBuffer,
-                    .vertexStride = mesh.vertexStride,
-                    .vertexCount = mesh.vertexCount,
-                    .indexCount = mesh.indexCount,
-                };
+                const MeshGeometryKey geometryKey = GeometryKeyOf(mesh);
                 uint32_t nodeBase = 0u;
                 uint32_t primBase = 0u;
                 uint32_t primIndexCount = 0u;
@@ -759,10 +864,15 @@ public:
                     localMax = shared->second.localMax;
                     ++sharedBlasInstanceCount;
                 } else {
-                    if (nextBlasJob >= chunkEnd) {
-                        buildChunkFrom(nextBlasJob);
+                    BuiltSoftwareBlas built;
+                    if (reuseEstimateTrees) {
+                        built = std::move(estimateTrees->trees[nextBlasJob]);  // freed once packed
+                    } else {
+                        if (nextBlasJob >= chunkEnd) {
+                            buildChunkFrom(nextBlasJob);
+                        }
+                        built = std::move(chunkBlas[nextBlasJob - chunkBegin]);
                     }
-                    BuiltBlas built = std::move(chunkBlas[nextBlasJob - chunkBegin]);
                     ++nextBlasJob;
                     localMin = built.localMin;
                     localMax = built.localMax;
@@ -813,6 +923,48 @@ public:
                                   @"indices, %u nodes): %s",
                                   i, triCount, primIndexCount, usedNodeCount, check.error.c_str());
                             validationFailures.push_back("mesh " + std::to_string(i) + " " + check.error);
+                        }
+                        if (reuseEstimateTrees) {
+                            // The kept tree must be the tree a new build of this mesh gives. Node 1 is unused and
+                            // not compared. Above TinyBVH's threaded-build threshold, standard and hq builds can
+                            // store the same tree in another node order, so a byte difference is checked again
+                            // as a tree (SameSoftwareBlasShape).
+                            BuiltSoftwareBlas fresh;
+                            buildBlas(mesh, fresh);
+                            ++reuseChecked;
+                            const bool sameBounds = simd::all(fresh.localMin == built.localMin) &&
+                                                    simd::all(fresh.localMax == built.localMax);
+                            const size_t nodeBytes = sizeof(tinybvh::BVH::BVHNode);
+                            const bool sameBytes =
+                                sameBounds && fresh.nodes.size() == built.nodes.size() &&
+                                fresh.primIdx.size() == built.primIdx.size() && !built.nodes.empty() &&
+                                std::memcmp(fresh.nodes.data(), built.nodes.data(), nodeBytes) == 0 &&
+                                (built.nodes.size() <= 2u ||
+                                 std::memcmp(fresh.nodes.data() + 2, built.nodes.data() + 2,
+                                             nodeBytes * (built.nodes.size() - 2u)) == 0) &&
+                                std::memcmp(fresh.primIdx.data(), built.primIdx.data(),
+                                            sizeof(uint32_t) * built.primIdx.size()) == 0;
+                            const bool sameTree =
+                                sameBytes ||
+                                (sameBounds && fresh.build.depthFallback == built.build.depthFallback &&
+                                 SameSoftwareBlasShape(
+                                     built.nodes.data(), static_cast<uint32_t>(built.nodes.size()),
+                                     built.primIdx.data(), static_cast<uint32_t>(built.primIdx.size()),
+                                     fresh.nodes.data(), static_cast<uint32_t>(fresh.nodes.size()),
+                                     fresh.primIdx.data(), static_cast<uint32_t>(fresh.primIdx.size())));
+                            if (sameBytes) {
+                                ++reuseSameBytes;
+                            } else if (sameTree) {
+                                ++reuseSameTree;
+                            } else {
+                                NSLog(@"[SoftwareBVH] ERROR: mesh %u (%u triangles): the size estimate's kept tree "
+                                      @"is not the tree a new build gives (nodes %zu vs %zu, primitive indices %zu "
+                                      @"vs %zu)",
+                                      i, triCount, built.nodes.size(), fresh.nodes.size(), built.primIdx.size(),
+                                      fresh.primIdx.size());
+                                validationFailures.push_back("mesh " + std::to_string(i) +
+                                                             " kept tree differs from a new build");
+                            }
                         }
                         validationMs += (CFAbsoluteTimeGetCurrent() - validationStart) * 1000.0;
                     }
@@ -865,7 +1017,7 @@ public:
             NSLog(@"[SoftwareBVH] TinyBVH %d.%d.%d, %s builder, build quality %s%s", TINY_BVH_VERSION_MAJOR,
                   TINY_BVH_VERSION_MINOR, TINY_BVH_VERSION_SUB, SoftwareBlasBuilderName(buildQuality),
                   SoftwareBvhBuildQualityName(buildQuality),
-                  (m_hardwareCompanion && requestedQuality != buildQuality)
+                  (m_hardwareCompanion && requestedQuality != buildQuality && SoftwareBvhBuildQualityRequested())
                       ? " (debug BVH next to hardware tracing: the requested quality applies to software tracing only)"
                       : "");
             {
@@ -895,6 +1047,13 @@ public:
                           static_cast<unsigned long long>(report.primIndexCount),
                           static_cast<unsigned long long>(report.triangleCount), report.validation.c_str(),
                           report.maxLeafDepth, kSoftwareBvhTraversalStackSize, validationMs);
+                    if (reuseEstimateTrees) {
+                        NSLog(@"[SoftwareBVH] validation: %u kept BLAS from the size estimate against a new build: "
+                              @"%u the same bytes, %u the same tree in another node order (TinyBVH's threaded build), "
+                              @"%u different",
+                              reuseChecked, reuseSameBytes, reuseSameTree,
+                              reuseChecked - reuseSameBytes - reuseSameTree);
+                    }
                 } else {
                     NSLog(@"[SoftwareBVH] packed %u BLAS: nodes=%llu primitiveIndices=%llu triangles=%llu "
                           @"validation=off",
@@ -918,8 +1077,9 @@ public:
                 std::abort();
             }
             NSLog(@"[SoftwareBVH] %zu BLAS built for %u mesh instances; %u instances share the BLAS of an earlier "
-                  @"instance with the same vertex and index buffers (%.1f ms)",
-                  sharedBlasByGeometry.size(), input.meshCount, sharedBlasInstanceCount, m_buildStats.blasBuildMs);
+                  @"instance with the same vertex and index buffers (%.1f ms%s)",
+                  sharedBlasByGeometry.size(), input.meshCount, sharedBlasInstanceCount, m_buildStats.blasBuildMs,
+                  reuseEstimateTrees ? "; the trees are the size estimate's, packed without building them again" : "");
 
             // Build TLAS over instance AABBs
             const CFAbsoluteTime tlasStart = CFAbsoluteTimeGetCurrent();
@@ -1029,7 +1189,8 @@ public:
             m_primitiveCount = instancePrimitiveCount;
             m_buildStats.primitiveCount = m_primitiveCount;
             m_buildStats.instanceCount = static_cast<uint32_t>(instanceInfos.size());
-            m_buildStats.blasCount = static_cast<uint32_t>(instanceInfos.size());
+            // Unique BLAS, as the hardware build counts them (instances that share geometry share one BLAS).
+            m_buildStats.blasCount = uniqueBlasPacked;
             m_buildStats.blasMemoryBytes =
                 static_cast<uint64_t>(packedBlasNodes.size()) * sizeof(PathTracerShaderTypes::BvhNode) +
                 static_cast<uint64_t>(packedBlasPrimIndices.size()) * sizeof(uint32_t);
@@ -1088,12 +1249,11 @@ public:
     SceneAccelBuildStats estimateBuildStats(const SceneAccelBuildInput& input) override {
         SceneAccelBuildStats stats{};
         PopulateSoftwarePolicyStats(stats);
+        m_estimateTrees.reset();  // an earlier estimate's trees go before this one builds its own
 
         if (input.meshes && input.meshCount > 0) {
             struct Aabb { simd::float3 min; simd::float3 max; };
 
-            std::vector<PathTracerShaderTypes::BvhNode> packedBlasNodes;
-            std::vector<uint32_t> packedBlasPrimIndices;
             std::vector<PathTracerShaderTypes::SoftwareInstanceInfo> instanceInfos;
             std::vector<Aabb> instanceAabbs;
             instanceInfos.reserve(input.meshCount);
@@ -1102,6 +1262,60 @@ public:
             uint32_t triangleBaseOffset = 0;
             uint64_t estimatedInstanceTriangles = 0u;
             const SoftwareBvhBuildQuality estimateQuality = effectiveBuildQuality();  // the tree rebuild() will build
+            // The estimate builds the trees before rebuild() runs; rebuild()'s "BLAS built" time does not include
+            // that, so it is logged here. As in rebuild(), instances of one geometry share one tree, and different
+            // geometries build in parallel, with the same builder and depth fallback (BuildSoftwareBlasForMesh). So
+            // the estimate counts the nodes and primitive indices rebuild() packs. With setKeepEstimateTrees, the
+            // trees are kept and the next rebuild() packs them instead of building them again; otherwise only each
+            // tree's sizes and local bounds are kept.
+            const bool keepTrees = m_keepEstimateTrees;
+            const CFAbsoluteTime estimateStart = CFAbsoluteTimeGetCurrent();
+            auto estimateBlas = [estimateQuality, keepTrees](const SceneAccelMeshInput& mesh, BuiltSoftwareBlas& out) {
+                BuildSoftwareBlasForMesh(mesh, estimateQuality, keepTrees, out);
+            };
+            // First instance of each geometry, in instance order (rebuild()'s blasJobs), and each geometry's tree.
+            std::vector<uint32_t> blasJobs;
+            std::unordered_map<MeshGeometryKey, size_t, MeshGeometryKeyHasher> treeByGeometry;
+            for (uint32_t i = 0; i < input.meshCount; ++i) {
+                const SceneAccelMeshInput& mesh = input.meshes[i];
+                if (!mesh.vertexBuffer || !mesh.indexBuffer || mesh.indexCount / 3u == 0u ||
+                    ![mesh.vertexBuffer contents] || ![mesh.indexBuffer contents]) {
+                    continue;
+                }
+                if (treeByGeometry.emplace(GeometryKeyOf(mesh), blasJobs.size()).second) {
+                    blasJobs.push_back(i);
+                }
+            }
+            std::vector<BuiltSoftwareBlas> estimatedTrees(blasJobs.size());
+            for (size_t chunkBegin = 0u; chunkBegin < blasJobs.size();) {
+                size_t chunkEnd = chunkBegin;
+                uint64_t triangles = 0u;
+                while (chunkEnd < blasJobs.size() && chunkEnd - chunkBegin < kParallelBlasBuilds) {
+                    const uint64_t next = input.meshes[blasJobs[chunkEnd]].indexCount / 3u;
+                    if (chunkEnd > chunkBegin && triangles + next > kParallelBlasChunkTriangles) {
+                        break;
+                    }
+                    triangles += next;
+                    ++chunkEnd;
+                }
+                BuiltSoftwareBlas* results = estimatedTrees.data() + chunkBegin;
+                const uint32_t* jobs = blasJobs.data() + chunkBegin;
+                const SceneAccelMeshInput* meshes = input.meshes;
+                const auto* build = &estimateBlas;
+                dispatch_apply(chunkEnd - chunkBegin, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k) {
+                    @autoreleasepool {
+                        (*build)(meshes[jobs[k]], results[k]);
+                    }
+                });
+                chunkBegin = chunkEnd;
+            }
+            const uint32_t estimateTreeCount = static_cast<uint32_t>(estimatedTrees.size());
+            uint64_t packedBlasNodeCount = 0u;
+            uint64_t packedBlasPrimIndexCount = 0u;
+            for (const BuiltSoftwareBlas& tree : estimatedTrees) {
+                packedBlasNodeCount += tree.usedNodeCount;
+                packedBlasPrimIndexCount += tree.primIndexCount;
+            }
             for (uint32_t i = 0; i < input.meshCount; ++i) {
                 const SceneAccelMeshInput& mesh = input.meshes[i];
                 const uint32_t triCount = mesh.indexCount / 3u;
@@ -1110,67 +1324,16 @@ public:
                     instanceAabbs.push_back({{0, 0, 0}, {0, 0, 0}});
                     continue;
                 }
-
-                const uint8_t* vbase = reinterpret_cast<const uint8_t*>([mesh.vertexBuffer contents]);
-                const uint32_t* indices = reinterpret_cast<const uint32_t*>([mesh.indexBuffer contents]);
-                if (!vbase || !indices) {
+                if (![mesh.vertexBuffer contents] || ![mesh.indexBuffer contents]) {
                     instanceInfos.push_back({});
                     instanceAabbs.push_back({{0, 0, 0}, {0, 0, 0}});
                     triangleBaseOffset += triCount;
                     continue;
                 }
-
-                std::vector<tinybvh::bvhvec4> blasVerts;
-                blasVerts.reserve(triCount * 3u);
-                simd::float3 localMin{std::numeric_limits<float>::max(),
-                                      std::numeric_limits<float>::max(),
-                                      std::numeric_limits<float>::max()};
-                simd::float3 localMax{-std::numeric_limits<float>::max(),
-                                      -std::numeric_limits<float>::max(),
-                                      -std::numeric_limits<float>::max()};
-
-                for (uint32_t t = 0; t < triCount; ++t) {
-                    const uint32_t i0 = indices[t * 3u + 0u];
-                    const uint32_t i1 = indices[t * 3u + 1u];
-                    const uint32_t i2 = indices[t * 3u + 2u];
-                    if (i0 >= mesh.vertexCount || i1 >= mesh.vertexCount || i2 >= mesh.vertexCount) {
-                        blasVerts.push_back(tinybvh::bvhvec4(0, 0, 0, 0));
-                        blasVerts.push_back(tinybvh::bvhvec4(0, 0, 0, 0));
-                        blasVerts.push_back(tinybvh::bvhvec4(0, 0, 0, 0));
-                        continue;
-                    }
-                    const float* p0 = reinterpret_cast<const float*>(vbase + static_cast<size_t>(i0) * mesh.vertexStride);
-                    const float* p1 = reinterpret_cast<const float*>(vbase + static_cast<size_t>(i1) * mesh.vertexStride);
-                    const float* p2 = reinterpret_cast<const float*>(vbase + static_cast<size_t>(i2) * mesh.vertexStride);
-
-                    simd::float3 v0{p0[0], p0[1], p0[2]};
-                    simd::float3 v1{p1[0], p1[1], p1[2]};
-                    simd::float3 v2{p2[0], p2[1], p2[2]};
-
-                    blasVerts.push_back(tinybvh::bvhvec4(v0.x, v0.y, v0.z, 0.0f));
-                    blasVerts.push_back(tinybvh::bvhvec4(v1.x, v1.y, v1.z, 0.0f));
-                    blasVerts.push_back(tinybvh::bvhvec4(v2.x, v2.y, v2.z, 0.0f));
-
-                    localMin = simd::min(localMin, simd::min(v0, simd::min(v1, v2)));
-                    localMax = simd::max(localMax, simd::max(v0, simd::max(v1, v2)));
-                }
-
-                tinybvh::BVH blas;
-                // Same builder and depth fallback as rebuild(), so the index counts match the tree it packs.
-                (void)buildSoftwareBlas(blas, blasVerts.data(), triCount, estimateQuality);
-
-                const uint32_t usedNodeCount = blas.usedNodes;
-                for (uint32_t n = 0; n < usedNodeCount; ++n) {
-                    const tinybvh::BVH::BVHNode& srcNode = blas.bvhNode[n];
-                    PathTracerShaderTypes::BvhNode dstNode{};
-                    dstNode.boundsMin = simd_make_float4(srcNode.aabbMin.x, srcNode.aabbMin.y, srcNode.aabbMin.z, 0.0f);
-                    dstNode.boundsMax = simd_make_float4(srcNode.aabbMax.x, srcNode.aabbMax.y, srcNode.aabbMax.z, 0.0f);
-                    packedBlasNodes.push_back(dstNode);
-                }
-                // All idxCount primitive indices, as the real build packs them (more than triCount with spatial splits).
-                packedBlasPrimIndices.insert(packedBlasPrimIndices.end(), blas.primIdx, blas.primIdx + blas.idxCount);
+                const BuiltSoftwareBlas& tree = estimatedTrees[treeByGeometry.at(GeometryKeyOf(mesh))];
+                const simd::float3 localMin = tree.localMin;
+                const simd::float3 localMax = tree.localMax;
                 estimatedInstanceTriangles += triCount;
-
                 simd::float4 corners[8] = {
                     simd_make_float4(localMin.x, localMin.y, localMin.z, 1.0f),
                     simd_make_float4(localMax.x, localMin.y, localMin.z, 1.0f),
@@ -1276,15 +1439,52 @@ public:
             // Triangles over all instances, as the real build reports; the packed index count is in blasMemoryBytes.
             stats.primitiveCount = static_cast<uint32_t>(estimatedInstanceTriangles);
             stats.instanceCount = static_cast<uint32_t>(instanceInfos.size());
-            stats.blasCount = static_cast<uint32_t>(instanceInfos.size());
-            stats.blasMemoryBytes =
-                static_cast<uint64_t>(packedBlasNodes.size()) * sizeof(PathTracerShaderTypes::BvhNode) +
-                static_cast<uint64_t>(packedBlasPrimIndices.size()) * sizeof(uint32_t);
+            stats.blasCount = estimateTreeCount;  // unique BLAS, as rebuild() and the hardware estimate count them
+            stats.blasMemoryBytes = packedBlasNodeCount * sizeof(PathTracerShaderTypes::BvhNode) +
+                                    packedBlasPrimIndexCount * sizeof(uint32_t);
             stats.tlasMemoryBytes =
                 static_cast<uint64_t>(tlasNodes.size()) * sizeof(PathTracerShaderTypes::BvhNode) +
                 static_cast<uint64_t>(tlasPrimIdx.size()) * sizeof(uint32_t) +
                 static_cast<uint64_t>(instanceInfos.size()) * sizeof(PathTracerShaderTypes::SoftwareInstanceInfo);
             stats.fallbackReason = "Software BVH path active";
+            if (keepTrees) {
+                auto kept = std::make_unique<EstimateSoftwareBlasTrees>();
+                kept->quality = estimateQuality;
+                kept->geometry.reserve(blasJobs.size());
+                kept->buffers.reserve(blasJobs.size() * 2u);
+                for (const uint32_t job : blasJobs) {
+                    const SceneAccelMeshInput& mesh = input.meshes[job];
+                    kept->geometry.push_back(GeometryKeyOf(mesh));
+                    kept->buffers.push_back(mesh.vertexBuffer);
+                    kept->buffers.push_back(mesh.indexBuffer);
+                }
+                kept->trees = std::move(estimatedTrees);
+                m_estimateTrees = std::move(kept);
+            }
+            // The kept trees stay in the footprint until the build packs them. Each node and primitive index copy is
+            // a mapping of its own (MappedBlockAlloc), at least one page, so many small meshes cost more than their
+            // tree data.
+            NSString* keptNote = @"";
+            if (keepTrees) {
+                uint64_t keptDataBytes = 0u;
+                uint64_t keptMappedBytes = 0u;
+                size_t keptBlocks = 0u;
+                for (const BuiltSoftwareBlas& tree : m_estimateTrees->trees) {
+                    keptDataBytes += tree.nodes.size() * sizeof(tinybvh::BVH::BVHNode) +
+                                     tree.primIdx.size() * sizeof(uint32_t);
+                    keptMappedBytes += MappedBlockVectorBytes(tree.nodes) + MappedBlockVectorBytes(tree.primIdx);
+                    keptBlocks += (tree.nodes.capacity() > 0u ? 1u : 0u) + (tree.primIdx.capacity() > 0u ? 1u : 0u);
+                }
+                keptNote = [NSString stringWithFormat:@"; the BLAS are kept for the build, which packs them without "
+                                                      @"building them again: %.1f MiB of tree data in %zu mapped "
+                                                      @"blocks of %.1f MiB (whole pages)",
+                                                      static_cast<double>(keptDataBytes) / 1048576.0, keptBlocks,
+                                                      static_cast<double>(keptMappedBytes) / 1048576.0];
+            }
+            NSLog(@"[SoftwareBVH] size estimate before the build: built %u BLAS (one per geometry, build quality %s) "
+                  @"and the TLAS in %.1f ms, not counted in the build's BLAS time%@",
+                  estimateTreeCount, SoftwareBvhBuildQualityName(estimateQuality),
+                  (CFAbsoluteTimeGetCurrent() - estimateStart) * 1000.0, keptNote);
             return stats;
         }
 
@@ -1335,6 +1535,7 @@ public:
         m_buildStats = SceneAccelBuildStats{};
         m_incrementalInput = SceneAccelBuildInput{};
         m_incrementalActive = false;
+        m_estimateTrees.reset();
     }
 
     PathTracerShaderTypes::IntersectionMode mode() const override {
@@ -1352,6 +1553,8 @@ public:
 private:
     std::unique_ptr<BvhBuilder> m_bvhBuilder;
     bool m_hardwareCompanion = false;
+    bool m_keepEstimateTrees = false;
+    std::unique_ptr<EstimateSoftwareBlasTrees> m_estimateTrees;  // the last estimate's trees, until the next rebuild()
     uint32_t m_primitiveCount = 0;
     SceneAccelBuildStats m_buildStats{};
     SceneAccelBuildInput m_incrementalInput{};
@@ -2560,7 +2763,9 @@ std::unique_ptr<SceneAccel> CreateSceneAccel(const SceneAccelConfig& config) {
     if (config.hardwareRaytracingSupported && config.commandQueue) {
         return std::make_unique<MetalRtAccel>(config);
     }
-    return std::make_unique<SoftwareBvhAccel>();
+    auto softwareAccel = std::make_unique<SoftwareBvhAccel>();
+    softwareAccel->setKeepEstimateTrees(true);
+    return softwareAccel;
 }
 
 }  // namespace PathTracer

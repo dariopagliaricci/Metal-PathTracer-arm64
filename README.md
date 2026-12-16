@@ -9,12 +9,13 @@ for parity checks. The renderer has deterministic headless output and a
 static-scene import pipeline. Its research lighting systems are off by default;
 each one is enabled through its own CLI flag.
 
-The current release is `v4.2.0`. Development happens in a private line, and each
+The current release is `v4.3.0`. Development happens in a private line, and each
 release is imported into this repository as a single snapshot commit. What
 changed since `v3.0.0` is in [CHANGELOG.md](CHANGELOG.md),
 [release_notes/v4.0.0.md](release_notes/v4.0.0.md),
-[release_notes/v4.1.0.md](release_notes/v4.1.0.md) and
-[release_notes/v4.2.0.md](release_notes/v4.2.0.md).
+[release_notes/v4.1.0.md](release_notes/v4.1.0.md),
+[release_notes/v4.2.0.md](release_notes/v4.2.0.md) and
+[release_notes/v4.3.0.md](release_notes/v4.3.0.md).
 
 ## Current Status
 
@@ -180,14 +181,14 @@ Metal's output. These two images are Embree renders at 256 samples per pixel.
 - Runtime KTX2 texture loading for converted importer output.
 - Canonical scenes for Bistro, Sponza, San Miguel, Living Room, Bitterli,
   LuxCore balls, automotive assets, glTF sample assets, and synthetic fixtures.
-- Texture clamp and texture-budget controls for large-scene bring-up.
+- Texture-budget controls for large-scene bring-up.
 
 ### Research Lighting Stack
 
 - Direct light modes: `legacy`, `baseline_emissive`, `ris`, `ris_spatial`,
   `ris_temporal`, `ris_world`, `ris_regir`, `restir_di`, and
   `restir_di_regir_hybrid`.
-- ReSTIR DI explicit pass graph path for headless and opt-in GUI profiling.
+- ReSTIR DI explicit stage on the wavefront for headless and opt-in GUI profiling. The hybrid on the megakernel always runs its integrated stage inside the megakernel.
 - ReSTIR GI diffuse reuse (Prototype).
 - ReSTIR PT reservoir capture and path reuse (Prototype).
 - ReGIR/world-space candidate reuse.
@@ -376,7 +377,7 @@ Useful interactive runtime environment flags:
 | Variable | Values | Purpose |
 | --- | --- | --- |
 | `PT_HWRT_BUILD_POLICY` | `fast_build`, `fast_trace`, `compact_memory`, `dynamic_update` | Overrides the Metal hardware acceleration-structure build policy. Use `compact_memory` for large static scenes when memory footprint matters. |
-| `PT_ENABLE_INTERACTIVE_EXPLICIT_RESTIR_DI` | `1` / `0` | Requests the explicit ReSTIR DI pass graph in the interactive GUI. Plain `restir_di` and `restir_di_regir_hybrid` use the explicit path when this is set; otherwise the GUI keeps the fused/default path. This is orthogonal to `PT_HWRT_BUILD_POLICY`: one selects the ReSTIR DI pass graph, the other selects acceleration-structure build policy. Use this for profiling, debugging, or validating the explicit pass graph rather than as the default large-scene launch. |
+| `PT_ENABLE_INTERACTIVE_EXPLICIT_RESTIR_DI` | `1` / `0` | Requests the wavefront's explicit ReSTIR DI stage in the interactive GUI. When it is set, `restir_di` and `restir_di_regir_hybrid` on the wavefront use the explicit stage; otherwise the GUI keeps the fused/default path. `restir_di_regir_hybrid` on the megakernel always runs its integrated stage inside the megakernel: there the knob changes no dispatch and no pixel. It changes the route label (`explicit_megakernel_integrated` instead of `fused_default`) and the `explicitDIRequested` telemetry field, and, in the window, whether a switch to a scene with at least 256 MiB of incoming assets first releases the active scene (exclusive load). `restir_di` on the megakernel has no explicit stage: with the knob set it is refused, logs once and keeps the fused path. This is orthogonal to `PT_HWRT_BUILD_POLICY`: one selects the ReSTIR DI stage, the other selects acceleration-structure build policy. Use this for profiling, debugging, or validating the explicit stage rather than as the default large-scene launch. |
 | `PT_SCENE_LOAD_DIAGNOSTICS` | `1` / `0` | Prints scene-loading, asset-resolution, and staged-load diagnostics. |
 | `PT_SCENE_LOAD_DIAGNOSTICS_VERBOSE` | `1` / `0` | Adds verbose scene-load diagnostics; requires `PT_SCENE_LOAD_DIAGNOSTICS=1`. |
 | `PT_INTERACTIVE_STATS` | `1` / `0` | Enables interactive GUI terminal telemetry and writes a per-scene JSON session summary on shutdown. |
@@ -423,8 +424,8 @@ PT_ENABLE_INTERACTIVE_EXPLICIT_RESTIR_DI=1 \
 ```
 
 The GUI accepts `--scene`, but direct-light mode is selected in the UI. Use the
-explicit launch above only when profiling or validating the explicit `restir_di`
-or `restir_di_regir_hybrid` graph; omit `PT_ENABLE_INTERACTIVE_EXPLICIT_RESTIR_DI`
+explicit launch above only when profiling or validating the wavefront's explicit
+`restir_di` or `restir_di_regir_hybrid` stage; omit `PT_ENABLE_INTERACTIVE_EXPLICIT_RESTIR_DI`
 for the normal fused/default interactive path. When `restir_di_regir_hybrid` is
 selected in explicit mode, the ReSTIR overlay and PBR metrics report
 `restir_di_regir_candidate_count`, `restir_di_regir_accepted_count`, and
@@ -607,8 +608,8 @@ Important headless flag groups:
   `--spectralMode`, `--spectralWavelengthsPerPath`, plus their related tuning
   flags.
 - Large scenes: `--stats`, `--budget-policy=strict|warn|ignore`,
-  `--pilot-mode=geo_only|albedo_only|full_clamped`, `--texture-max-dim`,
-  `--max-texture-bytes`.
+  `--pilot-mode=geo_only|albedo_only|full_clamped`, `--max-texture-bytes`.
+  `--texture-max-dim` was removed in December 2026: it now exits with an error.
 - Output quality: `--tonemap`, `--exposure`, `--firefly-clamp-mode`,
   `--firefly-clamp-value`, `--denoise`, OIDN guide flags, `--svgfDenoise`,
   `--svgf-denoise-direct`, `--svgf-denoise-indirect`,

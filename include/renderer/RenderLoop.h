@@ -12,6 +12,7 @@
 #include "renderer/TransportMemoryRegistry.h"
 #include "RenderSettings.h"
 #include <array>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,7 @@ struct MlReconstructionTinyModel {
 
 /// Result from encoding a frame
 struct FrameResult {
+    std::string wavefrontBudgetError;
     double gpuTimeMs = 0.0;
     double avgNodesVisited = 0.0;
     double avgLeafPrimTests = 0.0;
@@ -46,13 +48,6 @@ struct FrameResult {
     double bothChildrenVisitedPct = 0.0;
     uint32_t samplesDispatched = 0;
     uint32_t totalComputeDispatchCount = 0;
-    uint32_t restirDiInitializeDispatchCount = 0;
-    uint32_t restirDiInitialCandidateDispatchCount = 0;
-    uint32_t restirDiTemporalReuseDispatchCount = 0;
-    uint32_t restirDiSpatialReuseDispatchCount = 0;
-    uint32_t restirDiVisibilityDispatchCount = 0;
-    uint32_t restirDiApplyLightingDispatchCount = 0;
-    uint32_t restirDiDebugAovDispatchCount = 0;
     uint32_t integrationDispatchCount = 0;
     uint32_t presentationDispatchCount = 0;
     uint32_t wavefrontResetDispatchCount = 0;
@@ -87,6 +82,14 @@ public:
     /// @return true if initialization succeeded
     bool initialize(const MetalContext& context, DenoiserContext* denoiser = nullptr);
     
+    /// The integrate variant a megakernel frame with these settings dispatches (0 software, 1 hardware, 2 hardware
+    /// with default features; Pipelines::integrateVariantPending), chosen as encodeIntegration chooses it, without
+    /// building a pipeline.
+    int megakernelIntegrateVariant(const Pipelines& pipelines,
+                                   const SceneResources& scene,
+                                   const Accumulation& accumulation,
+                                   const RenderSettings& settings) const;
+
     /// Encode a complete frame
     /// @return Frame statistics
     FrameResult encodeFrame(MTLCommandBufferHandle commandBuffer,
@@ -125,16 +128,6 @@ public:
     uint64_t wavefrontQueueBytesIndirectArgs() const { return m_wavefront.indirectDispatchArgsBytes; }
     uint64_t wavefrontQueueBytesTotal() const { return m_wavefront.totalBytes; }
     uint64_t wavefrontBudgetBytes() const { return m_wavefront.budgetBytes; }
-    uint64_t restirDiResourceBytesTotal() const {
-        return m_restirState.restirDiReservoirBytes * 4u +
-               m_restirState.restirDiVisibilityBytes +
-               m_restirState.restirDiNeighborPatternBytes +
-               m_restirState.restirDiDebugBytes;
-    }
-    uint64_t restirDiReservoirBytesEach() const { return m_restirState.restirDiReservoirBytes; }
-    uint64_t restirDiVisibilityBytes() const { return m_restirState.restirDiVisibilityBytes; }
-    uint64_t restirDiDebugBytes() const { return m_restirState.restirDiDebugBytes; }
-    bool restirDiHardwareTraceActive() const { return m_restirDiHardwareTraceActiveThisFrame; }
     const std::string& restirDiPathStatus() const { return m_restirDiPathStatus; }
     bool mlBackendActive() const { return m_mlState.activeThisFrame; }
     bool mlBackendNativeAccelerationAvailable() const { return m_mlState.modelValid; }
@@ -242,28 +235,16 @@ private:
         MTLBufferHandle pathGuiding = nullptr;
         MTLBufferHandle restirPt = nullptr;
         MTLBufferHandle radianceCache = nullptr;
-        MTLBufferHandle restirDiCurrent = nullptr;
-        MTLBufferHandle restirDiPrevious = nullptr;
-        MTLBufferHandle restirDiTemporal = nullptr;
-        MTLBufferHandle restirDiSpatial = nullptr;
-        MTLBufferHandle restirDiVisibility = nullptr;
-        MTLBufferHandle restirDiNeighborPattern = nullptr;
-        MTLBufferHandle restirDiDebug = nullptr;
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t capacity = 0;
         uint64_t pathGuidingBytes = 0;
         uint64_t restirPtBytes = 0;
         uint64_t radianceCacheBytes = 0;
-        uint64_t restirDiReservoirBytes = 0;
-        uint64_t restirDiVisibilityBytes = 0;
-        uint64_t restirDiNeighborPatternBytes = 0;
-        uint64_t restirDiDebugBytes = 0;
         uint64_t causticTransportBytes = 0;
         uint32_t causticMaxVertices = 0;
         bool pathGuidingPrivateStorage = false;
         bool restirPtPrivateStorage = false;
-        bool restirDiPrivateStorage = false;
         bool radianceCachePrivateStorage = false;
         bool causticTransportActive = false;
         bool pendingGpuClear = false;
@@ -313,12 +294,37 @@ private:
 
     struct GpuTimingState {
         bool supported = false;
+        bool loggedOff = false;  // the "buckets are off" line is printed once per renderer
+        bool loggedUnsupported = false;      // --gpuTiming=1 on a device without timestamps: logged once
+        bool loggedResolveFailure = false;   // a failed resolveCounterRange: logged once
         bool active = false;
         uint64_t timestampFrequency = 0;
-        uint32_t sampleCapacity = 0;
-        uint32_t nextSample = 0;
+        // Metal takes a counter sample buffer of 8 to 32,768 bytes ("Invalid sample buffer length: 99152 B.
+        // Expected range: 8 -> 32768"), so one buffer holds 4,096 timestamps; a frame that needs more uses several.
+        // An encoder takes the pair (2k, 2k + 1), so its two samples always lie in one buffer.
+        static constexpr uint32_t kSamplesPerBuffer = 4096u;
+        uint32_t sampleCapacity = 0;  // samples over all buffers
+        uint32_t nextSample = 0;      // index over all buffers: buffer nextSample / kSamplesPerBuffer
+        uint32_t samplesWanted = 0;  // samples this frame's encoders asked for, including those that did not fit
+        // Samples the last timed frame wanted; the next allocation takes at least this, so it grows after a short
+        // frame and shrinks when the need drops. Written by the command buffer's completion handler, read when the
+        // next frame is encoded. Timing is headless-only: `supported` needs context.headless(), and only the
+        // headless parser sets gpuTimingEnabled, so the window never times an encoder. Headless orders the handler
+        // before the next encode with waitUntilCompleted (src/MetalRenderer.mm, after each frame's commit). The
+        // atomic is only a guard.
+        std::atomic<uint32_t> capacityHint{0u};
+        uint32_t lastRequestedSamples = 0;  // the last allocation request, so a failed one is logged once
+        // Takes two timestamp samples for one encoder. False when the buffers are full; the shortfall is counted.
+        bool takeSamples() {
+            if (!active) return false;
+            samplesWanted += 2u;
+            return nextSample + 2u <= sampleCapacity;
+        }
+        MTLCounterSampleBufferHandle bufferForSample(uint32_t sample) const {
+            return sampleBuffers[sample / kSamplesPerBuffer];
+        }
         MTLCounterSetHandle timestampCounterSet = nullptr;
-        MTLCounterSampleBufferHandle sampleBuffer = nullptr;
+        std::vector<MTLCounterSampleBufferHandle> sampleBuffers;
         std::vector<GpuTimingSampleRange> ranges;
         double lastIntersectMs = 0.0;
         double lastShadeMs = 0.0;
@@ -371,6 +377,10 @@ private:
     std::string m_lastWavefrontShadeLiveGates;
     // The gates on at the last general-pipeline dispatch (UniformBuilder::liveFeatureGates), for its log line.
     std::string m_lastLiveGates;
+    // The megakernel's sample loop at the last integrate dispatch ("on", or "off (" and the reason), for its log line.
+    std::string m_lastSampleLoopState;
+    // Megakernel integrate dispatches encoded this frame: one with the sample loop on, one per sample with it off.
+    uint32_t m_integrateDispatchesThisFrame = 0;
     // Whether the path_space caustics note has been logged since causticTransportMode was last set to it.
     bool m_loggedPathSpaceCausticsInert = false;
     bool m_preserveSvgfHistoryForNextClear = false;
@@ -379,12 +389,12 @@ private:
     // The last frame ran a ReSTIR DI mode as baseline_emissive because homogeneous volumes are on.
     bool m_restirDiDemotedByVolume = false;
     bool m_restirDiWavefrontStageActiveThisFrame = false;
-    bool m_restirDiMegakernelIntegratedStageActiveThisFrame = false;
-    bool m_restirDiHardwareTraceActiveThisFrame = false;
     std::string m_restirDiPathStatus = "off";
     const char* m_wavefrontMegakernelFallback = "none";
     const char* m_loggedWavefrontMegakernelFallback = nullptr;  // logs each new reason once, not every frame
     bool m_wavefrontMegakernelFallbackThisFrame = false;
+    // Dispatch-argument builds the wavefront encoded this frame, counted where they are encoded (Perf "buildArgs").
+    uint32_t m_wavefrontBuildArgsEncodesThisFrame = 0;
     bool m_wavefrontExplicitRestirDiRanFused = false;
     bool m_loggedWavefrontExplicitRestirDiRanFused = false;
 
@@ -406,14 +416,16 @@ private:
                              Accumulation& accumulation,
                              const Pipelines& pipelines,
                              const SceneResources& scene,
-                             const RenderSettings& settings);
+                             const RenderSettings& settings,
+                             std::string& budgetError);
 
     // Logs once per enable that causticTransportMode=path_space adds no caustic paths (RenderLoop.mm).
     void logPathSpaceCausticsOnce(const RenderSettings& settings);
     bool ensureWavefrontResources(const SceneResources& scene,
                                   const RenderSettings& settings,
                                   uint32_t width,
-                                  uint32_t height);
+                                  uint32_t height,
+                                  std::string& budgetError);
     bool ensureRestirStateResources(uint32_t width,
                                     uint32_t height,
                                     const RenderSettings& settings,
@@ -427,43 +439,6 @@ private:
                                     Accumulation& accumulation,
                                     const Pipelines& pipelines,
                                     const RenderSettings& settings);
-
-    bool encodeRestirDiInitializeReservoirs(MTLCommandBufferHandle commandBuffer,
-                                            const Accumulation& accumulation,
-                                            const Pipelines& pipelines,
-                                            const RenderSettings& settings);
-
-    bool encodeRestirDiInitialCandidates(MTLCommandBufferHandle commandBuffer,
-                                         const Accumulation& accumulation,
-                                         const Pipelines& pipelines,
-                                         const SceneResources& scene,
-                                         const RenderSettings& settings);
-
-    bool encodeRestirDiTemporalReuse(MTLCommandBufferHandle commandBuffer,
-                                     const Accumulation& accumulation,
-                                     const Pipelines& pipelines,
-                                     const RenderSettings& settings);
-
-    bool encodeRestirDiSpatialReuse(MTLCommandBufferHandle commandBuffer,
-                                    const Accumulation& accumulation,
-                                    const Pipelines& pipelines,
-                                    const RenderSettings& settings);
-
-    bool encodeRestirDiVisibility(MTLCommandBufferHandle commandBuffer,
-                                  const Accumulation& accumulation,
-                                  const Pipelines& pipelines,
-                                  const SceneResources& scene,
-                                  const RenderSettings& settings);
-
-    bool encodeRestirDiApplyLighting(MTLCommandBufferHandle commandBuffer,
-                                     const Accumulation& accumulation,
-                                     const Pipelines& pipelines,
-                                     const RenderSettings& settings);
-
-    bool encodeRestirDiDebugAov(MTLCommandBufferHandle commandBuffer,
-                                const Accumulation& accumulation,
-                                const Pipelines& pipelines,
-                                const RenderSettings& settings);
 
     void encodePresentation(MTLCommandBufferHandle commandBuffer,
                             const Accumulation& accumulation,

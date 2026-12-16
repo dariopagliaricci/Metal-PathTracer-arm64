@@ -170,11 +170,14 @@ constant uint kWavefrontShadowFlagRectangleLight = 1u << 2;
 constant uint kWavefrontShadowFlagInterfacePrecision = 1u << 5;
 constant uint kWavefrontShadowFlagDirectional = 1u << 3;
 constant uint kWavefrontShadowFlagPavilionReceiver = 1u << 4;
+// Bits 6-7: the kFireflyClampEvent* bits of a queued light sample's clamp (clamp_firefly_contribution_events).
+// The shadow kernels count them only when the shadow ray is unoccluded, as the megakernel and Embree do.
+constant uint kWavefrontShadowClampEventShift = 6u;
 constant int kDirectLightAuditKindRect = 0;
 constant int kDirectLightAuditKindEmissivePrimitive = 1;
 
 constant uint kShadowAuditRejectSelfLightRect = 1u << 0;
-constant uint kShadowAuditRejectHwSelfHit = 1u << 1;
+// Bit 1 was the hardware self-hit reject. #253 removed that test; the bit stays unused so the mask keeps its meaning.
 constant uint kShadowAuditRejectHwExcluded = 1u << 2;
 constant uint kShadowAuditRejectHwOnlyNearMesh = 1u << 3;
 constant uint kShadowAuditRejectHwNearRetryForeign = 1u << 4;

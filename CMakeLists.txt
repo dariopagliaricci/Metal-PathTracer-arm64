@@ -83,6 +83,10 @@ if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
     )
     target_include_directories(RadianceCacheTrainingTest PRIVATE include)
     add_test(NAME radiance_cache_training_target COMMAND RadianceCacheTrainingTest)
+
+    add_executable(WavefrontQueueSizesTest src/headless/WavefrontQueueSizesTest.cpp)
+    target_include_directories(WavefrontQueueSizesTest PRIVATE include)
+    add_test(NAME wavefront_queue_sizes COMMAND WavefrontQueueSizesTest)
 endif()
 
 # EP8: the shared Metal/C++ closure headers (shaders/shared) built as C++: each Tungsten source model's sampler
@@ -95,6 +99,16 @@ if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
     add_test(NAME shared_closures COMMAND SharedClosuresTest)
 endif()
 
+# Compiled-pipeline cache prune (include/renderer/PipelineArchivePrune.h): old shader versions go, this build's and
+# recently used ones stay, other files stay. Works in a folder of the build tree.
+if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
+    add_executable(PipelineArchivePruneTest
+        src/headless/PipelineArchivePruneTest.cpp
+    )
+    target_include_directories(PipelineArchivePruneTest PRIVATE include)
+    add_test(NAME pipeline_archive_prune COMMAND PipelineArchivePruneTest "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+
 # Software BVH tree validation (include/renderer/SoftwareBlasPacking.h): a valid TinyBVH tree passes and deliberately
 # broken trees (truncated primitive index list, bad index, dropped child, too deep) fail with the node named.
 if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
@@ -104,6 +118,21 @@ if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
     target_include_directories(SoftwareBlasValidationTest PRIVATE include)
     target_include_directories(SoftwareBlasValidationTest SYSTEM PRIVATE external/tinybvh)
     add_test(NAME software_blas_validation COMMAND SoftwareBlasValidationTest)
+endif()
+
+# TinyBVH build pool stack (external/tinybvh/PATCHES.md, patch 1): hq_optimized builds of a synthetic mesh on a host
+# thread with a 64 KB stack finish, give one tree, and the pool workers get their sized stack. Unpatched, the host
+# steals Bonsai HQ partitions in its waits until the stack overflows (SIGBUS).
+if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
+    add_executable(TinyBvhStackTest
+        src/headless/TinyBvhStackTest.cpp
+    )
+    target_include_directories(TinyBvhStackTest PRIVATE include)
+    target_include_directories(TinyBvhStackTest SYSTEM PRIVATE external/tinybvh external/tinyply)
+    add_test(NAME tinybvh_pool_stack
+        COMMAND TinyBvhStackTest --tris=1048576 --builds=4 --host-stack-kb=64 --expect-hash=0dc12600a5dc5de5)
+    # Passes in about 2 s; a hang in a wait that only waits fails the test instead of blocking CTest.
+    set_tests_properties(tinybvh_pool_stack PROPERTIES TIMEOUT 120)
 endif()
 
 # Embree cell indices (include/headless/EmbreeWorldCell.h) and the texture lookups' float-to-int conversions
@@ -120,6 +149,41 @@ if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
     endforeach()
     add_test(NAME embree_world_cell COMMAND EmbreeWorldCellTest)
     add_test(NAME embree_float_to_int COMMAND EmbreeFloatToIntTest)
+endif()
+
+# The GPU's 8-bit sRGB decode table (include/shared/GpuSrgb.h), which Embree's CPU texture copy uses, against the
+# values read back from the GPU for all 256 codes. Needs no GPU.
+if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
+    add_executable(GpuSrgbTableTest src/headless/GpuSrgbTableTest.cpp)
+    target_include_directories(GpuSrgbTableTest PRIVATE include)
+    add_test(NAME gpu_srgb_table COMMAND GpuSrgbTableTest)
+endif()
+
+# The window's path depth on a scene load (O86): a scene's maxDepth token wins; a scene without one gets the viewport
+# preset's or the Max Depth slider's depth, never the previous scene's. It also reads the four source lines the rule
+# needs (O86b). Needs no GPU.
+if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
+    add_executable(ViewportSceneDepthTest src/headless/ViewportSceneDepthTest.cpp)
+    target_include_directories(ViewportSceneDepthTest PRIVATE include)
+    add_test(NAME viewport_scene_depth COMMAND ViewportSceneDepthTest "${CMAKE_SOURCE_DIR}")
+endif()
+
+# The default-features gate lists (CLAUDE.md, "Megakernel performance"): UniformBuilder::usesOnlyDefaultFeatures,
+# UniformBuilder::liveFeatureGates and default_feature_gates_off() in shaders/common.metal must name the same gates
+# with the same defaults, and every field PT_DEFAULT_OFF or PT_DEFAULT_VALUE wraps in shaders/ must be one of them.
+# It reads the sources; it builds no pipeline.
+if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
+    add_executable(GateListCheckTest src/headless/GateListCheckTest.cpp)
+    add_test(NAME default_feature_gate_lists COMMAND GateListCheckTest "${CMAKE_SOURCE_DIR}")
+endif()
+
+# Window [FrameGap] threshold and collapse logic (include/renderer/FrameGapEvents.h): steady GPU-bound frames do not
+# log, routine worker denoises do not break collapse, notable events still break collapse, and summaries keep the count
+# and longest gap. Needs no GPU or window.
+if(APPLE AND NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
+    add_executable(FrameGapLogTest src/headless/FrameGapLogTest.cpp)
+    target_include_directories(FrameGapLogTest PRIVATE include)
+    add_test(NAME frame_gap_log COMMAND FrameGapLogTest)
 endif()
 
 # Host-side checks for hero-wavelength spectral mode: white balance, wavelength rotation, collapse expectation.
@@ -175,6 +239,30 @@ if(PATH_TRACER_ENABLE_EMBREE)
         message(FATAL_ERROR
             "Embree was found, but its CMake package did not define a usable embree target."
         )
+    endif()
+    # The Embree backend (src/headless/EmbreeHeadlessRenderer.mm) calls TBB itself (global_control, parallel_for),
+    # so it needs TBB on its link line even when OIDN is off (O96). With OIDN on, the vendored TBB that OIDN brings
+    # serves it, and nothing is added: the link line and the run path stay as they were, so the vendored OIDN and TBB
+    # load first. Homebrew's TBB package is used only with no OIDN in this build: its soname is @rpath/libtbb.12.dylib,
+    # like the vendored one, so linking it next to OIDN would put its folder first in the run path and load
+    # Homebrew's OIDN and TBB in place of the vendored ones.
+    set(PATH_TRACER_EMBREE_TBB_TARGET)
+    if(NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
+        if(PATH_TRACER_OIDN_AVAILABLE)
+            message(STATUS "Embree backend: uses the vendored TBB that OIDN links (${PATH_TRACER_TBB_LIB})")
+        else()
+            find_package(TBB CONFIG QUIET)
+            if(TARGET TBB::tbb)
+                set(PATH_TRACER_EMBREE_TBB_TARGET TBB::tbb)
+                message(STATUS "Embree backend: no OIDN in this build; links TBB ${TBB_VERSION} from ${TBB_DIR}")
+            else()
+                message(FATAL_ERROR
+                    "The Embree backend needs TBB (oneTBB) for its own threading, and no TBB was found: no vendored "
+                    "TBB (OIDN is off or its libraries are missing), and no TBB CMake package. Install TBB "
+                    "(brew install tbb) or set TBB_DIR to the folder that holds TBBConfig.cmake."
+                )
+            endif()
+        endif()
     endif()
 elseif(PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
     message(FATAL_ERROR "PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY requires PATH_TRACER_ENABLE_EMBREE=ON")
@@ -287,6 +375,7 @@ if(NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
     target_include_directories(PathTracer
         PRIVATE
             include
+            shaders  # shaders/shared: the material predicates the scene loader shares with Metal (O97)
     )
 
     target_include_directories(PathTracer
@@ -577,7 +666,7 @@ if(PATH_TRACER_ENABLE_EMBREE)
 
     if(NOT PATH_TRACER_BUILD_EMBREE_SMOKE_ONLY)
         target_compile_definitions(PathTracerHeadless PRIVATE PATH_TRACER_ENABLE_EMBREE=1)
-        target_link_libraries(PathTracerHeadless PRIVATE ${PATH_TRACER_EMBREE_TARGET})
+        target_link_libraries(PathTracerHeadless PRIVATE ${PATH_TRACER_EMBREE_TARGET} ${PATH_TRACER_EMBREE_TBB_TARGET})
     endif()
 endif()
 
@@ -603,7 +692,7 @@ endif()
 
 if(STRICT)
     set(_STRICT_FLAGS -Wall -Wextra -Werror -Wshadow -Wconversion)
-    foreach(_target PathTracer PathTracerHeadless PathTracerImport SharedClosuresTest)
+    foreach(_target PathTracer PathTracerHeadless PathTracerImport SharedClosuresTest FrameGapLogTest WavefrontQueueSizesTest)
         if(TARGET ${_target})
             target_compile_options(${_target} PRIVATE ${_STRICT_FLAGS})
         endif()

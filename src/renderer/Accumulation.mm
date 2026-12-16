@@ -498,6 +498,9 @@ uint32_t BytesPerPixelForResume(MTLPixelFormat format) {
 
 constexpr uint32_t kAccumulationStateMagic = 0x53434150u;  // "PACS"
 constexpr uint32_t kAccumulationStateVersion = 1u;
+// An optional record after the textures: the firefly clamp event count (two 32-bit words, low first). Readers of
+// version 1 that predate it stop after the textures, so the file stays readable by them.
+constexpr uint32_t kAccumulationStateClampEventsTag = 0x504D4C43u;  // "CLMP"
 
 }  // namespace
 
@@ -680,6 +683,11 @@ bool WriteAccumulationStateFile(const std::string& path, const AccumulationState
         put32(texture.bytesPerPixel);
         ok = ok && std::fwrite(texture.bytes.data(), 1, texture.bytes.size(), file) == texture.bytes.size();
     }
+    if (state.fireflyClampEventsKnown) {
+        put32(kAccumulationStateClampEventsTag);
+        put32(static_cast<uint32_t>(state.fireflyClampEvents & 0xffffffffull));
+        put32(static_cast<uint32_t>(state.fireflyClampEvents >> 32));
+    }
     ok = (std::fclose(file) == 0) && ok;
     if (!ok || std::rename(temporaryPath.c_str(), path.c_str()) != 0) {
         std::remove(temporaryPath.c_str());
@@ -732,6 +740,14 @@ bool ReadAccumulationStateFile(const std::string& path, AccumulationState& state
         texture.bytes.resize(static_cast<size_t>(byteCount));
         ok = ok && std::fread(texture.bytes.data(), 1, texture.bytes.size(), file) == texture.bytes.size();
         state.textures.push_back(std::move(texture));
+    }
+    if (ok && state.textures.size() == textureCount) {
+        // The optional clamp count record; a file without it ends here.
+        uint32_t record[3] = {0u, 0u, 0u};
+        if (std::fread(record, sizeof(uint32_t), 3, file) == 3 && record[0] == kAccumulationStateClampEventsTag) {
+            state.fireflyClampEvents = static_cast<uint64_t>(record[1]) | (static_cast<uint64_t>(record[2]) << 32);
+            state.fireflyClampEventsKnown = true;
+        }
     }
     std::fclose(file);
     if (!ok || state.textures.size() != textureCount) {

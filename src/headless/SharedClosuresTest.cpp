@@ -6,6 +6,7 @@
 // They agree only when eval, pdf and the sampler describe the same lobe, so this exercises the C++ build of the
 // same text the Metal library compiles (the dialect macros and the cpp_prelude.h overloads). It checks the C++ build
 // against itself: a formula that changed eval and sample alike would pass. Metal-vs-C++ agreement is EP8b's test.
+// It also checks pbr_cutout_with_source_null, the material predicate the scene loader and Embree refuse with (O97).
 #include "shared/cpp_prelude.h"
 #include "shared/source_closures.h"
 #include "shared/plastic_coat_albedo.h"
@@ -165,12 +166,30 @@ int main() {
         pt_shared::source_regularize_dielectric(front, true);
         pt_shared::source_regularize_dielectric(back, false);
         ok = ok && front.typeEta.y == 1.5f && std::fabs(back.typeEta.y - 1.0f / 1.5f) < 1.0e-7f;
+        // F15: unit-IOR thin sheet at grazing incidence (dot(n, wo) == 0) must stay finite and transmit 1.
+        MaterialData unitThin = BaseMaterial();
+        unitThin.baseColorRoughness = simd_make_float4(1.0f, 1.0f, 1.0f, 0.0f);
+        unitThin.sourceParams = simd_make_float4(3.0f, 2.0f, 0.0f, 1.0f);
+        unitThin.typeEta = simd_make_float4(0.0f, 1.0f, 1.0f, 1.0f);
+        unitThin.sourceFresnel = simd_make_float4(0.0f, 0.0f, 0.0f, 1.0f);
+        const float3 grazingWo = simd_make_float3(1.0f, 0.0f, 0.0f);
+        const float3 fwdGrazing = pt_shared::source_thin_forward(unitThin, n, grazingWo);
+        const float3 fwdZeroNormal = pt_shared::source_thin_forward(unitThin, simd_make_float3(0.0f, 0.0f, 0.0f), wo);
+        ok = ok && pt_shared::all_finite(fwdGrazing) && fwdGrazing.x == 1.0f && fwdGrazing.y == 1.0f &&
+             fwdGrazing.z == 1.0f && pt_shared::all_finite(fwdZeroNormal) && fwdZeroNormal.x == 1.0f &&
+             fwdZeroNormal.y == 1.0f && fwdZeroNormal.z == 1.0f;
         failures += ok ? 0 : 1;
         std::printf("%-28s %s\n", "thin sheet, regularize", ok ? "ok" : "FAIL");
     }
     // The plastic coat-albedo table (shared/plastic_coat_albedo.h) against an independent 128 x 128 stratified VNDF
     // estimate of the coat lobe's directional albedo, E = E_vndf[F(wo.h) G1(wi)] (separable-Smith GGX, alpha =
-    // max(r^2, 1e-4), exact dielectric Fresnel). Off-node points; the header states 0.003 for roughness >= 0.1.
+    // max(r^2, 1e-4), exact dielectric Fresnel). These off-node points at shipped IORs stay within 0.003 (the header
+    // has the error over the whole range). Points between IOR 1 and the main table's node 1 (IOR 1.069) read the
+    // low-IOR layers: within 0.006 for roughness >= 0.1 and 0.009 for near-mirror coats at cos_o >= 0.01, down to IOR
+    // 1.0001. Without those layers the point (0.01, 0.05, 1.03) is 0.42 low; with the 8 layers of 7808d19 the point
+    // (0.01, 0.03, 1.0003) was 0.032 low. Near-mirror coats at grazing view (cos_o < 0.01) have the larger error of the
+    // cos_o axis: within 0.015 at cos_o 0.002 and 0.005, and within 0.09 at cos_o 0.0005 and IOR 1.0001 (0.67 low with
+    // the 8 layers).
     {
         auto lambda = [](float alpha, float c) {
             c = std::fabs(c);
@@ -214,9 +233,85 @@ int main() {
         for (const auto& q : points) {
             worst = std::fmax(worst, std::fabs(pt_shared::plastic_coat_albedo(q[0], q[1], q[2]) - albedo(q[0], q[1], q[2])));
         }
-        const bool ok = worst < 0.003f && pt_shared::plastic_coat_albedo(0.5f, 0.3f, 1.0f) == 0.0f;
+        const float lowIorRough[][3] = {{0.05f, 0.32f, 1.03f}, {0.1f, 0.1f, 1.05f},   {0.02f, 0.2f, 1.01f},
+                                        {0.3f, 0.5f, 1.03f},   {0.01f, 0.32f, 1.03f}, {0.1f, 0.15f, 1.005f},
+                                        {0.6f, 0.25f, 1.002f}, {0.04f, 0.7f, 1.06f},   {0.02f, 0.2f, 1.0001f},
+                                        {0.05f, 0.32f, 1.0002f}};
+        const float lowIorMirror[][3] = {{0.01f, 0.05f, 1.03f}, {0.05f, 0.05f, 1.01f}, {0.1f, 0.05f, 1.05f},
+                                         {0.02f, 0.03f, 1.02f},  {0.01f, 0.03f, 1.0003f}, {0.02f, 0.05f, 1.0002f},
+                                         {0.01f, 0.01f, 1.0005f}};
+        const float lowIorGrazing[][3] = {{0.002f, 0.01f, 1.0002f}, {0.005f, 0.02f, 1.0002f}};
+        float worstLowRough = 0.0f, worstLowMirror = 0.0f, worstLowGrazing = 0.0f;
+        for (const auto& q : lowIorRough) {
+            worstLowRough = std::fmax(worstLowRough, std::fabs(pt_shared::plastic_coat_albedo(q[0], q[1], q[2]) - albedo(q[0], q[1], q[2])));
+        }
+        for (const auto& q : lowIorMirror) {
+            worstLowMirror = std::fmax(worstLowMirror, std::fabs(pt_shared::plastic_coat_albedo(q[0], q[1], q[2]) - albedo(q[0], q[1], q[2])));
+        }
+        for (const auto& q : lowIorGrazing) {
+            worstLowGrazing = std::fmax(worstLowGrazing, std::fabs(pt_shared::plastic_coat_albedo(q[0], q[1], q[2]) - albedo(q[0], q[1], q[2])));
+        }
+        const float grazingNearOne = std::fabs(pt_shared::plastic_coat_albedo(0.0005f, 0.01f, 1.0001f) - albedo(0.0005f, 0.01f, 1.0001f));
+        // The two tables meet at node 1 (IOR 31/29): the value just below it equals the value at it.
+        const float atNode = pt_shared::plastic_coat_albedo(0.2f, 0.3f, 31.0f / 29.0f);
+        const float belowNode = pt_shared::plastic_coat_albedo(0.2f, 0.3f, 31.0f / 29.0f - 1.0e-5f);
+        const bool ok = worst < 0.003f && worstLowRough < 0.006f && worstLowMirror < 0.009f && worstLowGrazing < 0.015f &&
+                        grazingNearOne < 0.09f && std::fabs(atNode - belowNode) < 1.0e-4f &&
+                        pt_shared::plastic_coat_albedo(0.5f, 0.3f, 1.0f) == 0.0f;
         failures += ok ? 0 : 1;
-        std::printf("%-28s worst abs %.5f %s\n", "plastic coat albedo table", worst, ok ? "ok" : "FAIL");
+        std::printf("%-28s worst abs %.5f, low IOR %.5f (roughness >= 0.1) %.5f (near mirror) %.5f (grazing) %.5f "
+                    "(grazing, IOR 1.0001), node step %.6f %s\n",
+                    "plastic coat albedo table", worst, worstLowRough, worstLowMirror, worstLowGrazing, grazingNearOne,
+                    std::fabs(atNode - belowNode), ok ? "ok" : "FAIL");
+    }
+    {
+        // O97: the scene loader and Embree refuse a PBR cutout (alpha mode MASK 1 or BLEND 2 in pbrExtras.w) with a
+        // source null, source opacity (textureControl.y) or the thin source model (model 3, typeEta.w). The predicate
+        // must name exactly those: an opaque PBR material, a Lambert with opacity (the Bitterli scenes) and a thin
+        // dielectric keep loading. A Lambert or dielectric with an alpha mode and a null tests the PBR type alone.
+        const auto material = [](float type, float alphaMode, bool opacity, float sourceModel, float thin) {
+            MaterialData m = BaseMaterial();
+            m.typeEta.x = type;
+            m.typeEta.w = thin;
+            m.pbrExtras.w = alphaMode;
+            m.textureControl.y = opacity ? 1.0f : 0.0f;
+            m.sourceParams.x = sourceModel;
+            return m;
+        };
+        const float pbr = 7.0f;
+        struct PredicateCase {
+            const char* name;
+            MaterialData m;
+            bool refused;
+        };
+        const PredicateCase predicateCases[] = {
+            {"pbr MASK + opacity", material(pbr, 1.0f, true, 0.0f, 0.0f), true},
+            {"pbr BLEND + opacity", material(pbr, 2.0f, true, 0.0f, 0.0f), true},
+            {"pbr MASK + thin", material(pbr, 1.0f, false, 3.0f, 1.0f), true},
+            {"pbr BLEND + thin", material(pbr, 2.0f, false, 3.0f, 1.0f), true},
+            {"pbr BLEND + opacity + thin", material(pbr, 2.0f, true, 3.0f, 1.0f), true},
+            {"pbr OPAQUE + opacity", material(pbr, 0.0f, true, 0.0f, 0.0f), false},
+            {"pbr OPAQUE + thin", material(pbr, 0.0f, false, 3.0f, 1.0f), false},
+            {"pbr MASK", material(pbr, 1.0f, false, 0.0f, 0.0f), false},
+            {"pbr BLEND", material(pbr, 2.0f, false, 0.0f, 0.0f), false},
+            {"pbr MASK + model 3, not thin", material(pbr, 1.0f, false, 3.0f, 0.0f), false},
+            {"pbr MASK + thin flag, model 2", material(pbr, 1.0f, false, 2.0f, 1.0f), false},
+            {"lambert + opacity", material(0.0f, 0.0f, true, 0.0f, 0.0f), false},
+            {"dielectric + thin", material(2.0f, 0.0f, false, 3.0f, 1.0f), false},
+            {"lambert MASK + opacity", material(0.0f, 1.0f, true, 0.0f, 0.0f), false},
+            {"dielectric MASK + thin", material(2.0f, 1.0f, false, 3.0f, 1.0f), false},
+        };
+        int wrong = 0;
+        for (const PredicateCase& c : predicateCases) {
+            if (pt_shared::pbr_cutout_with_source_null(c.m) != c.refused) {
+                std::printf("  pbr_cutout_with_source_null(%s) is %s, expected %s\n", c.name,
+                            c.refused ? "false" : "true", c.refused ? "true" : "false");
+                ++wrong;
+            }
+        }
+        failures += wrong == 0 ? 0 : 1;
+        std::printf("%-28s %zu cases, %d wrong %s\n", "pbr cutout source null",
+                    sizeof(predicateCases) / sizeof(predicateCases[0]), wrong, wrong == 0 ? "ok" : "FAIL");
     }
     std::printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;

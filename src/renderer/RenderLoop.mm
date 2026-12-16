@@ -9,6 +9,8 @@
 
 #include "MetalShaderTypes.h"
 #include "renderer/TraversalService.h"
+#include "renderer/WavefrontQueueSizes.h"
+#include <mach/mach.h>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -24,17 +26,9 @@ using PathTracerShaderTypes::SvgfDenoiseUniforms;
 using PathTracerShaderTypes::PathtraceUniforms;
 using PathTracerShaderTypes::PathtraceStats;
 using PathTracerShaderTypes::PathtraceDebugBuffer;
-using PathTracerShaderTypes::WavefrontRay;
-using PathTracerShaderTypes::PathState;
 using PathTracerShaderTypes::PathGuidingReservoirState;
 using PathTracerShaderTypes::RestirPtReservoirState;
 using PathTracerShaderTypes::RadianceCacheState;
-using PathTracerShaderTypes::RestirDIReservoirState;
-using PathTracerShaderTypes::RestirDIVisibilityState;
-using PathTracerShaderTypes::RestirDIInitUniforms;
-using PathTracerShaderTypes::WavefrontHitRecord;
-using PathTracerShaderTypes::WavefrontResolvedSurface;
-using PathTracerShaderTypes::ShadowRay;
 using PathTracerShaderTypes::QueueCounters;
 using PathTracerShaderTypes::kMaxMaterialSamplers;
 using PathTracerShaderTypes::kWavefrontShadowCapacityMultiplier;
@@ -281,6 +275,27 @@ inline bool WavefrontCompactionEnabled(const RenderSettings& settings) {
            settings.wavefrontCompactionEnabled;
 }
 
+// The resolved shade (wavefrontShadeResolveSurfaceKernel, then the shade kernel on the resolved surface) is used
+// when it is requested and the homogeneous volume stage is off. The resolver starts from the path's RNG state before
+// the shade kernel's volume stage, which draws its free-flight samples first on the direct branch, so with volume
+// transport on the resolved surface would reuse those numbers. The direct shade runs then, and the run logs it once.
+inline bool WavefrontResolvedShadeActive(const RenderSettings& settings) {
+    const bool requested = settings.wavefrontShadeIndirectEnabled || WavefrontShadeIndirectEnabled();
+    if (!requested) {
+        return false;
+    }
+    if (settings.volumeTransportMode != RenderSettings::VolumeTransportMode::Off) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            NSLog(@"[Wavefront] shade indirect requested but volumeTransportMode=homogeneous: the resolved surface "
+                  "would reuse the volume stage's random numbers, so the direct shade runs instead");
+        }
+        return false;
+    }
+    return true;
+}
+
 inline void LogPipelineDispatchDiagnostics(id<MTLComputePipelineState> pipeline,
                                            MTLSize threadsPerThreadgroup) {
     if (!pipeline) {
@@ -325,6 +340,50 @@ inline NSUInteger EnvUnsignedOrZero(const char* name) {
         return 0u;
     }
     return static_cast<NSUInteger>(parsed);
+}
+
+// The integrate kernels' samplesInDispatch (shaders/tracing/integrator_kernels.metal): the number of samples that one
+// dispatch runs, each thread looping over the uniforms at buffer(0).
+constexpr NSUInteger kIntegrateSamplesInDispatchIndex = 27;
+
+// Test-only kill switch of the megakernel's sample loop (the setting is --megakernelSampleLoop=0): one dispatch per
+// sample, as before the loop.
+bool MegakernelSampleLoopDisabled() {
+    static const bool disabled = EnvFlagEnabled("PT_DISABLE_MEGAKERNEL_SAMPLE_LOOP");
+    return disabled;
+}
+
+// The live gates that keep the megakernel at one dispatch per sample. The sample loop lets a pixel's next sample run
+// before other pixels end the current one, so it is safe only when no live gate leaves state that one sample writes and
+// the next sample of another pixel reads. The transport gates below stay in their thread and write only the stats
+// buffer (sums, an atomic max, and "last" diagnostics that are a race between threads in any case). Every other gate
+// blocks the loop: path guiding, ReSTIR GI and PT, the radiance cache, caustics, ris_spatial and ris_world, the debug
+// gates, and any gate added to UniformBuilder::liveFeatureGates later. The direct-light modes that are not gates
+// (ris_temporal, the ReGIR cache, restir_di and its ReGIR hybrid) store no reservoir in the megakernel: they rebuild
+// the earlier frame's reservoir in the thread from the pixel or cell hash and frameIndex - 1 or - 2
+// (shaders/tracing/path_integrators.metal), and each sample keeps its own uniforms, so they need no blocker.
+std::string MegakernelSampleLoopBlockers(const PathTracerShaderTypes::PathtraceUniforms& uniforms) {
+    static const char* const kPerThreadGates[] = {"sssMode", "enableMnee", "volumeTransportMode",
+                                                  "spectralRenderingMode"};
+    const std::string live = UniformBuilder::liveFeatureGates(uniforms);
+    std::string blockers;
+    size_t start = 0;
+    while (start < live.size()) {
+        size_t end = live.find(", ", start);
+        if (end == std::string::npos) {
+            end = live.size();
+        }
+        const std::string gate = live.substr(start, end - start);
+        bool perThread = false;
+        for (const char* allowed : kPerThreadGates) {
+            perThread = perThread || gate == allowed;
+        }
+        if (!perThread) {
+            blockers += blockers.empty() ? gate : ", " + gate;
+        }
+        start = end + 2;
+    }
+    return blockers;
 }
 
 inline MTLSize OverrideThreadgroupSizeIfRequested(id<MTLComputePipelineState> pipeline,
@@ -392,11 +451,6 @@ inline bool HeadlessFusedRestirDiReferenceEnabled() {
     return enabled;
 }
 
-inline bool ForceSoftwareRestirDiInitialCandidates() {
-    static const bool enabled = EnvFlagEnabled("PT_RESTIR_DI_FORCE_SW_INITIAL");
-    return enabled;
-}
-
 TransportMemoryInvalidationMask AllTransportInvalidations() {
     return TransportInvalidationMaskFor({
         HistoryResetReason::ResolutionChanged,
@@ -418,21 +472,6 @@ TransportMemoryInvalidationMask FrameHistoryInvalidationMask() {
         HistoryResetReason::SceneReloaded,
         HistoryResetReason::CameraCut,
         HistoryResetReason::FeatureToggleChanged,
-        HistoryResetReason::ManualDebugReset,
-    });
-}
-
-TransportMemoryInvalidationMask LightTransportInvalidationMask() {
-    return TransportInvalidationMaskFor({
-        HistoryResetReason::ResolutionChanged,
-        HistoryResetReason::SceneReloaded,
-        HistoryResetReason::CameraCut,
-        HistoryResetReason::LightTableChanged,
-        HistoryResetReason::EmissiveTableChanged,
-        HistoryResetReason::MaterialTableChanged,
-        HistoryResetReason::AccelerationStructureRebuilt,
-        HistoryResetReason::FeatureToggleChanged,
-        HistoryResetReason::FrameAgeExpired,
         HistoryResetReason::ManualDebugReset,
     });
 }
@@ -659,6 +698,11 @@ bool RenderLoop::ensureMlBackendResources(uint32_t width,
 
 void RenderLoop::resetHistory(HistoryResetReason reason, bool preserveSvgfHistory) {
     if (!preserveSvgfHistory) {
+        // A denoise back-off (after a failure or a memory-pressure deferral) is a frame index on this counter. Keep
+        // the frames it has left, counted from the reset: kept as it was, a back-off set at frame N held the first
+        // denoise after a camera move until frame N.
+        m_nextDenoiseAttemptFrame =
+            m_nextDenoiseAttemptFrame > m_frameCounter ? m_nextDenoiseAttemptFrame - m_frameCounter : 0u;
         m_frameCounter = 0;
     }
     m_lastDenoisedFrame = 0;
@@ -687,27 +731,8 @@ void RenderLoop::resetHistory(HistoryResetReason reason, bool preserveSvgfHistor
         std::memset(stats->radianceCacheStats, 0, sizeof(stats->radianceCacheStats));
         std::memset(stats->sssWalkStats, 0, sizeof(stats->sssWalkStats));
     }
-    if (m_restirState.restirDiCurrent && [m_restirState.restirDiCurrent contents]) {
-        std::memset([m_restirState.restirDiCurrent contents], 0, m_restirState.restirDiReservoirBytes);
-    }
-    if (m_restirState.restirDiPrevious && [m_restirState.restirDiPrevious contents]) {
-        std::memset([m_restirState.restirDiPrevious contents], 0, m_restirState.restirDiReservoirBytes);
-    }
-    if (m_restirState.restirDiTemporal && [m_restirState.restirDiTemporal contents]) {
-        std::memset([m_restirState.restirDiTemporal contents], 0, m_restirState.restirDiReservoirBytes);
-    }
-    if (m_restirState.restirDiSpatial && [m_restirState.restirDiSpatial contents]) {
-        std::memset([m_restirState.restirDiSpatial contents], 0, m_restirState.restirDiReservoirBytes);
-    }
-    if (m_restirState.restirDiVisibility && [m_restirState.restirDiVisibility contents]) {
-        std::memset([m_restirState.restirDiVisibility contents], 0, m_restirState.restirDiVisibilityBytes);
-    }
-    if (m_restirState.restirDiDebug && [m_restirState.restirDiDebug contents]) {
-        std::memset([m_restirState.restirDiDebug contents], 0, m_restirState.restirDiDebugBytes);
-    }
     if (m_restirState.pathGuidingPrivateStorage ||
         m_restirState.restirPtPrivateStorage ||
-        m_restirState.restirDiPrivateStorage ||
         m_restirState.radianceCachePrivateStorage ||
         m_restirState.causticTransportActive) {
         m_restirState.pendingGpuClear = true;
@@ -725,8 +750,6 @@ bool RenderLoop::ensureRestirStateResources(uint32_t width,
         return false;
     }
 
-    const bool restirDiEnabled =
-        ExplicitRestirDiEnabled(settings) && m_explicitRestirDiActiveThisFrame;
     const bool pathGuidingEnabled =
         settings.pathGuidingMode == RenderSettings::PathGuidingMode::Prototype;
     const bool restirPtEnabled =
@@ -737,30 +760,10 @@ bool RenderLoop::ensureRestirStateResources(uint32_t width,
         settings.causticTransportMode == RenderSettings::CausticTransportMode::PathSpacePrototype;
     const uint32_t causticMaxVertices = std::max<uint32_t>(settings.causticMaxVertices, 1u);
     const uint32_t capacity = static_cast<uint32_t>(capacity64);
-    const bool hasAnyRestirDiBuffer =
-        m_restirState.restirDiCurrent ||
-        m_restirState.restirDiPrevious ||
-        m_restirState.restirDiTemporal ||
-        m_restirState.restirDiSpatial ||
-        m_restirState.restirDiVisibility ||
-        m_restirState.restirDiNeighborPattern ||
-        m_restirState.restirDiDebug;
-    const bool restirDiBuffersMatch =
-        restirDiEnabled
-            ? (m_restirState.restirDiCurrent &&
-               m_restirState.restirDiPrevious &&
-               m_restirState.restirDiTemporal &&
-               m_restirState.restirDiSpatial &&
-               m_restirState.restirDiVisibility &&
-               m_restirState.restirDiNeighborPattern &&
-               (!settings.restirDebugEnabled || m_restirState.restirDiDebug) &&
-               (settings.restirDebugEnabled || !m_restirState.restirDiDebug))
-            : !hasAnyRestirDiBuffer;
     auto clearGpuPrivateTransportBuffers = [&](MTLCommandBufferHandle clearCommandBuffer) -> bool {
         if (!m_restirState.pendingGpuClear ||
             (!m_restirState.pathGuidingPrivateStorage &&
              !m_restirState.restirPtPrivateStorage &&
-             !m_restirState.restirDiPrivateStorage &&
              !m_restirState.radianceCachePrivateStorage &&
              !m_restirState.causticTransportActive)) {
             return true;
@@ -777,13 +780,6 @@ bool RenderLoop::ensureRestirStateResources(uint32_t width,
                 [blit fillBuffer:buffer range:NSMakeRange(0u, static_cast<NSUInteger>(bytes)) value:0u];
             }
         };
-        fillBuffer(m_restirState.restirDiCurrent, m_restirState.restirDiReservoirBytes);
-        fillBuffer(m_restirState.restirDiPrevious, m_restirState.restirDiReservoirBytes);
-        fillBuffer(m_restirState.restirDiTemporal, m_restirState.restirDiReservoirBytes);
-        fillBuffer(m_restirState.restirDiSpatial, m_restirState.restirDiReservoirBytes);
-        fillBuffer(m_restirState.restirDiVisibility, m_restirState.restirDiVisibilityBytes);
-        fillBuffer(m_restirState.restirDiNeighborPattern, m_restirState.restirDiNeighborPatternBytes);
-        fillBuffer(m_restirState.restirDiDebug, m_restirState.restirDiDebugBytes);
         fillBuffer(m_restirState.pathGuiding, m_restirState.pathGuidingBytes);
         fillBuffer(m_restirState.restirPt, m_restirState.restirPtBytes);
         fillBuffer(m_restirState.radianceCache, m_restirState.radianceCacheBytes);
@@ -800,8 +796,7 @@ bool RenderLoop::ensureRestirStateResources(uint32_t width,
         (restirPtEnabled == (m_restirState.restirPt != nullptr)) &&
         (radianceCacheEnabled == (m_restirState.radianceCache != nullptr)) &&
         (causticTransportEnabled == m_restirState.causticTransportActive) &&
-        (!causticTransportEnabled || m_restirState.causticMaxVertices == causticMaxVertices) &&
-        restirDiBuffersMatch) {
+        (!causticTransportEnabled || m_restirState.causticMaxVertices == causticMaxVertices)) {
         if (!clearGpuPrivateTransportBuffers(commandBuffer)) {
             return false;
         }
@@ -817,15 +812,6 @@ bool RenderLoop::ensureRestirStateResources(uint32_t width,
         static_cast<NSUInteger>(reservoirCount * sizeof(RestirPtReservoirState));
     const NSUInteger radianceCacheBytes =
         static_cast<NSUInteger>(reservoirCount * sizeof(RadianceCacheState));
-    const NSUInteger restirDiReservoirBytes =
-        static_cast<NSUInteger>(capacity64 * sizeof(RestirDIReservoirState));
-    const NSUInteger restirDiVisibilityBytes =
-        static_cast<NSUInteger>(capacity64 * sizeof(RestirDIVisibilityState));
-    const NSUInteger restirDiNeighborPatternBytes =
-        static_cast<NSUInteger>(
-            std::max<uint32_t>(1u, settings.spatialReuseNeighborCount) * sizeof(simd::int2));
-    const NSUInteger restirDiDebugBytes =
-        static_cast<NSUInteger>(capacity64 * sizeof(RestirDIReservoirState));
     const NSUInteger causticTransportBytes =
         causticTransportEnabled
             ? static_cast<NSUInteger>(
@@ -837,7 +823,6 @@ bool RenderLoop::ensureRestirStateResources(uint32_t width,
             : 0u;
 
     const TransportMemoryInvalidationMask allTransport = AllTransportInvalidations();
-    const TransportMemoryInvalidationMask lightTransport = LightTransportInvalidationMask();
     m_transportAllocator.releaseOwners({
         TransportMemoryOwner::RestirDI,
         TransportMemoryOwner::RestirGI,
@@ -972,156 +957,26 @@ bool RenderLoop::ensureRestirStateResources(uint32_t width,
         return false;
     }
 
-    id<MTLBuffer> restirDiCurrent = nil;
-    id<MTLBuffer> restirDiPrevious = nil;
-    id<MTLBuffer> restirDiTemporal = nil;
-    id<MTLBuffer> restirDiSpatial = nil;
-    id<MTLBuffer> restirDiVisibility = nil;
-    id<MTLBuffer> restirDiNeighborPattern = nil;
-    id<MTLBuffer> restirDiDebug = nil;
-    if (restirDiEnabled) {
-        const StorageClass restirDiStorage = StorageClass::Private;
-        restirDiCurrent = allocateTransportBuffer("ReSTIRDIReservoirCurrent",
-                                                  TransportMemoryKind::RestirDIReservoir,
-                                                  TransportMemoryOwner::RestirDI,
-                                                  RenderResourceGroup::ReSTIRDIReservoirCurrent,
-                                                  width,
-                                                  height,
-                                                  1u,
-                                                  restirDiReservoirBytes,
-                                                  restirDiStorage,
-                                                  ResourceLifetime::History,
-                                                  TransportMemoryHistoryPolicy::CurrentFrame,
-                                                  TransportMemoryDebugReadbackPolicy::StagingCopy,
-                                                  lightTransport,
-                                                  "FrameGraph.ReSTIRDI.Reservoir.Current");
-        restirDiPrevious = allocateTransportBuffer("ReSTIRDIReservoirPrevious",
-                                                   TransportMemoryKind::RestirDIReservoir,
-                                                   TransportMemoryOwner::RestirDI,
-                                                   RenderResourceGroup::ReSTIRDIReservoirPrevious,
-                                                   width,
-                                                   height,
-                                                   1u,
-                                                   restirDiReservoirBytes,
-                                                   restirDiStorage,
-                                                   ResourceLifetime::History,
-                                                   TransportMemoryHistoryPolicy::PersistentHistory,
-                                                   TransportMemoryDebugReadbackPolicy::StagingCopy,
-                                                   lightTransport,
-                                                   "TransportMemory.ReSTIRDI.Reservoir.Previous");
-        restirDiTemporal = allocateTransportBuffer("ReSTIRDIReservoirTemporal",
-                                                   TransportMemoryKind::RestirDIReservoir,
-                                                   TransportMemoryOwner::RestirDI,
-                                                   RenderResourceGroup::ReSTIRDIReservoirTemporal,
-                                                   width,
-                                                   height,
-                                                   1u,
-                                                   restirDiReservoirBytes,
-                                                   restirDiStorage,
-                                                   ResourceLifetime::Transient,
-                                                   TransportMemoryHistoryPolicy::CurrentFrame,
-                                                   TransportMemoryDebugReadbackPolicy::StagingCopy,
-                                                   lightTransport,
-                                                   "FrameGraph.ReSTIRDI.Reservoir.Temporal");
-        restirDiSpatial = allocateTransportBuffer("ReSTIRDIReservoirSpatial",
-                                                  TransportMemoryKind::RestirDIReservoir,
-                                                  TransportMemoryOwner::RestirDI,
-                                                  RenderResourceGroup::ReSTIRDIReservoirSpatial,
-                                                  width,
-                                                  height,
-                                                  1u,
-                                                  restirDiReservoirBytes,
-                                                  restirDiStorage,
-                                                  ResourceLifetime::Transient,
-                                                  TransportMemoryHistoryPolicy::CurrentFrame,
-                                                  TransportMemoryDebugReadbackPolicy::StagingCopy,
-                                                  lightTransport,
-                                                  "FrameGraph.ReSTIRDI.Reservoir.Spatial");
-        restirDiVisibility = allocateTransportBuffer("ReSTIRDIVisibility",
-                                                     TransportMemoryKind::VisibilityCache,
-                                                     TransportMemoryOwner::RestirDI,
-                                                     RenderResourceGroup::ReSTIRDIVisibility,
-                                                     width,
-                                                     height,
-                                                     1u,
-                                                     restirDiVisibilityBytes,
-                                                     restirDiStorage,
-                                                     ResourceLifetime::Transient,
-                                                     TransportMemoryHistoryPolicy::CurrentFrame,
-                                                     TransportMemoryDebugReadbackPolicy::StagingCopy,
-                                                     lightTransport,
-                                                     "FrameGraph.ReSTIRDI.Visibility");
-        restirDiNeighborPattern = allocateTransportBuffer("ReSTIRDINeighborPattern",
-                                                          TransportMemoryKind::ReprojectionValidityMask,
-                                                          TransportMemoryOwner::RestirDI,
-                                                          RenderResourceGroup::ReSTIRDINeighborPattern,
-                                                          std::max<uint32_t>(1u, settings.spatialReuseNeighborCount),
-                                                          1u,
-                                                          1u,
-                                                          restirDiNeighborPatternBytes,
-                                                          restirDiStorage,
-                                                          ResourceLifetime::Persistent,
-                                                          TransportMemoryHistoryPolicy::CurrentFrame,
-                                                          TransportMemoryDebugReadbackPolicy::StagingCopy,
-                                                          lightTransport,
-                                                          "TransportMemory.ReSTIRDI.NeighborPattern");
-        if (settings.restirDebugEnabled) {
-            restirDiDebug = allocateTransportBuffer("ReSTIRDIDebugAOVReadback",
-                                                    TransportMemoryKind::DebugReadback,
-                                                    TransportMemoryOwner::Debug,
-                                                    RenderResourceGroup::ReSTIRDIDebugAOVs,
-                                                    width,
-                                                    height,
-                                                    1u,
-                                                    restirDiDebugBytes,
-                                                    restirDiStorage,
-                                                    ResourceLifetime::DebugReadback,
-                                                    TransportMemoryHistoryPolicy::CurrentFrame,
-                                                    TransportMemoryDebugReadbackPolicy::StagingCopy,
-                                                    lightTransport,
-                                                    "Debug.ReSTIRDI.AOVState");
-        }
-        if (!restirDiCurrent || !restirDiPrevious || !restirDiTemporal || !restirDiSpatial ||
-            !restirDiVisibility || !restirDiNeighborPattern ||
-            (settings.restirDebugEnabled && !restirDiDebug)) {
-            NSLog(@"[ReSTIR DI] failed to allocate explicit reservoir resource set");
-            return false;
-        }
-    }
-
     m_restirState.pathGuiding = pathGuiding;
     m_restirState.restirPt = restirPt;
     m_restirState.radianceCache = radianceCache;
-    m_restirState.restirDiCurrent = restirDiCurrent;
-    m_restirState.restirDiPrevious = restirDiPrevious;
-    m_restirState.restirDiTemporal = restirDiTemporal;
-    m_restirState.restirDiSpatial = restirDiSpatial;
-    m_restirState.restirDiVisibility = restirDiVisibility;
-    m_restirState.restirDiNeighborPattern = restirDiNeighborPattern;
-    m_restirState.restirDiDebug = restirDiDebug;
     m_restirState.width = width;
     m_restirState.height = height;
     m_restirState.capacity = capacity;
     m_restirState.pathGuidingBytes = pathGuidingEnabled ? pathGuidingBytes : 0u;
     m_restirState.restirPtBytes = restirPtEnabled ? restirPtBytes : 0u;
     m_restirState.radianceCacheBytes = radianceCacheEnabled ? radianceCacheBytes : 0u;
-    m_restirState.restirDiReservoirBytes = restirDiEnabled ? restirDiReservoirBytes : 0u;
-    m_restirState.restirDiVisibilityBytes = restirDiEnabled ? restirDiVisibilityBytes : 0u;
-    m_restirState.restirDiNeighborPatternBytes = restirDiEnabled ? restirDiNeighborPatternBytes : 0u;
-    m_restirState.restirDiDebugBytes =
-        (restirDiEnabled && settings.restirDebugEnabled) ? restirDiDebugBytes : 0u;
     m_restirState.causticTransportBytes = causticTransportEnabled ? causticTransportBytes : 0u;
     m_restirState.causticMaxVertices = causticTransportEnabled ? causticMaxVertices : 0u;
     m_restirState.pathGuidingPrivateStorage = pathGuidingEnabled;
     m_restirState.restirPtPrivateStorage = restirPtEnabled;
-    m_restirState.restirDiPrivateStorage = restirDiEnabled;
     m_restirState.radianceCachePrivateStorage = radianceCacheEnabled;
     m_restirState.causticTransportActive = causticTransportEnabled;
     m_restirState.pendingGpuClear =
-        pathGuidingEnabled || restirPtEnabled || restirDiEnabled || radianceCacheEnabled;
+        pathGuidingEnabled || restirPtEnabled || radianceCacheEnabled;
     m_restirState.pendingGpuClear = m_restirState.pendingGpuClear || causticTransportEnabled;
     if (!clearGpuPrivateTransportBuffers(commandBuffer) &&
-        (pathGuidingEnabled || restirPtEnabled || restirDiEnabled || radianceCacheEnabled ||
+        (pathGuidingEnabled || restirPtEnabled || radianceCacheEnabled ||
          causticTransportEnabled)) {
         NSLog(@"[TransportMemory] private resources require a command buffer for initialization");
         return false;
@@ -1132,13 +987,6 @@ bool RenderLoop::ensureRestirStateResources(uint32_t width,
           BytesToMiB(m_restirState.restirPtBytes),
           BytesToMiB(m_restirState.radianceCacheBytes),
           m_restirState.capacity);
-    if (restirDiEnabled) {
-        NSLog(@"[ReSTIR DI] explicit resource set reservoir=%.2f MiB each visibility=%.2f MiB neighbor=%.2f KiB debug=%.2f MiB",
-              BytesToMiB(m_restirState.restirDiReservoirBytes),
-              BytesToMiB(m_restirState.restirDiVisibilityBytes),
-              static_cast<double>(m_restirState.restirDiNeighborPatternBytes) / 1024.0,
-              BytesToMiB(m_restirState.restirDiDebugBytes));
-    }
     rebuildTransportMemoryRegistry(settings);
     return true;
 }
@@ -1150,7 +998,6 @@ void RenderLoop::rebuildTransportMemoryRegistry(const RenderSettings& settings) 
     const HistoryResetReason lastInvalidation = m_transportMemory.lastInvalidationReason();
     const TransportMemoryInvalidationMask allTransport = AllTransportInvalidations();
     const TransportMemoryInvalidationMask frameHistory = FrameHistoryInvalidationMask();
-    const TransportMemoryInvalidationMask lightTransport = LightTransportInvalidationMask();
     const uint32_t pathDepth = PathTracerShaderTypes::kRestirPathReservoirDepthCount;
     const bool restirGiActive =
         settings.restirGiMode == RenderSettings::RestirGiMode::ProductionDiffuse;
@@ -1226,18 +1073,6 @@ void RenderLoop::rebuildTransportMemoryRegistry(const RenderSettings& settings) 
             record.hotPath =
                 settings.mlBackendMode == RenderSettings::MlBackendMode::ReconstructionTiny;
             record.temporaryShared = false;
-        } else if (record.owner == TransportMemoryOwner::RestirDI) {
-            record.targetStorage = TransportMemoryStorageClass::Private;
-            record.byteSizeFormula =
-                record.kind == TransportMemoryKind::RestirDIReservoir
-                    ? "width * height * RestirDIReservoirState"
-                    : (record.name == "ReSTIRDINeighborPattern"
-                           ? "spatialReuseNeighborCount * RestirDINeighborOffset"
-                           : "width * height * RestirDIVisibilityState");
-            record.featureGate = "directLightMode=restir_di* && explicitRestirDi";
-            record.migrationRisk = "high";
-            record.hotPath = true;
-            record.temporaryShared = record.storage == TransportMemoryStorageClass::Shared;
         } else if (record.owner == TransportMemoryOwner::Wavefront) {
             record.targetOwner = TransportMemoryOwner::Wavefront;
             record.targetStorage = record.name == "Wavefront.QueueCounters"
@@ -1259,12 +1094,6 @@ void RenderLoop::rebuildTransportMemoryRegistry(const RenderSettings& settings) 
             record.hotPath = record.name != "Wavefront.QueueCounters";
             record.temporaryShared =
                 record.hotPath && record.storage == TransportMemoryStorageClass::Shared;
-        } else if (record.name == "ReSTIRDIDebugAOVReadback") {
-            record.targetOwner = TransportMemoryOwner::Debug;
-            record.targetStorage = TransportMemoryStorageClass::Staging;
-            record.byteSizeFormula = "width * height * RestirDIDebugAOVState";
-            record.featureGate = "restirDebugEnabled && explicitRestirDi";
-            record.migrationRisk = "low";
         } else if (record.owner == TransportMemoryOwner::Denoiser ||
                    record.owner == TransportMemoryOwner::FrameHistory) {
             record.byteSizeFormula = "width * height * format bytes * history count";
@@ -1323,74 +1152,6 @@ void RenderLoop::rebuildTransportMemoryRegistry(const RenderSettings& settings) 
             record.transportMemoryOwned = record.ownedBuffer != nullptr;
         } else if (record.name == "RadianceCache.WorldGrid") {
             record.ownedBuffer = m_restirState.radianceCache;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "ReSTIRDIReservoirCurrent") {
-            record.ownedBuffer = m_restirState.restirDiCurrent;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "ReSTIRDIReservoirPrevious") {
-            record.ownedBuffer = m_restirState.restirDiPrevious;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "ReSTIRDIReservoirTemporal") {
-            record.ownedBuffer = m_restirState.restirDiTemporal;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "ReSTIRDIReservoirSpatial") {
-            record.ownedBuffer = m_restirState.restirDiSpatial;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "ReSTIRDIVisibility") {
-            record.ownedBuffer = m_restirState.restirDiVisibility;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "ReSTIRDINeighborPattern") {
-            record.ownedBuffer = m_restirState.restirDiNeighborPattern;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "ReSTIRDIDebugAOVReadback") {
-            record.ownedBuffer = m_restirState.restirDiDebug;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "Wavefront.ActiveRays.Current") {
-            record.ownedBuffer = m_wavefront.activeRays[0];
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "Wavefront.ActiveRays.Next") {
-            record.ownedBuffer = m_wavefront.activeRays[1];
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "Wavefront.HitRecords") {
-            record.ownedBuffer = m_wavefront.hitRecords;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "Wavefront.ShadowRays") {
-            record.ownedBuffer = m_wavefront.shadowRays;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "Wavefront.ShadowIndices") {
-            record.ownedBuffer = m_wavefront.shadowIndices;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "Wavefront.PathStates") {
-            record.ownedBuffer = m_wavefront.pathStates;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "Wavefront.RadianceCacheQueryItems") {
-            record.ownedBuffer = m_wavefront.cacheQueryItems;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "Wavefront.RadianceCacheTrainRecords") {
-            record.ownedBuffer = m_wavefront.cacheTrainRecords;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "Wavefront.QueueCounters") {
-            record.ownedBuffer = m_wavefront.queueCounters;
-            record.frameGraphOwned = record.ownedBuffer != nullptr;
-            record.transportMemoryOwned = record.ownedBuffer != nullptr;
-        } else if (record.name == "Wavefront.IndirectDispatchArgs") {
-            record.ownedBuffer = m_wavefront.indirectDispatchArgs;
             record.frameGraphOwned = record.ownedBuffer != nullptr;
             record.transportMemoryOwned = record.ownedBuffer != nullptr;
         }
@@ -1479,212 +1240,14 @@ void RenderLoop::rebuildTransportMemoryRegistry(const RenderSettings& settings) 
                        allTransport);
     }
 
-    const bool restirDiEnabled =
-        ExplicitRestirDiEnabled(settings) && m_explicitRestirDiActiveThisFrame;
-    if (restirDiEnabled && m_restirState.restirDiReservoirBytes > 0u) {
-        registerRecord("ReSTIRDIReservoirCurrent",
-                       TransportMemoryKind::RestirDIReservoir,
-                       TransportMemoryOwner::RestirDI,
-                       width,
-                       height,
-                       1u,
-                       m_restirState.restirDiReservoirBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::CurrentFrame,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       lightTransport);
-        registerRecord("ReSTIRDIReservoirPrevious",
-                       TransportMemoryKind::RestirDIReservoir,
-                       TransportMemoryOwner::RestirDI,
-                       width,
-                       height,
-                       1u,
-                       m_restirState.restirDiReservoirBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::PersistentHistory,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       lightTransport);
-        registerRecord("ReSTIRDIReservoirTemporal",
-                       TransportMemoryKind::RestirDIReservoir,
-                       TransportMemoryOwner::RestirDI,
-                       width,
-                       height,
-                       1u,
-                       m_restirState.restirDiReservoirBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::CurrentFrame,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       lightTransport);
-        registerRecord("ReSTIRDIReservoirSpatial",
-                       TransportMemoryKind::RestirDIReservoir,
-                       TransportMemoryOwner::RestirDI,
-                       width,
-                       height,
-                       1u,
-                       m_restirState.restirDiReservoirBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::CurrentFrame,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       lightTransport);
-    }
-
-    if (restirDiEnabled && m_restirState.restirDiVisibilityBytes > 0u) {
-        registerRecord("ReSTIRDIVisibility",
-                       TransportMemoryKind::VisibilityCache,
-                       TransportMemoryOwner::RestirDI,
-                       width,
-                       height,
-                       1u,
-                       m_restirState.restirDiVisibilityBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::CurrentFrame,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       lightTransport);
-    }
-
-    if (restirDiEnabled && m_restirState.restirDiNeighborPatternBytes > 0u) {
-        registerRecord("ReSTIRDINeighborPattern",
-                       TransportMemoryKind::ReprojectionValidityMask,
-                       TransportMemoryOwner::RestirDI,
-                       std::max<uint32_t>(1u, settings.spatialReuseNeighborCount),
-                       1u,
-                       1u,
-                       m_restirState.restirDiNeighborPatternBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::CurrentFrame,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       lightTransport);
-    }
-
-    if (restirDiEnabled && m_restirState.restirDiDebugBytes > 0u) {
-        registerRecord("ReSTIRDIDebugAOVReadback",
-                       TransportMemoryKind::DebugReadback,
-                       TransportMemoryOwner::Debug,
-                       width,
-                       height,
-                       1u,
-                       m_restirState.restirDiDebugBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::CurrentFrame,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       lightTransport);
-    }
-
-    if (m_wavefront.totalBytes > 0u) {
-        registerRecord("Wavefront.ActiveRays.Current",
-                       TransportMemoryKind::WavefrontQueue,
-                       TransportMemoryOwner::Wavefront,
-                       m_wavefront.width,
-                       m_wavefront.height,
-                       m_wavefront.capacity,
-                       m_wavefront.activeBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::Transient,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       allTransport);
-        registerRecord("Wavefront.ActiveRays.Next",
-                       TransportMemoryKind::WavefrontQueue,
-                       TransportMemoryOwner::Wavefront,
-                       m_wavefront.width,
-                       m_wavefront.height,
-                       m_wavefront.capacity,
-                       m_wavefront.nextBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::Transient,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       allTransport);
-        registerRecord("Wavefront.HitRecords",
-                       TransportMemoryKind::WavefrontQueue,
-                       TransportMemoryOwner::Wavefront,
-                       m_wavefront.width,
-                       m_wavefront.height,
-                       m_wavefront.capacity,
-                       m_wavefront.hitBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::Transient,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       allTransport);
-        registerRecord("Wavefront.ShadowRays",
-                       TransportMemoryKind::WavefrontQueue,
-                       TransportMemoryOwner::Wavefront,
-                       m_wavefront.width,
-                       m_wavefront.height,
-                       m_wavefront.shadowCapacity,
-                       m_wavefront.shadowBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::Transient,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       allTransport);
-        registerRecord("Wavefront.ShadowIndices",
-                       TransportMemoryKind::WavefrontQueue,
-                       TransportMemoryOwner::Wavefront,
-                       m_wavefront.width,
-                       m_wavefront.height,
-                       m_wavefront.shadowCapacity,
-                       m_wavefront.shadowIndexBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::Transient,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       allTransport);
-        registerRecord("Wavefront.PathStates",
-                       TransportMemoryKind::WavefrontQueue,
-                       TransportMemoryOwner::Wavefront,
-                       m_wavefront.width,
-                       m_wavefront.height,
-                       m_wavefront.capacity,
-                       m_wavefront.pathStateBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::Transient,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       allTransport);
-        if (m_wavefront.cacheQueryBytes > 0u) {
-            registerRecord("Wavefront.RadianceCacheQueryItems",
-                           TransportMemoryKind::WavefrontQueue,
-                           TransportMemoryOwner::Wavefront,
-                           m_wavefront.width,
-                           m_wavefront.height,
-                           m_wavefront.capacity,
-                           m_wavefront.cacheQueryBytes,
-                           TransportMemoryStorageClass::Private,
-                           TransportMemoryHistoryPolicy::Transient,
-                           TransportMemoryDebugReadbackPolicy::StagingCopy,
-                           allTransport);
+    // Use the live allocations so optional queues cannot drop out of the registry.
+    for (const auto& allocation : m_transportAllocator.records()) {
+        if (allocation.owner == TransportMemoryOwner::Wavefront) {
+            auto record = allocation;
+            record.confidence = TransportConfidencePlaceholder(lastInvalidation);
+            applyBridgeMetadata(record);
+            m_transportMemory.registerResource(std::move(record));
         }
-        if (m_wavefront.cacheTrainRecordBytes > 0u) {
-            registerRecord("Wavefront.RadianceCacheTrainRecords",
-                           TransportMemoryKind::WavefrontQueue,
-                           TransportMemoryOwner::Wavefront,
-                           m_wavefront.width,
-                           m_wavefront.height,
-                           m_wavefront.capacity,
-                           m_wavefront.cacheTrainRecordBytes,
-                           TransportMemoryStorageClass::Private,
-                           TransportMemoryHistoryPolicy::Transient,
-                           TransportMemoryDebugReadbackPolicy::StagingCopy,
-                           allTransport);
-        }
-        registerRecord("Wavefront.QueueCounters",
-                       TransportMemoryKind::WavefrontQueue,
-                       TransportMemoryOwner::Wavefront,
-                       1u,
-                       1u,
-                       1u,
-                       sizeof(QueueCounters),
-                       TransportMemoryStorageClass::Shared,
-                       TransportMemoryHistoryPolicy::Transient,
-                       TransportMemoryDebugReadbackPolicy::DirectCpuVisible,
-                       allTransport);
-        registerRecord("Wavefront.IndirectDispatchArgs",
-                       TransportMemoryKind::WavefrontQueue,
-                       TransportMemoryOwner::Wavefront,
-                       1u,
-                       1u,
-                       1u,
-                       m_wavefront.indirectDispatchArgsBytes,
-                       TransportMemoryStorageClass::Private,
-                       TransportMemoryHistoryPolicy::Transient,
-                       TransportMemoryDebugReadbackPolicy::StagingCopy,
-                       allTransport);
     }
 
     const uint64_t pixelCount = static_cast<uint64_t>(capacity);
@@ -1799,578 +1362,61 @@ void RenderLoop::rebuildTransportMemoryRegistry(const RenderSettings& settings) 
     }
 }
 
-bool RenderLoop::encodeRestirDiInitializeReservoirs(MTLCommandBufferHandle commandBuffer,
-                                                    const Accumulation& accumulation,
-                                                    const Pipelines& pipelines,
-                                                    const RenderSettings& settings) {
-    const bool restirDiEnabled =
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDi ||
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDiRegirHybrid;
-    if (!restirDiEnabled) {
-        return true;
-    }
-    if (!commandBuffer || !pipelines.restirDiInitializeReservoirs()) {
-        NSLog(@"[ReSTIR DI] initialize reservoirs pipeline unavailable");
-        return false;
-    }
+namespace {
 
-    const CGSize currentSize = accumulation.currentSize();
-    const uint32_t width = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.width));
-    const uint32_t height = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.height));
-    if (!ensureRestirStateResources(width, height, settings, commandBuffer)) {
-        return false;
-    }
-    if (!m_restirState.restirDiCurrent ||
-        !m_restirState.restirDiTemporal ||
-        !m_restirState.restirDiSpatial ||
-        !m_restirState.restirDiVisibility) {
-        NSLog(@"[ReSTIR DI] initialize reservoirs missing explicit resources");
-        return false;
-    }
-
-    id<MTLComputePipelineState> pipeline = pipelines.restirDiInitializeReservoirs();
-    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-    encoder.label = @"ReSTIR DI Initialize Reservoirs";
-    [encoder setComputePipelineState:pipeline];
-
-    RestirDIInitUniforms uniforms{};
-    uniforms.pixelCount = m_restirState.capacity;
-    uniforms.frameIndex = m_frameCounter;
-
-    [encoder setBuffer:m_restirState.restirDiCurrent offset:0 atIndex:0];
-    [encoder setBuffer:m_restirState.restirDiTemporal offset:0 atIndex:1];
-    [encoder setBuffer:m_restirState.restirDiSpatial offset:0 atIndex:2];
-    [encoder setBuffer:m_restirState.restirDiVisibility offset:0 atIndex:3];
-    [encoder setBytes:&uniforms length:sizeof(RestirDIInitUniforms) atIndex:4];
-
-    if ([encoder respondsToSelector:@selector(useResource:usage:)]) {
-        [encoder useResource:m_restirState.restirDiCurrent usage:MTLResourceUsageWrite];
-        [encoder useResource:m_restirState.restirDiTemporal usage:MTLResourceUsageWrite];
-        [encoder useResource:m_restirState.restirDiSpatial usage:MTLResourceUsageWrite];
-        [encoder useResource:m_restirState.restirDiVisibility usage:MTLResourceUsageWrite];
-    }
-
-    const MTLSize threadsPerGrid = MTLSizeMake(m_restirState.capacity, 1u, 1u);
-    const MTLSize threadsPerThreadgroup = PreferredLinearThreadgroupSize(pipeline);
-    [encoder dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
-    [encoder endEncoding];
-    return true;
-}
-
-bool RenderLoop::encodeRestirDiInitialCandidates(MTLCommandBufferHandle commandBuffer,
-                                                 const Accumulation& accumulation,
-                                                 const Pipelines& pipelines,
-                                                 const SceneResources& scene,
-                                                 const RenderSettings& settings) {
-    const bool restirDiEnabled =
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDi ||
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDiRegirHybrid;
-    if (!restirDiEnabled) {
-        return true;
-    }
-    if (!commandBuffer || !pipelines.restirDiInitialCandidates()) {
-        NSLog(@"[ReSTIR DI] initial candidates pipeline unavailable");
-        return false;
-    }
-
-    const CGSize currentSize = accumulation.currentSize();
-    const uint32_t width = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.width));
-    const uint32_t height = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.height));
-    if (!ensureRestirStateResources(width, height, settings, commandBuffer) || !m_restirState.restirDiCurrent) {
-        return false;
-    }
-
-    PathtraceUniforms uniforms = UniformBuilder::buildPathtraceUniforms(
-        settings, accumulation, scene, accumulation.currentSize());
+// The traversal a megakernel integrate dispatch uses (encodeIntegration), also asked before the frame is encoded
+// (megakernelIntegrateVariant), so that both choose the same pipeline.
+TraversalServiceDecision SelectMegakernelIntegrateTraversal(const Pipelines& pipelines,
+                                                            const SceneResources& scene,
+                                                            const RenderSettings& settings,
+                                                            bool encoderSupportsRt) {
     const auto& provider = scene.intersectionProvider();
-    const bool forceSoftwareInitialCandidates =
-        settings.enableSoftwareRayTracing || ForceSoftwareRestirDiInitialCandidates();
-    static bool sLoggedRestirDiInitialSoftwareTraversal = false;
-    if (forceSoftwareInitialCandidates &&
-        provider.mode == PathTracerShaderTypes::IntersectionMode::HardwareRayTracing &&
-        !sLoggedRestirDiInitialSoftwareTraversal) {
-        sLoggedRestirDiInitialSoftwareTraversal = true;
-        NSLog(@"[ReSTIR DI] explicit initial candidates use software traversal by request while HWRT remains active for the frame");
-    }
-    const TraversalServiceDecision traversal = SelectTraversalBackend(
+    return SelectTraversalBackend(
         provider,
         TraversalServiceRequest{
-            .kind = TraversalQueryKind::RestirDiVisibility,
-            .softwareOverride = forceSoftwareInitialCandidates,
-            .hardwarePipelineAvailable = pipelines.restirDiInitialCandidatesHardware() != nil,
-            .hardwareTraversalResourceAvailable = provider.hardware.tlas != nil,
-            .sceneIdentityBuffersAvailable = scene.meshInfoBuffer() != nil &&
-                                             scene.meshVertexBuffer() != nil &&
-                                             scene.meshIndexBuffer() != nil,
-            .encoderSupportsHardwareRaytracing = true,
-        });
-    const bool useHardware = traversal.usesHardware;
-    if (!useHardware) {
-        scene.ensureSoftwareFallbackBvh("ReSTIR DI initial candidates, software traversal");
-    }
-    m_restirDiHardwareTraceActiveThisFrame =
-        m_restirDiHardwareTraceActiveThisFrame || useHardware;
-    uniforms.intersectionMode = static_cast<uint32_t>(traversal.mode);
-    uniforms.frameIndex = m_frameCounter;
-    m_currentPathtraceUniforms = uniforms;
-    m_hasCurrentPathtraceUniforms = true;
-
-    id<MTLBuffer> uniformsBuffer =
-        [m_device newBufferWithBytes:&uniforms
-                              length:sizeof(PathtraceUniforms)
-                             options:MTLResourceStorageModeShared];
-    if (!uniformsBuffer) {
-        NSLog(@"[ReSTIR DI] initial candidates uniform allocation failed");
-        return false;
-    }
-
-    id<MTLComputePipelineState> pipeline = useHardware
-        ? pipelines.restirDiInitialCandidatesHardware()
-        : pipelines.restirDiInitialCandidates();
-    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-    encoder.label = useHardware
-        ? @"ReSTIR DI Initial Candidates (HW)"
-        : @"ReSTIR DI Initial Candidates";
-    [encoder setComputePipelineState:pipeline];
-
-    [encoder setBuffer:uniformsBuffer offset:0 atIndex:0];
-    if (useHardware) {
-        if ([encoder respondsToSelector:@selector(setAccelerationStructure:atBufferIndex:)]) {
-            [encoder setAccelerationStructure:provider.hardware.tlas atBufferIndex:1];
-        }
-        [encoder setBuffer:BufferOrDummy(scene.meshInfoBuffer(), m_dummyBuffer) offset:0 atIndex:2];
-        [encoder setBuffer:BufferOrDummy(scene.triangleBuffer(), m_dummyBuffer) offset:0 atIndex:3];
-        [encoder setBuffer:BufferOrDummy(scene.meshVertexBuffer(), m_dummyBuffer) offset:0 atIndex:4];
-        [encoder setBuffer:BufferOrDummy(scene.meshIndexBuffer(), m_dummyBuffer) offset:0 atIndex:5];
-        [encoder setBuffer:BufferOrDummy(provider.hardware.instanceUserIDBuffer, m_dummyBuffer) offset:0 atIndex:6];
-        [encoder setBuffer:BufferOrDummy(scene.sphereBuffer(), m_dummyBuffer) offset:0 atIndex:7];
-        [encoder setBuffer:BufferOrDummy(scene.rectangleBuffer(), m_dummyBuffer) offset:0 atIndex:8];
-        [encoder setBuffer:BufferOrDummy(scene.materialBuffer(), m_dummyBuffer) offset:0 atIndex:9];
-        [encoder setBuffer:BufferOrDummy(m_statsBuffer, m_dummyBuffer) offset:0 atIndex:10];
-        [encoder setBuffer:BufferOrDummy(provider.software.nodes, m_dummyBuffer) offset:0 atIndex:11];
-        [encoder setBuffer:BufferOrDummy(provider.software.primitiveIndices, m_dummyBuffer) offset:0 atIndex:12];
-        [encoder setBuffer:BufferOrDummy(scene.emissivePrimitivesBuffer(), m_dummyBuffer) offset:0 atIndex:13];
-        [encoder setBuffer:m_restirState.restirDiCurrent offset:0 atIndex:14];
-        [encoder setBuffer:BufferOrDummy(scene.environmentConditionalAliasBuffer(), m_dummyBuffer)
-                    offset:0
-                   atIndex:15];
-        [encoder setBuffer:BufferOrDummy(scene.environmentMarginalAliasBuffer(), m_dummyBuffer)
-                    offset:0
-                   atIndex:16];
-        [encoder setBuffer:BufferOrDummy(scene.environmentPdfBuffer(), m_dummyBuffer) offset:0 atIndex:17];
-    } else {
-        [encoder setBuffer:BufferOrDummy(provider.software.nodes, m_dummyBuffer) offset:0 atIndex:1];
-        [encoder setBuffer:BufferOrDummy(provider.software.primitiveIndices, m_dummyBuffer) offset:0 atIndex:2];
-        [encoder setBuffer:BufferOrDummy(scene.sphereBuffer(), m_dummyBuffer) offset:0 atIndex:3];
-        [encoder setBuffer:BufferOrDummy(scene.materialBuffer(), m_dummyBuffer) offset:0 atIndex:4];
-        [encoder setBuffer:BufferOrDummy(m_statsBuffer, m_dummyBuffer) offset:0 atIndex:5];
-        [encoder setBuffer:BufferOrDummy(scene.rectangleBuffer(), m_dummyBuffer) offset:0 atIndex:6];
-        [encoder setBuffer:BufferOrDummy(scene.triangleBuffer(), m_dummyBuffer) offset:0 atIndex:7];
-        [encoder setBuffer:BufferOrDummy(provider.software.tlasNodes, m_dummyBuffer) offset:0 atIndex:8];
-        [encoder setBuffer:BufferOrDummy(provider.software.tlasPrimitiveIndices, m_dummyBuffer) offset:0 atIndex:9];
-        [encoder setBuffer:BufferOrDummy(provider.software.blasNodes, m_dummyBuffer) offset:0 atIndex:10];
-        [encoder setBuffer:BufferOrDummy(provider.software.blasPrimitiveIndices, m_dummyBuffer) offset:0 atIndex:11];
-        [encoder setBuffer:BufferOrDummy(provider.software.instanceInfoBuffer, m_dummyBuffer) offset:0 atIndex:12];
-        [encoder setBuffer:BufferOrDummy(scene.emissivePrimitivesBuffer(), m_dummyBuffer) offset:0 atIndex:13];
-        [encoder setBuffer:m_restirState.restirDiCurrent offset:0 atIndex:14];
-        [encoder setBuffer:BufferOrDummy(scene.environmentConditionalAliasBuffer(), m_dummyBuffer)
-                    offset:0
-                   atIndex:15];
-        [encoder setBuffer:BufferOrDummy(scene.environmentMarginalAliasBuffer(), m_dummyBuffer)
-                    offset:0
-                   atIndex:16];
-        [encoder setBuffer:BufferOrDummy(scene.environmentPdfBuffer(), m_dummyBuffer) offset:0 atIndex:17];
-    }
-    [encoder setTexture:scene.environmentTexture() atIndex:0];
-
-    if ([encoder respondsToSelector:@selector(useResource:usage:)]) {
-        [encoder useResource:m_restirState.restirDiCurrent usage:MTLResourceUsageWrite];
-        if (useHardware && provider.hardware.tlas) {
-            [encoder useResource:provider.hardware.tlas usage:MTLResourceUsageRead];
-        }
-        if (scene.emissivePrimitivesBuffer()) {
-            [encoder useResource:scene.emissivePrimitivesBuffer() usage:MTLResourceUsageRead];
-        }
-        if (scene.rectangleBuffer()) {
-            [encoder useResource:scene.rectangleBuffer() usage:MTLResourceUsageRead];
-        }
-        if (scene.materialBuffer()) {
-            [encoder useResource:scene.materialBuffer() usage:MTLResourceUsageRead];
-        }
-        if (scene.environmentTexture()) {
-            [encoder useResource:scene.environmentTexture() usage:MTLResourceUsageRead];
-        }
-        if (scene.environmentConditionalAliasBuffer()) {
-            [encoder useResource:scene.environmentConditionalAliasBuffer() usage:MTLResourceUsageRead];
-        }
-        if (scene.environmentMarginalAliasBuffer()) {
-            [encoder useResource:scene.environmentMarginalAliasBuffer() usage:MTLResourceUsageRead];
-        }
-        if (scene.environmentPdfBuffer()) {
-            [encoder useResource:scene.environmentPdfBuffer() usage:MTLResourceUsageRead];
-        }
-    }
-
-    const MTLSize threadsPerGrid = MTLSizeMake(width, height, 1u);
-    NSUInteger threadWidth = std::max<NSUInteger>(pipeline.threadExecutionWidth, 1u);
-    NSUInteger threadHeight = std::max<NSUInteger>(
-        1u, pipeline.maxTotalThreadsPerThreadgroup / threadWidth);
-    MTLSize threadsPerThreadgroup = MTLSizeMake(threadWidth, threadHeight, 1u);
-    threadsPerThreadgroup = PreferredIntegrateThreadgroupSize(pipeline, threadsPerThreadgroup);
-    [encoder dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
-    [encoder endEncoding];
-    return true;
-}
-
-bool RenderLoop::encodeRestirDiTemporalReuse(MTLCommandBufferHandle commandBuffer,
-                                             const Accumulation& accumulation,
-                                             const Pipelines& pipelines,
-                                             const RenderSettings& settings) {
-    const bool restirDiEnabled =
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDi ||
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDiRegirHybrid;
-    if (!restirDiEnabled) {
-        return true;
-    }
-    if (!commandBuffer || !pipelines.restirDiTemporalReuse()) {
-        NSLog(@"[ReSTIR DI] temporal reuse pipeline unavailable");
-        return false;
-    }
-
-    const CGSize currentSize = accumulation.currentSize();
-    const uint32_t width = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.width));
-    const uint32_t height = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.height));
-    if (!ensureRestirStateResources(width, height, settings, commandBuffer) ||
-        !m_restirState.restirDiCurrent ||
-        !m_restirState.restirDiPrevious ||
-        !m_restirState.restirDiTemporal) {
-        NSLog(@"[ReSTIR DI] temporal reuse missing explicit resources");
-        return false;
-    }
-
-    id<MTLComputePipelineState> pipeline = pipelines.restirDiTemporalReuse();
-    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-    encoder.label = @"ReSTIR DI Temporal Reuse";
-    [encoder setComputePipelineState:pipeline];
-
-    RestirDIInitUniforms uniforms{};
-    uniforms.pixelCount = m_restirState.capacity;
-    uniforms.frameIndex = m_frameCounter;
-
-    [encoder setBuffer:m_restirState.restirDiCurrent offset:0 atIndex:0];
-    [encoder setBuffer:m_restirState.restirDiPrevious offset:0 atIndex:1];
-    [encoder setBuffer:m_restirState.restirDiTemporal offset:0 atIndex:2];
-    [encoder setBytes:&uniforms length:sizeof(RestirDIInitUniforms) atIndex:3];
-
-    if ([encoder respondsToSelector:@selector(useResource:usage:)]) {
-        [encoder useResource:m_restirState.restirDiCurrent usage:MTLResourceUsageRead];
-        [encoder useResource:m_restirState.restirDiPrevious usage:MTLResourceUsageRead];
-        [encoder useResource:m_restirState.restirDiTemporal usage:MTLResourceUsageWrite];
-    }
-
-    const MTLSize threadsPerGrid = MTLSizeMake(m_restirState.capacity, 1u, 1u);
-    const MTLSize threadsPerThreadgroup = PreferredLinearThreadgroupSize(pipeline);
-    [encoder dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
-    [encoder endEncoding];
-    return true;
-}
-
-bool RenderLoop::encodeRestirDiSpatialReuse(MTLCommandBufferHandle commandBuffer,
-                                            const Accumulation& accumulation,
-                                            const Pipelines& pipelines,
-                                            const RenderSettings& settings) {
-    const bool restirDiEnabled =
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDi ||
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDiRegirHybrid;
-    if (!restirDiEnabled) {
-        return true;
-    }
-    if (!commandBuffer || !pipelines.restirDiSpatialReuse()) {
-        NSLog(@"[ReSTIR DI] spatial reuse pipeline unavailable");
-        return false;
-    }
-
-    const CGSize currentSize = accumulation.currentSize();
-    const uint32_t width = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.width));
-    const uint32_t height = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.height));
-    if (!ensureRestirStateResources(width, height, settings, commandBuffer) ||
-        !m_restirState.restirDiTemporal ||
-        !m_restirState.restirDiSpatial) {
-        NSLog(@"[ReSTIR DI] spatial reuse missing explicit resources");
-        return false;
-    }
-
-    id<MTLComputePipelineState> pipeline = pipelines.restirDiSpatialReuse();
-    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-    encoder.label = @"ReSTIR DI Spatial Reuse";
-    [encoder setComputePipelineState:pipeline];
-
-    RestirDIInitUniforms uniforms{};
-    uniforms.pixelCount = m_restirState.capacity;
-    uniforms.frameIndex = m_frameCounter;
-    uniforms.reserved0 = width;
-    uniforms.reserved1 = height;
-    uint32_t neighborCount = std::max<uint32_t>(settings.spatialReuseNeighborCount, 1u);
-
-    [encoder setBuffer:m_restirState.restirDiTemporal offset:0 atIndex:0];
-    [encoder setBuffer:m_restirState.restirDiSpatial offset:0 atIndex:1];
-    [encoder setBytes:&uniforms length:sizeof(RestirDIInitUniforms) atIndex:2];
-    [encoder setBytes:&neighborCount length:sizeof(uint32_t) atIndex:3];
-
-    if ([encoder respondsToSelector:@selector(useResource:usage:)]) {
-        [encoder useResource:m_restirState.restirDiTemporal usage:MTLResourceUsageRead];
-        [encoder useResource:m_restirState.restirDiSpatial usage:MTLResourceUsageWrite];
-    }
-
-    const MTLSize threadsPerGrid = MTLSizeMake(width, height, 1u);
-    NSUInteger threadWidth = std::max<NSUInteger>(pipeline.threadExecutionWidth, 1u);
-    NSUInteger threadHeight = std::max<NSUInteger>(
-        1u, pipeline.maxTotalThreadsPerThreadgroup / threadWidth);
-    MTLSize threadsPerThreadgroup = MTLSizeMake(threadWidth, threadHeight, 1u);
-    threadsPerThreadgroup = PreferredIntegrateThreadgroupSize(pipeline, threadsPerThreadgroup);
-    [encoder dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
-    [encoder endEncoding];
-    return true;
-}
-
-bool RenderLoop::encodeRestirDiVisibility(MTLCommandBufferHandle commandBuffer,
-                                          const Accumulation& accumulation,
-                                          const Pipelines& pipelines,
-                                          const SceneResources& scene,
-                                          const RenderSettings& settings) {
-    const bool restirDiEnabled =
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDi ||
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDiRegirHybrid;
-    if (!restirDiEnabled) {
-        return true;
-    }
-    if (!commandBuffer || !pipelines.restirDiVisibility()) {
-        NSLog(@"[ReSTIR DI] visibility pipeline unavailable");
-        return false;
-    }
-
-    const CGSize currentSize = accumulation.currentSize();
-    const uint32_t width = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.width));
-    const uint32_t height = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.height));
-    if (!ensureRestirStateResources(width, height, settings, commandBuffer) ||
-        !m_restirState.restirDiSpatial ||
-        !m_restirState.restirDiVisibility ||
-        !m_restirState.restirDiPrevious) {
-        NSLog(@"[ReSTIR DI] visibility missing explicit resources");
-        return false;
-    }
-
-    PathtraceUniforms uniforms = UniformBuilder::buildPathtraceUniforms(
-        settings, accumulation, scene, accumulation.currentSize());
-    const auto& provider = scene.intersectionProvider();
-    const TraversalServiceDecision traversal = SelectTraversalBackend(
-        provider,
-        TraversalServiceRequest{
-            .kind = TraversalQueryKind::RestirDiVisibility,
+            .kind = TraversalQueryKind::ContinuationRay,
             .softwareOverride = settings.enableSoftwareRayTracing,
-            .hardwarePipelineAvailable = pipelines.restirDiVisibilityHardware() != nil,
+            .hardwarePipelineAvailable = pipelines.integrateHardwareAvailable(),
             .hardwareTraversalResourceAvailable = provider.hardware.tlas != nil,
             .sceneIdentityBuffersAvailable = scene.meshInfoBuffer() != nil &&
                                              scene.meshVertexBuffer() != nil &&
                                              scene.meshIndexBuffer() != nil,
-            .encoderSupportsHardwareRaytracing = true,
+            .encoderSupportsHardwareRaytracing = encoderSupportsRt,
         });
-    const bool useHardware = traversal.usesHardware;
-    // Both kernels read the software BVH: the hardware one re-tests each visible sample in software.
-    scene.ensureSoftwareFallbackBvh("explicit ReSTIR DI visibility");
-    m_restirDiHardwareTraceActiveThisFrame =
-        m_restirDiHardwareTraceActiveThisFrame || useHardware;
-    uniforms.intersectionMode = static_cast<uint32_t>(traversal.mode);
-    uniforms.frameIndex = m_frameCounter;
-    id<MTLBuffer> uniformsBuffer =
-        [m_device newBufferWithBytes:&uniforms
-                              length:sizeof(PathtraceUniforms)
-                             options:MTLResourceStorageModeShared];
-    if (!uniformsBuffer) {
-        NSLog(@"[ReSTIR DI] visibility uniform allocation failed");
-        return false;
-    }
-
-    id<MTLComputePipelineState> pipeline = useHardware
-        ? pipelines.restirDiVisibilityHardware()
-        : pipelines.restirDiVisibility();
-    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-    encoder.label = useHardware ? @"ReSTIR DI Visibility (HW)" : @"ReSTIR DI Visibility";
-    [encoder setComputePipelineState:pipeline];
-
-    [encoder setBuffer:uniformsBuffer offset:0 atIndex:0];
-    if (useHardware) {
-        if ([encoder respondsToSelector:@selector(setAccelerationStructure:atBufferIndex:)]) {
-            [encoder setAccelerationStructure:provider.hardware.tlas atBufferIndex:1];
-        }
-        [encoder setBuffer:BufferOrDummy(scene.meshInfoBuffer(), m_dummyBuffer) offset:0 atIndex:2];
-        [encoder setBuffer:BufferOrDummy(scene.triangleBuffer(), m_dummyBuffer) offset:0 atIndex:3];
-        [encoder setBuffer:BufferOrDummy(scene.meshVertexBuffer(), m_dummyBuffer) offset:0 atIndex:4];
-        [encoder setBuffer:BufferOrDummy(scene.meshIndexBuffer(), m_dummyBuffer) offset:0 atIndex:5];
-        [encoder setBuffer:BufferOrDummy(provider.hardware.instanceUserIDBuffer, m_dummyBuffer) offset:0 atIndex:6];
-        [encoder setBuffer:BufferOrDummy(scene.sphereBuffer(), m_dummyBuffer) offset:0 atIndex:7];
-        [encoder setBuffer:BufferOrDummy(scene.rectangleBuffer(), m_dummyBuffer) offset:0 atIndex:8];
-        [encoder setBuffer:BufferOrDummy(scene.materialBuffer(), m_dummyBuffer) offset:0 atIndex:9];
-        [encoder setBuffer:BufferOrDummy(m_statsBuffer, m_dummyBuffer) offset:0 atIndex:10];
-        [encoder setBuffer:BufferOrDummy(provider.software.nodes, m_dummyBuffer) offset:0 atIndex:11];
-        [encoder setBuffer:BufferOrDummy(provider.software.primitiveIndices, m_dummyBuffer) offset:0 atIndex:12];
-        [encoder setBuffer:m_restirState.restirDiSpatial offset:0 atIndex:13];
-        [encoder setBuffer:m_restirState.restirDiVisibility offset:0 atIndex:14];
-        [encoder setBuffer:m_restirState.restirDiPrevious offset:0 atIndex:15];
-        [encoder setBuffer:BufferOrDummy(provider.software.tlasNodes, m_dummyBuffer) offset:0 atIndex:16];
-        [encoder setBuffer:BufferOrDummy(provider.software.tlasPrimitiveIndices, m_dummyBuffer) offset:0 atIndex:17];
-        [encoder setBuffer:BufferOrDummy(provider.software.blasNodes, m_dummyBuffer) offset:0 atIndex:18];
-        [encoder setBuffer:BufferOrDummy(provider.software.blasPrimitiveIndices, m_dummyBuffer) offset:0 atIndex:19];
-        [encoder setBuffer:BufferOrDummy(provider.software.instanceInfoBuffer, m_dummyBuffer) offset:0 atIndex:20];
-    } else {
-        [encoder setBuffer:BufferOrDummy(provider.software.nodes, m_dummyBuffer) offset:0 atIndex:1];
-        [encoder setBuffer:BufferOrDummy(provider.software.primitiveIndices, m_dummyBuffer) offset:0 atIndex:2];
-        [encoder setBuffer:BufferOrDummy(scene.sphereBuffer(), m_dummyBuffer) offset:0 atIndex:3];
-        [encoder setBuffer:BufferOrDummy(scene.materialBuffer(), m_dummyBuffer) offset:0 atIndex:4];
-        [encoder setBuffer:BufferOrDummy(m_statsBuffer, m_dummyBuffer) offset:0 atIndex:5];
-        [encoder setBuffer:BufferOrDummy(scene.rectangleBuffer(), m_dummyBuffer) offset:0 atIndex:6];
-        [encoder setBuffer:BufferOrDummy(scene.triangleBuffer(), m_dummyBuffer) offset:0 atIndex:7];
-        [encoder setBuffer:BufferOrDummy(provider.software.tlasNodes, m_dummyBuffer) offset:0 atIndex:8];
-        [encoder setBuffer:BufferOrDummy(provider.software.tlasPrimitiveIndices, m_dummyBuffer) offset:0 atIndex:9];
-        [encoder setBuffer:BufferOrDummy(provider.software.blasNodes, m_dummyBuffer) offset:0 atIndex:10];
-        [encoder setBuffer:BufferOrDummy(provider.software.blasPrimitiveIndices, m_dummyBuffer) offset:0 atIndex:11];
-        [encoder setBuffer:BufferOrDummy(provider.software.instanceInfoBuffer, m_dummyBuffer) offset:0 atIndex:12];
-        [encoder setBuffer:m_restirState.restirDiSpatial offset:0 atIndex:13];
-        [encoder setBuffer:m_restirState.restirDiVisibility offset:0 atIndex:14];
-        [encoder setBuffer:m_restirState.restirDiPrevious offset:0 atIndex:15];
-    }
-
-    if ([encoder respondsToSelector:@selector(useResource:usage:)]) {
-        [encoder useResource:m_restirState.restirDiSpatial usage:MTLResourceUsageRead];
-        [encoder useResource:m_restirState.restirDiVisibility usage:MTLResourceUsageWrite];
-        [encoder useResource:m_restirState.restirDiPrevious usage:MTLResourceUsageWrite];
-        if (useHardware && provider.hardware.tlas) {
-            [encoder useResource:provider.hardware.tlas usage:MTLResourceUsageRead];
-        }
-    }
-
-    const MTLSize threadsPerGrid = MTLSizeMake(width, height, 1u);
-    NSUInteger threadWidth = std::max<NSUInteger>(pipeline.threadExecutionWidth, 1u);
-    NSUInteger threadHeight = std::max<NSUInteger>(
-        1u, pipeline.maxTotalThreadsPerThreadgroup / threadWidth);
-    MTLSize threadsPerThreadgroup = MTLSizeMake(threadWidth, threadHeight, 1u);
-    threadsPerThreadgroup = PreferredIntegrateThreadgroupSize(pipeline, threadsPerThreadgroup);
-    [encoder dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
-    [encoder endEncoding];
-    return true;
 }
 
-bool RenderLoop::encodeRestirDiApplyLighting(MTLCommandBufferHandle commandBuffer,
-                                             const Accumulation& accumulation,
-                                             const Pipelines& pipelines,
-                                             const RenderSettings& settings) {
-    if (!ExplicitRestirDiEnabled(settings)) {
-        return true;
+// Whether every research and debug gate is off, so the hardware megakernel can use its default-features pipeline.
+// The gates come from the settings and do not change between the samples of one frame. liveGates (optional) gets the
+// names of the gates that are on.
+bool MegakernelUsesOnlyDefaultFeatures(const SceneResources& scene,
+                                       const Accumulation& accumulation,
+                                       const RenderSettings& settings,
+                                       std::string* liveGates) {
+    const PathtraceUniforms gateProbe =
+        UniformBuilder::buildPathtraceUniforms(settings, accumulation, scene, accumulation.currentSize());
+    const bool onlyDefault = UniformBuilder::usesOnlyDefaultFeatures(gateProbe);
+    if (!onlyDefault && liveGates) {
+        *liveGates = UniformBuilder::liveFeatureGates(gateProbe);
     }
-    if (!commandBuffer || !pipelines.restirDiApplyLighting()) {
-        NSLog(@"[ReSTIR DI] apply lighting pipeline unavailable");
-        return false;
-    }
-
-    MTLTextureHandle radianceSum = accumulation.radianceSum();
-    if (!radianceSum || !m_restirState.restirDiVisibility) {
-        NSLog(@"[ReSTIR DI] apply lighting missing explicit visibility or radiance target");
-        return false;
-    }
-
-    const CGSize currentSize = accumulation.currentSize();
-    const uint32_t width = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.width));
-    const uint32_t height = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.height));
-    if (!ensureRestirStateResources(width, height, settings, commandBuffer)) {
-        return false;
-    }
-
-    RestirDIInitUniforms uniforms{};
-    uniforms.pixelCount = m_restirState.capacity;
-    uniforms.frameIndex = m_frameCounter;
-    uniforms.reserved0 = width;
-    uniforms.reserved1 = height;
-
-    id<MTLComputePipelineState> pipeline = pipelines.restirDiApplyLighting();
-    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-    encoder.label = @"ReSTIR DI Apply Lighting";
-    [encoder setComputePipelineState:pipeline];
-    [encoder setTexture:radianceSum atIndex:0];
-    [encoder setBuffer:m_restirState.restirDiVisibility offset:0 atIndex:0];
-    [encoder setBytes:&uniforms length:sizeof(RestirDIInitUniforms) atIndex:1];
-    if ([encoder respondsToSelector:@selector(useResource:usage:)]) {
-        [encoder useResource:m_restirState.restirDiVisibility usage:MTLResourceUsageRead];
-        [encoder useResource:radianceSum usage:(MTLResourceUsageRead | MTLResourceUsageWrite)];
-    }
-
-    const MTLSize threadsPerGrid = MTLSizeMake(width, height, 1u);
-    NSUInteger threadWidth = std::max<NSUInteger>(pipeline.threadExecutionWidth, 1u);
-    NSUInteger threadHeight = std::max<NSUInteger>(
-        1u, pipeline.maxTotalThreadsPerThreadgroup / threadWidth);
-    MTLSize threadsPerThreadgroup = MTLSizeMake(threadWidth, threadHeight, 1u);
-    threadsPerThreadgroup = PreferredIntegrateThreadgroupSize(pipeline, threadsPerThreadgroup);
-    [encoder dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
-    [encoder endEncoding];
-    return true;
+    return onlyDefault;
 }
 
-bool RenderLoop::encodeRestirDiDebugAov(MTLCommandBufferHandle commandBuffer,
-                                        const Accumulation& accumulation,
-                                        const Pipelines& pipelines,
-                                        const RenderSettings& settings) {
-    if (!ExplicitRestirDiEnabled(settings) || !settings.restirDebugEnabled) {
-        return true;
+}  // namespace
+
+int RenderLoop::megakernelIntegrateVariant(const Pipelines& pipelines,
+                                           const SceneResources& scene,
+                                           const Accumulation& accumulation,
+                                           const RenderSettings& settings) const {
+    // A compute encoder on a device with hardware ray tracing always takes an acceleration structure.
+    const TraversalServiceDecision traversal =
+        SelectMegakernelIntegrateTraversal(pipelines, scene, settings, /*encoderSupportsRt=*/true);
+    if (!traversal.usesHardware) {
+        return 0;
     }
-    if (!commandBuffer || !pipelines.restirDiDebugAov()) {
-        NSLog(@"[ReSTIR DI] debug AOV pipeline unavailable");
-        return false;
+    if (!pipelines.integrateHardwareAvailable()) {
+        return 1;
     }
-
-    const CGSize currentSize = accumulation.currentSize();
-    const uint32_t width = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.width));
-    const uint32_t height = static_cast<uint32_t>(std::max<CGFloat>(1.0, currentSize.height));
-    if (!ensureRestirStateResources(width, height, settings, commandBuffer) ||
-        !m_restirState.restirDiCurrent ||
-        !m_restirState.restirDiTemporal ||
-        !m_restirState.restirDiSpatial ||
-        !m_restirState.restirDiVisibility ||
-        !m_restirState.restirDiDebug) {
-        NSLog(@"[ReSTIR DI] debug AOV missing explicit resources");
-        return false;
-    }
-
-    RestirDIInitUniforms uniforms{};
-    uniforms.pixelCount = m_restirState.capacity;
-    uniforms.frameIndex = m_frameCounter;
-    uniforms.reserved0 = width;
-    uniforms.reserved1 = height;
-    uint32_t debugView = static_cast<uint32_t>(settings.restirDebugView);
-
-    id<MTLComputePipelineState> pipeline = pipelines.restirDiDebugAov();
-    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-    encoder.label = @"ReSTIR DI Debug AOV";
-    [encoder setComputePipelineState:pipeline];
-    [encoder setBuffer:m_restirState.restirDiCurrent offset:0 atIndex:0];
-    [encoder setBuffer:m_restirState.restirDiTemporal offset:0 atIndex:1];
-    [encoder setBuffer:m_restirState.restirDiSpatial offset:0 atIndex:2];
-    [encoder setBuffer:m_restirState.restirDiVisibility offset:0 atIndex:3];
-    [encoder setBuffer:m_restirState.restirDiDebug offset:0 atIndex:4];
-    [encoder setBytes:&uniforms length:sizeof(RestirDIInitUniforms) atIndex:5];
-    [encoder setBytes:&debugView length:sizeof(uint32_t) atIndex:6];
-
-    if ([encoder respondsToSelector:@selector(useResource:usage:)]) {
-        [encoder useResource:m_restirState.restirDiCurrent usage:MTLResourceUsageRead];
-        [encoder useResource:m_restirState.restirDiTemporal usage:MTLResourceUsageRead];
-        [encoder useResource:m_restirState.restirDiSpatial usage:MTLResourceUsageRead];
-        [encoder useResource:m_restirState.restirDiVisibility usage:MTLResourceUsageRead];
-        [encoder useResource:m_restirState.restirDiDebug usage:MTLResourceUsageWrite];
-    }
-
-    const MTLSize threadsPerGrid = MTLSizeMake(m_restirState.capacity, 1u, 1u);
-    const MTLSize threadsPerThreadgroup = PreferredLinearThreadgroupSize(pipeline);
-    [encoder dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
-    [encoder endEncoding];
-    return true;
+    return MegakernelUsesOnlyDefaultFeatures(scene, accumulation, settings, nullptr) ? 2 : 1;
 }
 
 uint32_t RenderLoop::encodeIntegration(MTLCommandBufferHandle commandBuffer,
@@ -2397,17 +1443,16 @@ uint32_t RenderLoop::encodeIntegration(MTLCommandBufferHandle commandBuffer,
     }
 
     id<MTLComputeCommandEncoder> encoder = nil;
-    if (m_gpuTiming.active &&
-        m_gpuTiming.nextSample + 2u <= m_gpuTiming.sampleCapacity &&
+    if (m_gpuTiming.takeSamples() &&
         [commandBuffer respondsToSelector:@selector(computeCommandEncoderWithDescriptor:)]) {
         MTLComputePassDescriptor* passDescriptor = [MTLComputePassDescriptor computePassDescriptor];
         MTLComputePassSampleBufferAttachmentDescriptor* attachment =
             passDescriptor.sampleBufferAttachments[0];
-        attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)m_gpuTiming.sampleBuffer;
         const uint32_t startSample = m_gpuTiming.nextSample++;
         const uint32_t endSample = m_gpuTiming.nextSample++;
-        attachment.startOfEncoderSampleIndex = startSample;
-        attachment.endOfEncoderSampleIndex = endSample;
+        attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)m_gpuTiming.bufferForSample(startSample);
+        attachment.startOfEncoderSampleIndex = startSample % GpuTimingState::kSamplesPerBuffer;
+        attachment.endOfEncoderSampleIndex = endSample % GpuTimingState::kSamplesPerBuffer;
         m_gpuTiming.ranges.push_back(
             {GpuTimingBucket::FusedIntegrate, "Megakernel Integrate", startSample, endSample});
         encoder = [commandBuffer computeCommandEncoderWithDescriptor:passDescriptor];
@@ -2419,22 +1464,19 @@ uint32_t RenderLoop::encodeIntegration(MTLCommandBufferHandle commandBuffer,
     const auto& provider = scene.intersectionProvider();
     bool encoderSupportsRt =
         [encoder respondsToSelector:@selector(setAccelerationStructure:atBufferIndex:)];
-    const TraversalServiceDecision traversal = SelectTraversalBackend(
-        provider,
-        TraversalServiceRequest{
-            .kind = TraversalQueryKind::ContinuationRay,
-            .softwareOverride = settings.enableSoftwareRayTracing,
-            .hardwarePipelineAvailable = pipelines.integrateHardwareAvailable(),
-            .hardwareTraversalResourceAvailable = provider.hardware.tlas != nil,
-            .sceneIdentityBuffersAvailable = scene.meshInfoBuffer() != nil &&
-                                             scene.meshVertexBuffer() != nil &&
-                                             scene.meshIndexBuffer() != nil,
-            .encoderSupportsHardwareRaytracing = encoderSupportsRt,
-        });
+    const TraversalServiceDecision traversal =
+        SelectMegakernelIntegrateTraversal(pipelines, scene, settings, encoderSupportsRt);
     bool useHardware = traversal.usesHardware;
 
     if (!useHardware) {
-        samplesThisFrame = 1u;
+        const uint32_t testSamples = TestSoftwareMegakernelSamplesPerFrame();
+        samplesThisFrame = testSamples > 0u ? std::min(requestedSamples, testSamples) : 1u;
+        static bool sLoggedTestSoftwareSamples = false;
+        if (testSamples > 0u && !sLoggedTestSoftwareSamples) {
+            sLoggedTestSoftwareSamples = true;
+            NSLog(@"[Megakernel] test mode PT_TEST_SWRT_SAMPLES_PER_FRAME=%u: software traversal runs up to %u samples "
+                  @"per frame (normally 1)", testSamples, testSamples);
+        }
     }
 
     // The hardware megakernel has a default-features specialization with every research and
@@ -2444,10 +1486,7 @@ uint32_t RenderLoop::encodeIntegration(MTLCommandBufferHandle commandBuffer,
     bool useDefaultFeatures = false;
     std::string liveGates;
     if (useHardware && pipelines.integrateHardwareAvailable()) {
-        const PathtraceUniforms gateProbe = UniformBuilder::buildPathtraceUniforms(
-            settings, accumulation, scene, accumulation.currentSize());
-        useDefaultFeatures = UniformBuilder::usesOnlyDefaultFeatures(gateProbe);
-        if (!useDefaultFeatures) liveGates = UniformBuilder::liveFeatureGates(gateProbe);
+        useDefaultFeatures = MegakernelUsesOnlyDefaultFeatures(scene, accumulation, settings, &liveGates);
     }
     const int integrateVariant = !useHardware ? 0 : (useDefaultFeatures ? 2 : 1);
     if (integrateVariant != m_lastIntegrateVariant || liveGates != m_lastLiveGates) {
@@ -2476,7 +1515,8 @@ uint32_t RenderLoop::encodeIntegration(MTLCommandBufferHandle commandBuffer,
     // The software pipeline traces the software BVH, and the general hardware pipeline keeps the software-trace
     // paths that the default-features pipeline folds out.
     if (!useHardware || !useDefaultFeatures) {
-        scene.ensureSoftwareFallbackBvh(useHardware ? "general megakernel pipeline" : "megakernel software traversal");
+        scene.ensureSoftwareFallbackBvh(useHardware ? "general megakernel pipeline" : "megakernel software traversal",
+                                        /*tracesInSoftware=*/!useHardware);
     }
     [encoder setComputePipelineState:selectedPipeline];
 
@@ -2697,37 +1737,21 @@ uint32_t RenderLoop::encodeIntegration(MTLCommandBufferHandle commandBuffer,
         [encoder setBuffer:BufferOrDummy(m_restirState.restirPt, m_dummyBuffer) offset:0 atIndex:24];
     }
 
-    // Dispatch multiple samples
-    for (uint32_t sample = 0; sample < samplesThisFrame; ++sample) {
+    // One sample's uniforms, built as before the sample loop: only frameIndex and sampleCount (and the ReSTIR debug
+    // copy of frameIndex) move from one sample to the next, with accumulation.incrementFrame().
+    auto buildSampleUniforms = [&]() {
         PathtraceUniforms uniforms = UniformBuilder::buildPathtraceUniforms(
             settings, accumulation, scene, accumulation.currentSize());
-        // The megakernel leaves direct light to the explicit ReSTIR DI stage only when that stage is its screen
-        // passes. A wavefront frame handed to the megakernel (encodeWavefrontMegakernelFallback) never ran the
-        // wavefront's explicit stage, so it shades its own direct light, the fused restir_di or hybrid.
-        const bool explicitRestirDiScreenLightingStage =
-            m_explicitRestirDiActiveThisFrame &&
-            !m_restirDiMegakernelIntegratedStageActiveThisFrame &&
-            !m_restirDiWavefrontStageActiveThisFrame;
-        uniforms.explicitRestirDiLightingStage =
-            explicitRestirDiScreenLightingStage ? 1u : 0u;
-        if (explicitRestirDiScreenLightingStage) {
-            uniforms.emissivePrimitiveCount = 0u;
-        }
+        // The megakernel always shades its own direct light (the fused restir_di or the hybrid), also for a wavefront
+        // frame handed to it (encodeWavefrontMegakernelFallback): no explicit stage leaves the light to a later pass.
+        uniforms.explicitRestirDiLightingStage = 0u;
         PathTracerShaderTypes::IntersectionMode modeOverride =
             useHardware ? PathTracerShaderTypes::IntersectionMode::HardwareRayTracing
                         : PathTracerShaderTypes::IntersectionMode::SoftwareBVH;
         uniforms.intersectionMode = static_cast<uint32_t>(modeOverride);
-        id<MTLBuffer> sampleUniformBuffer =
-            [m_device newBufferWithBytes:&uniforms
-                                  length:sizeof(PathtraceUniforms)
-                                 options:MTLResourceStorageModeShared];
-        if (!sampleUniformBuffer) {
-            [encoder endEncoding];
-            NSLog(@"[Megakernel] per-sample uniform allocation failed");
-            return sample;
-        }
-        [sampleUniformBuffers addObject:sampleUniformBuffer];
-
+        return uniforms;
+    };
+    auto bindAccumulationTextures = [&]() {
         [encoder setTexture:accumulation.radianceSum() atIndex:0];
         [encoder setTexture:accumulation.sampleCountTexture() atIndex:1];
         [encoder setTexture:accumulation.albedoBuffer() atIndex:3];
@@ -2739,12 +1763,86 @@ uint32_t RenderLoop::encodeIntegration(MTLCommandBufferHandle commandBuffer,
         [encoder setTexture:accumulation.indirectRadianceSum() atIndex:9];
         [encoder setTexture:accumulation.radianceMomentSum() atIndex:10];
         [encoder setTexture:accumulation.reconstructionMetricBuffer() atIndex:11];
+    };
+
+    // The sample loop: one dispatch runs the frame's samples, each thread looping over them for its pixel, so the frame
+    // waits for its slowest thread once instead of once per sample. It needs no live gate that keeps state between the
+    // samples of different pixels (MegakernelSampleLoopBlockers); the gates come from the settings and do not change
+    // between the samples of a frame, so one build decides.
+    std::string sampleLoopBlockers;
+    if (!settings.megakernelSampleLoop) {
+        sampleLoopBlockers = "--megakernelSampleLoop=0";
+    } else if (MegakernelSampleLoopDisabled()) {
+        sampleLoopBlockers = "PT_DISABLE_MEGAKERNEL_SAMPLE_LOOP";
+    } else {
+        sampleLoopBlockers = MegakernelSampleLoopBlockers(UniformBuilder::buildPathtraceUniforms(
+            settings, accumulation, scene, accumulation.currentSize()));
+    }
+    const bool sampleLoop = sampleLoopBlockers.empty();
+    const std::string sampleLoopState =
+        sampleLoop ? "on, " + std::to_string(samplesThisFrame) : "off (" + sampleLoopBlockers + ")";
+    if (sampleLoopState != m_lastSampleLoopState) {
+        m_lastSampleLoopState = sampleLoopState;
+        if (sampleLoop) {
+            NSLog(@"[Megakernel] sample loop: on, %u samples per dispatch", samplesThisFrame);
+        } else {
+            NSLog(@"[Megakernel] sample loop: off (%s)", sampleLoopBlockers.c_str());
+        }
+    }
+
+    if (sampleLoop) {
+        id<MTLBuffer> loopUniformBuffer =
+            [m_device newBufferWithLength:sizeof(PathtraceUniforms) * samplesThisFrame
+                                  options:MTLResourceStorageModeShared];
+        if (!loopUniformBuffer) {
+            [encoder endEncoding];
+            NSLog(@"[Megakernel] sample-loop uniform allocation failed; frame not dispatched");
+            return 0u;
+        }
+        [sampleUniformBuffers addObject:loopUniformBuffer];
+        auto* sampleUniforms = static_cast<PathtraceUniforms*>([loopUniformBuffer contents]);
+        for (uint32_t sample = 0; sample < samplesThisFrame; ++sample) {
+            sampleUniforms[sample] = buildSampleUniforms();
+            accumulation.incrementFrame();
+        }
+        m_currentPathtraceUniforms = sampleUniforms[samplesThisFrame - 1u];
+        m_hasCurrentPathtraceUniforms = true;
+
+        bindAccumulationTextures();
+        [encoder setBuffer:loopUniformBuffer offset:0 atIndex:0];
+        const uint32_t samplesInDispatch = samplesThisFrame;
+        [encoder setBytes:&samplesInDispatch length:sizeof(samplesInDispatch) atIndex:kIntegrateSamplesInDispatchIndex];
+        MTLSize threadsPerGrid = MTLSizeMake(sampleUniforms[0].width, sampleUniforms[0].height, 1);
+        [encoder dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
+        m_integrateDispatchesThisFrame += 1u;
+        [encoder endEncoding];
+        return samplesThisFrame;
+    }
+
+    // One dispatch per sample.
+    const uint32_t oneSamplePerDispatch = 1u;
+    [encoder setBytes:&oneSamplePerDispatch length:sizeof(oneSamplePerDispatch) atIndex:kIntegrateSamplesInDispatchIndex];
+    for (uint32_t sample = 0; sample < samplesThisFrame; ++sample) {
+        PathtraceUniforms uniforms = buildSampleUniforms();
+        id<MTLBuffer> sampleUniformBuffer =
+            [m_device newBufferWithBytes:&uniforms
+                                  length:sizeof(PathtraceUniforms)
+                                 options:MTLResourceStorageModeShared];
+        if (!sampleUniformBuffer) {
+            [encoder endEncoding];
+            NSLog(@"[Megakernel] per-sample uniform allocation failed");
+            return sample;
+        }
+        [sampleUniformBuffers addObject:sampleUniformBuffer];
+
+        bindAccumulationTextures();
         [encoder setBuffer:sampleUniformBuffer offset:0 atIndex:0];
         m_currentPathtraceUniforms = uniforms;
         m_hasCurrentPathtraceUniforms = true;
 
         MTLSize threadsPerGrid = MTLSizeMake(uniforms.width, uniforms.height, 1);
         [encoder dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
+        m_integrateDispatchesThisFrame += 1u;
 
         accumulation.incrementFrame();
     }
@@ -2773,7 +1871,8 @@ void RenderLoop::logPathSpaceCausticsOnce(const RenderSettings& settings) {
 bool RenderLoop::ensureWavefrontResources(const SceneResources& scene,
                                           const RenderSettings& settings,
                                           uint32_t width,
-                                          uint32_t height) {
+                                          uint32_t height,
+                                          std::string& budgetError) {
     const uint64_t capacity64 = std::max<uint64_t>(1u, static_cast<uint64_t>(width) * static_cast<uint64_t>(height));
     if (capacity64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
         NSLog(@"[Wavefront] render target too large for fixed queue capacity");
@@ -2786,11 +1885,28 @@ bool RenderLoop::ensureWavefrontResources(const SceneResources& scene,
         NSLog(@"[Wavefront] render target too large for fixed shadow queue capacity");
         return false;
     }
+    // PathState.reserved0/1 carry a 16-bit bounce epoch (wavefront_bounce_epoch, queues.metal). Bounce d of a
+    // sample has epoch (d + 1) & 0xFFFF, so the epochs of one sample stay distinct up to 65536 bounces.
+    // reserved0 keeps the shadow slot count of a bounce in 16 bits, so the stride must fit in them.
+    constexpr uint32_t kWavefrontMaxEpochDepth = 0x10000u;
+    constexpr uint64_t kWavefrontMaxShadowStride = 0xFFFFu;
+    if (settings.maxDepth > kWavefrontMaxEpochDepth) {
+        NSLog(@"[Wavefront] maxDepth=%u is above the wavefront limit of %u bounces (16-bit bounce epoch in "
+              @"PathState.reserved0/1)", settings.maxDepth, kWavefrontMaxEpochDepth);
+        return false;
+    }
+    if (shadowStride > kWavefrontMaxShadowStride) {
+        NSLog(@"[Wavefront] shadow stride %llu (4 plus %llu exact-NEE point lights) is above the wavefront limit of "
+              @"%llu slots per path (16-bit slot count in PathState.reserved0)",
+              static_cast<unsigned long long>(shadowStride),
+              static_cast<unsigned long long>(shadowStride - kWavefrontShadowCapacityMultiplier),
+              static_cast<unsigned long long>(kWavefrontMaxShadowStride));
+        return false;
+    }
     const uint32_t capacity = static_cast<uint32_t>(capacity64);
     const uint32_t shadowCapacity = static_cast<uint32_t>(shadowCapacity64);
     const bool cacheQueuesEnabled = RadianceCacheActive(settings);
-    const bool resolvedSurfacesEnabled =
-        settings.wavefrontShadeIndirectEnabled || WavefrontShadeIndirectEnabled();
+    const bool resolvedSurfacesEnabled = WavefrontResolvedShadeActive(settings);
     if (m_wavefront.capacity == capacity &&
         m_wavefront.shadowCapacity == shadowCapacity &&
         m_wavefront.width == width &&
@@ -2811,33 +1927,36 @@ bool RenderLoop::ensureWavefrontResources(const SceneResources& scene,
         return true;
     }
 
-    const NSUInteger activeBytes = static_cast<NSUInteger>(capacity64 * sizeof(WavefrontRay));
-    const NSUInteger hitBytes = static_cast<NSUInteger>(capacity64 * sizeof(WavefrontHitRecord));
-    const NSUInteger shadowBytes = static_cast<NSUInteger>(shadowCapacity64 * sizeof(ShadowRay));
-    const NSUInteger shadowIndexBytes = static_cast<NSUInteger>(shadowCapacity64 * sizeof(uint32_t));
-    const NSUInteger pathStateBytes = static_cast<NSUInteger>(capacity64 * sizeof(PathState));
-    const NSUInteger resolvedSurfaceBytes =
-        resolvedSurfacesEnabled
-            ? static_cast<NSUInteger>(capacity64 * sizeof(WavefrontResolvedSurface))
-            : 0u;
-    const NSUInteger cacheWorkBytes =
-        cacheQueuesEnabled
-            ? static_cast<NSUInteger>(capacity64 *
-                                      sizeof(PathTracerShaderTypes::RadianceCacheWorkItem))
-            : 0u;
-    // Radiance cache training records: kRadianceCacheTrainRecordCount per training pixel, and one pixel in
-    // kRadianceCacheTrainingPathStride trains in a frame (shaders/wavefront/kernels.metal).
-    const uint64_t cacheTrainGroups64 =
-        (capacity64 + PathTracerShaderTypes::kRadianceCacheTrainingPathStride - 1u) /
-        PathTracerShaderTypes::kRadianceCacheTrainingPathStride;
-    const NSUInteger cacheTrainRecordBytes =
-        cacheQueuesEnabled
-            ? static_cast<NSUInteger>(cacheTrainGroups64 * PathTracerShaderTypes::kRadianceCacheTrainRecordCount *
-                                      sizeof(PathTracerShaderTypes::RadianceCacheTrainRecord))
-            : 0u;
-    const NSUInteger counterBytes = sizeof(QueueCounters);
-    const NSUInteger indirectDispatchArgsBytes = static_cast<NSUInteger>(3u * sizeof(uint32_t));
+    const auto sizes = WavefrontQueueSizesFor(capacity, shadowCapacity, cacheQueuesEnabled, resolvedSurfacesEnabled);
+    // Replacement discards transient queues. Drop all three owners before measuring, including
+    // the registry's buffer references. Metal may still retain buffers for submitted commands.
+    if (m_wavefront.totalBytes > 0u) {
+        m_wavefront = {};
+        m_transportAllocator.releaseOwner(TransportMemoryOwner::Wavefront);
+        rebuildTransportMemoryRegistry(settings);
+    }
+    // Use the larger reading to cover Metal allocations that have not been touched yet.
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) {
+        budgetError = "Wavefront render refused. Cannot measure process footprint for " +
+                      std::to_string(sizes.totalBytes()) + " queue bytes under the " +
+                      std::to_string(kRenderMemoryCapBytes) + " byte render cap.";
+        return false;
+    }
+    const uint64_t inUse = std::max<uint64_t>(info.phys_footprint, CurrentAllocatedSizeBytes(m_device));
+    if (!sizes.fits(inUse)) {
+        budgetError = "Wavefront render refused. Need " + std::to_string(inUse + sizes.totalBytes()) +
+                      " bytes (" + std::to_string(inUse) + " in use + " + std::to_string(sizes.totalBytes()) +
+                      " for queues). Render cap is " + std::to_string(kRenderMemoryCapBytes) + " bytes.";
+        return false;
+    }
 
+    // Replace the entire owner, including any optional queues just disabled.
+    // Allocate into a staged copy, so a failed allocation leaves no partial set in m_transportAllocator. The
+    // superseded set was already released above, before the cap check, so a failure leaves no wavefront queues.
+    auto pendingAllocator = m_transportAllocator;
+    pendingAllocator.releaseOwner(TransportMemoryOwner::Wavefront);
     auto makeWavefrontBuffer =
         [&](const char* name,
             NSUInteger length,
@@ -2855,54 +1974,59 @@ bool RenderLoop::ensureWavefrontResources(const SceneResources& scene,
         record.width = width;
         record.height = height;
         record.depthOrCellCount = capacity;
+        if (record.name == "Wavefront.ShadowRays" || record.name == "Wavefront.ShadowIndices") {
+            record.depthOrCellCount = shadowCapacity;
+        } else if (record.name == "Wavefront.QueueCounters" || record.name == "Wavefront.IndirectDispatchArgs") {
+            record.width = record.height = record.depthOrCellCount = 1u;
+        }
         record.bytes = static_cast<uint64_t>(length);
         record.history = TransportMemoryHistoryPolicy::Transient;
         record.debug = debug;
         record.invalidatesOn = AllTransportInvalidations();
         record.frameGraphOwned = true;
         record.transportMemoryOwned = true;
-        return m_transportAllocator.allocateBuffer(m_device, record, storage, label);
+        return pendingAllocator.allocateBuffer(m_device, record, storage, label);
     };
 
     MTLBufferHandle active0 = makeWavefrontBuffer("Wavefront.ActiveRays.Current",
-                                                  activeBytes,
+                                                  sizes.activeBytes,
                                                   StorageClass::Private,
                                                   ResourceLifetime::Transient,
                                                   TransportMemoryDebugReadbackPolicy::StagingCopy,
                                                   "TransportMemory.Wavefront.ActiveRays.Current");
     MTLBufferHandle active1 = makeWavefrontBuffer("Wavefront.ActiveRays.Next",
-                                                  activeBytes,
+                                                  sizes.activeBytes,
                                                   StorageClass::Private,
                                                   ResourceLifetime::Transient,
                                                   TransportMemoryDebugReadbackPolicy::StagingCopy,
                                                   "TransportMemory.Wavefront.ActiveRays.Next");
     MTLBufferHandle hits = makeWavefrontBuffer("Wavefront.HitRecords",
-                                               hitBytes,
+                                               sizes.hitBytes,
                                                StorageClass::Private,
                                                ResourceLifetime::Transient,
                                                TransportMemoryDebugReadbackPolicy::StagingCopy,
                                                "TransportMemory.Wavefront.HitRecords");
     MTLBufferHandle shadows = makeWavefrontBuffer("Wavefront.ShadowRays",
-                                                  shadowBytes,
+                                                  sizes.shadowBytes,
                                                   StorageClass::Private,
                                                   ResourceLifetime::Transient,
                                                   TransportMemoryDebugReadbackPolicy::StagingCopy,
                                                   "TransportMemory.Wavefront.ShadowRays");
     MTLBufferHandle shadowIndices = makeWavefrontBuffer("Wavefront.ShadowIndices",
-                                                        shadowIndexBytes,
+                                                        sizes.shadowIndexBytes,
                                                         StorageClass::Private,
                                                         ResourceLifetime::Transient,
                                                         TransportMemoryDebugReadbackPolicy::StagingCopy,
                                                         "TransportMemory.Wavefront.ShadowIndices");
     MTLBufferHandle pathStates = makeWavefrontBuffer("Wavefront.PathStates",
-                                                     pathStateBytes,
+                                                     sizes.pathStateBytes,
                                                      StorageClass::Private,
                                                      ResourceLifetime::Transient,
                                                      TransportMemoryDebugReadbackPolicy::StagingCopy,
                                                      "TransportMemory.Wavefront.PathStates");
     MTLBufferHandle cacheQueryItems = cacheQueuesEnabled
         ? makeWavefrontBuffer("Wavefront.RadianceCacheQueryItems",
-                              cacheWorkBytes,
+                              sizes.cacheWorkBytes,
                               StorageClass::Private,
                               ResourceLifetime::Transient,
                               TransportMemoryDebugReadbackPolicy::StagingCopy,
@@ -2910,7 +2034,7 @@ bool RenderLoop::ensureWavefrontResources(const SceneResources& scene,
         : nil;
     MTLBufferHandle cacheTrainRecords = cacheQueuesEnabled
         ? makeWavefrontBuffer("Wavefront.RadianceCacheTrainRecords",
-                              cacheTrainRecordBytes,
+                              sizes.cacheTrainRecordBytes,
                               StorageClass::Private,
                               ResourceLifetime::Transient,
                               TransportMemoryDebugReadbackPolicy::StagingCopy,
@@ -2919,20 +2043,20 @@ bool RenderLoop::ensureWavefrontResources(const SceneResources& scene,
     MTLBufferHandle resolvedSurfaces =
         resolvedSurfacesEnabled
             ? makeWavefrontBuffer("Wavefront.ResolvedSurfaces",
-                                  resolvedSurfaceBytes,
+                                  sizes.resolvedSurfaceBytes,
                                   StorageClass::Private,
                                   ResourceLifetime::Transient,
                                   TransportMemoryDebugReadbackPolicy::StagingCopy,
                                   "TransportMemory.Wavefront.ResolvedSurfaces")
             : nil;
     MTLBufferHandle counters = makeWavefrontBuffer("Wavefront.QueueCounters",
-                                                   counterBytes,
+                                                   sizes.counterBytes,
                                                    StorageClass::Shared,
                                                    ResourceLifetime::DebugReadback,
                                                    TransportMemoryDebugReadbackPolicy::DirectCpuVisible,
                                                    "TransportMemory.Wavefront.QueueCounters");
     MTLBufferHandle indirectArgs = makeWavefrontBuffer("Wavefront.IndirectDispatchArgs",
-                                                       indirectDispatchArgsBytes,
+                                                       sizes.indirectDispatchArgsBytes,
                                                        StorageClass::Private,
                                                        ResourceLifetime::Transient,
                                                        TransportMemoryDebugReadbackPolicy::StagingCopy,
@@ -2944,6 +2068,7 @@ bool RenderLoop::ensureWavefrontResources(const SceneResources& scene,
         return false;
     }
 
+    m_transportAllocator = std::move(pendingAllocator);
     m_wavefront.activeRays[0] = active0;
     m_wavefront.activeRays[1] = active1;
     m_wavefront.hitRecords = hits;
@@ -2964,26 +2089,24 @@ bool RenderLoop::ensureWavefrontResources(const SceneResources& scene,
     m_wavefront.shadowCapacity = shadowCapacity;
     m_wavefront.cacheQueuesEnabled = cacheQueuesEnabled;
     m_wavefront.resolvedSurfacesEnabled = resolvedSurfacesEnabled;
-    m_wavefront.activeBytes = activeBytes;
-    m_wavefront.nextBytes = activeBytes;
-    m_wavefront.hitBytes = hitBytes;
-    m_wavefront.shadowBytes = shadowBytes;
-    m_wavefront.shadowIndexBytes = shadowIndexBytes;
-    m_wavefront.pathStateBytes = pathStateBytes;
-    m_wavefront.cacheQueryBytes = cacheWorkBytes;
-    m_wavefront.cacheTrainRecordBytes = cacheTrainRecordBytes;
-    m_wavefront.resolvedSurfaceBytes = resolvedSurfaceBytes;
-    m_wavefront.indirectDispatchArgsBytes = indirectDispatchArgsBytes;
-    m_wavefront.totalBytes =
-        static_cast<uint64_t>(activeBytes) * 2u +
-        static_cast<uint64_t>(hitBytes) +
-        static_cast<uint64_t>(shadowBytes) +
-        static_cast<uint64_t>(shadowIndexBytes) +
-        static_cast<uint64_t>(pathStateBytes) +
-        static_cast<uint64_t>(cacheWorkBytes) * 2u +
-        static_cast<uint64_t>(resolvedSurfaceBytes) +
-        static_cast<uint64_t>(counterBytes) +
-        static_cast<uint64_t>(indirectDispatchArgsBytes);
+    m_wavefront.activeBytes = sizes.activeBytes;
+    m_wavefront.nextBytes = sizes.activeBytes;
+    m_wavefront.hitBytes = sizes.hitBytes;
+    m_wavefront.shadowBytes = sizes.shadowBytes;
+    m_wavefront.shadowIndexBytes = sizes.shadowIndexBytes;
+    m_wavefront.pathStateBytes = sizes.pathStateBytes;
+    m_wavefront.cacheQueryBytes = sizes.cacheWorkBytes;
+    m_wavefront.cacheTrainRecordBytes = sizes.cacheTrainRecordBytes;
+    m_wavefront.resolvedSurfaceBytes = sizes.resolvedSurfaceBytes;
+    m_wavefront.indirectDispatchArgsBytes = sizes.indirectDispatchArgsBytes;
+    // The total sums the allocator records of owner Wavefront. The cap check above sizes the queues with
+    // WavefrontQueueSizesFor, so a new queue must be added there as well as allocated here.
+    m_wavefront.totalBytes = 0u;
+    for (const auto& record : m_transportAllocator.records()) {
+        if (record.owner == TransportMemoryOwner::Wavefront) {
+            m_wavefront.totalBytes += record.bytes;
+        }
+    }
     m_wavefront.budgetBytes = scene.recommendedMaxWorkingSetSizeBytes();
 
     const double budgetUsagePct =
@@ -3025,9 +2148,6 @@ uint32_t RenderLoop::encodeWavefrontMegakernelFallback(const char* reason,
     // direct light instead (an unbiased estimate of the same light). Say so in the log and the render metadata.
     m_wavefrontExplicitRestirDiRanFused = m_restirDiWavefrontStageActiveThisFrame;
     if (m_wavefrontExplicitRestirDiRanFused) {
-        // No explicit stage runs this frame: encodeIntegration must not ask ensureRestirStateResources for its
-        // reservoirs (their allocation may be what failed) or leave direct light to it.
-        m_explicitRestirDiActiveThisFrame = false;
         m_restirDiPathStatus = "fused_megakernel_wavefront_fallback";
         if (!m_loggedWavefrontExplicitRestirDiRanFused) {
             m_loggedWavefrontExplicitRestirDiRanFused = true;
@@ -3042,22 +2162,22 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                                      Accumulation& accumulation,
                                      const Pipelines& pipelines,
                                      const SceneResources& scene,
-                                     const RenderSettings& settings) {
+                                     const RenderSettings& settings,
+                                     std::string& budgetError) {
     const auto makeEncoder = [&](GpuTimingBucket bucket,
                                  NSString* label,
                                  const char* passName = nullptr) -> id<MTLComputeCommandEncoder> {
         id<MTLComputeCommandEncoder> encoder = nil;
-        if (m_gpuTiming.active &&
-            m_gpuTiming.nextSample + 2u <= m_gpuTiming.sampleCapacity &&
+        if (m_gpuTiming.takeSamples() &&
             [commandBuffer respondsToSelector:@selector(computeCommandEncoderWithDescriptor:)]) {
             MTLComputePassDescriptor* passDescriptor = [MTLComputePassDescriptor computePassDescriptor];
             MTLComputePassSampleBufferAttachmentDescriptor* attachment =
                 passDescriptor.sampleBufferAttachments[0];
-            attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)m_gpuTiming.sampleBuffer;
             const uint32_t startSample = m_gpuTiming.nextSample++;
             const uint32_t endSample = m_gpuTiming.nextSample++;
-            attachment.startOfEncoderSampleIndex = startSample;
-            attachment.endOfEncoderSampleIndex = endSample;
+            attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)m_gpuTiming.bufferForSample(startSample);
+            attachment.startOfEncoderSampleIndex = startSample % GpuTimingState::kSamplesPerBuffer;
+            attachment.endOfEncoderSampleIndex = endSample % GpuTimingState::kSamplesPerBuffer;
             std::string timingPassName;
             if (passName && passName[0] != '\0') {
                 timingPassName = passName;
@@ -3115,7 +2235,10 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
         return encodeWavefrontMegakernelFallback("ReSTIR state allocation failed", commandBuffer, accumulation,
                                                  pipelines, scene, settings);
     }
-    if (!ensureWavefrontResources(scene, settings, width, height)) {
+    if (!ensureWavefrontResources(scene, settings, width, height, budgetError)) {
+        if (!budgetError.empty()) {
+            return 0u;
+        }
         return encodeWavefrontMegakernelFallback("queue allocation failed", commandBuffer, accumulation,
                                                  pipelines, scene, settings);
     }
@@ -3164,12 +2287,11 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
     const bool canHardwareIntersect = intersectTraversal.usesHardware;
     const bool canHardwareShadow = shadowTraversal.usesHardware;
     if (!canHardwareIntersect || !canHardwareShadow) {
-        scene.ensureSoftwareFallbackBvh("wavefront software traversal");
+        scene.ensureSoftwareFallbackBvh("wavefront software traversal", /*tracesInSoftware=*/true);
     }
     const uint32_t requestedSamples = std::max<uint32_t>(1u, settings.samplesPerFrame);
     const bool wavefrontCompactionEnabled = WavefrontCompactionEnabled(settings);
-    const bool guardedShadeIndirect =
-        settings.wavefrontShadeIndirectEnabled || WavefrontShadeIndirectEnabled();
+    const bool guardedShadeIndirect = WavefrontResolvedShadeActive(settings);
     const bool guardedShadeIndirectProbe =
         settings.wavefrontShadeIndirectProbeEnabled || WavefrontShadeIndirectProbeEnabled();
     const bool guardedShadeSurfaceProbe =
@@ -3182,12 +2304,12 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
         settings.wavefrontShadeBsdfProbeEnabled || WavefrontShadeBsdfProbeEnabled();
     const bool guardedShadeClosureProbe =
         settings.wavefrontShadeClosureProbeEnabled || WavefrontShadeClosureProbeEnabled();
-    // Indexed shadow threads write whole PathState objects and can race when
-    // several exact points target one path. Use the existing serial per-path
-    // shadow kernel for this option; default/no-point dispatch is unchanged.
+    // The indexed shadow kernels run one thread per path that has shadow rays
+    // (wavefrontBuildShadowIndicesKernel lists paths, not rays). A thread
+    // handles all slots of its path and writes that PathState once, so several
+    // shadow rays per path (exact points, multiple lights) cannot race.
     const bool guardedShadowIndirect =
-        (settings.wavefrontShadowIndirectEnabled || WavefrontShadowIndirectEnabled()) &&
-        !(settings.referencePointExactNee && scene.zeroRadiusReferencePointLightCount() > 0u);
+        settings.wavefrontShadowIndirectEnabled || WavefrontShadowIndirectEnabled();
     uint32_t samplesThisFrame = requestedSamples;
     if (!canHardwareIntersect) {
         samplesThisFrame = 1u;
@@ -3218,6 +2340,7 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
         }
         [encoder dispatchThreads:resetThreads threadsPerThreadgroup:resetThreads];
         [encoder endEncoding];
+        ++m_wavefrontBuildArgsEncodesThisFrame;
         return true;
     };
     auto dispatchWavefrontStage = [&](id<MTLComputeCommandEncoder> encoder,
@@ -3240,13 +2363,10 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
         [NSMutableArray arrayWithCapacity:samplesThisFrame];
 
     for (uint32_t sample = 0; sample < samplesThisFrame; ++sample) {
-        PathtraceUniforms uniforms = UniformBuilder::buildPathtraceUniforms(
+        PathtraceUniforms uniforms = UniformBuilder::buildWavefrontPathtraceUniforms(
             settings, accumulation, scene, accumulation.currentSize());
         uniforms.explicitRestirDiLightingStage =
             m_explicitRestirDiActiveThisFrame ? 1u : 0u;
-        if (m_explicitRestirDiActiveThisFrame && !m_restirDiWavefrontStageActiveThisFrame) {
-            uniforms.emissivePrimitiveCount = 0u;
-        }
         uniforms.executionMode =
             static_cast<uint32_t>(PathTracerShaderTypes::RenderExecutionMode::Wavefront);
         uniforms.intersectionMode = static_cast<uint32_t>(
@@ -3318,14 +2438,13 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                     makeEncoder(GpuTimingBucket::ShadowQueue,
                                 @"Wavefront Prepare Iteration",
                                 "Wavefront Prepare Intersections");
+                // One thread: it resets the bounce's queue counters and bumps the bounce epoch. It used to clear
+                // PathState.reserved0/1 over the full grid every bounce (about 14% of the default wavefront GPU
+                // time on helmet and ajax); those words now carry the epoch (shaders/wavefront/queues.metal).
                 [encoder setComputePipelineState:pipelines.wavefrontPrepareIteration()];
                 [encoder setBuffer:m_wavefront.queueCounters offset:0 atIndex:0];
                 [encoder setBuffer:m_statsBuffer offset:0 atIndex:1];
-                [encoder setBuffer:m_wavefront.pathStates offset:0 atIndex:2];
-                [encoder setBuffer:sampleUniformBuffer offset:0 atIndex:3];
-                const MTLSize threadsPerThreadgroup =
-                    PreferredLinearThreadgroupSize(pipelines.wavefrontPrepareIteration());
-                [encoder dispatchThreads:fullGrid threadsPerThreadgroup:threadsPerThreadgroup];
+                [encoder dispatchThreads:resetThreads threadsPerThreadgroup:resetThreads];
                 [encoder endEncoding];
             }
 
@@ -3387,6 +2506,8 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                 [encoder setBuffer:BufferOrDummy(scene.materialTextureInfoBuffer(), m_dummyBuffer)
                            offset:0 atIndex:19];
                 [encoder setBuffer:m_materialResourcesArgumentBuffer offset:0 atIndex:23];
+                // The path states: the intersect loop passes BLEND holes with the path's random numbers.
+                [encoder setBuffer:m_wavefront.pathStates offset:0 atIndex:20];
                 if ([encoder respondsToSelector:@selector(useResource:usage:)]) {
                     if (m_materialResourcesArgumentBuffer) {
                         [encoder useResource:m_materialResourcesArgumentBuffer usage:MTLResourceUsageRead];
@@ -3720,6 +2841,14 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                           @"in the background, or its build failed)");
                 } else {
                     NSLog(@"[Wavefront] shade pipeline: general (gates on: %s)", shadeLiveGates.c_str());
+                }
+            }
+            if (settings.enableMnee) {
+                static bool sLoggedWavefrontMneeInert = false;
+                if (!sLoggedWavefrontMneeInert) {
+                    sLoggedWavefrontMneeInert = true;
+                    NSLog(@"[Wavefront] warning: enableMnee has no effect on the wavefront: bounce MNEE runs on the "
+                          @"megakernel and on Embree only");
                 }
             }
             const MTLSize shadeThreadsPerThreadgroup =
@@ -4298,6 +3427,11 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                             [argumentEncoder setBuffer:BufferOrDummy(causticTransport, m_dummyBuffer)
                                                 offset:(causticTransport ? causticResultOffset : 0u)
                                                atIndex:PathTracerShaderTypes::kMaterialResourceCausticConnectionResultIndex];
+                            if (useResolvedShade && m_wavefront.resolvedSurfaces) {
+                                [argumentEncoder setBuffer:m_wavefront.resolvedSurfaces
+                                                    offset:0
+                                                   atIndex:PathTracerShaderTypes::kMaterialResourceResolvedSurfaceIndex];
+                            }
                             [encoder setBuffer:m_materialResourcesArgumentBuffer offset:0 atIndex:23];
                             if ([encoder respondsToSelector:@selector(useResource:usage:)]) {
                                 [encoder useResource:m_materialResourcesArgumentBuffer
@@ -4364,9 +3498,7 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                 [encoder setBuffer:BufferOrDummy(scene.meshInfoBuffer(), m_dummyBuffer) offset:0 atIndex:14];
                 [encoder setBuffer:BufferOrDummy(scene.meshVertexBuffer(), m_dummyBuffer) offset:0 atIndex:15];
                 [encoder setBuffer:BufferOrDummy(scene.meshIndexBuffer(), m_dummyBuffer) offset:0 atIndex:16];
-                [encoder setBuffer:(useResolvedShade
-                                        ? m_wavefront.resolvedSurfaces
-                                        : BufferOrDummy(scene.materialTextureInfoBuffer(), m_dummyBuffer))
+                [encoder setBuffer:BufferOrDummy(scene.materialTextureInfoBuffer(), m_dummyBuffer)
                            offset:0
                           atIndex:17];
                 [encoder setBuffer:BufferOrDummy(scene.sphereBuffer(), m_dummyBuffer) offset:0 atIndex:19];
@@ -4440,6 +3572,13 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                                                           : pipelines.wavefrontShadow()));
             if (guardedShadowIndirect) {
                 {
+                    // The index build walks this bounce's active ray list, so its dispatch covers the active
+                    // count (the shade's own queue), not the full grid.
+                    const MTLSize threadsPerThreadgroup =
+                        PreferredLinearThreadgroupSize(pipelines.wavefrontBuildShadowIndices());
+                    const bool indexArgsReady = encodeWavefrontDispatchArgs(
+                        static_cast<uint32_t>(PathTracerShaderTypes::WavefrontQueueType::PrimaryRay),
+                        threadsPerThreadgroup);
                     id<MTLComputeCommandEncoder> encoder =
                         makeEncoder(GpuTimingBucket::ShadowQueue,
                                     @"Wavefront Build Shadow Indices",
@@ -4449,14 +3588,13 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                     [encoder setBuffer:m_wavefront.pathStates offset:0 atIndex:1];
                     [encoder setBuffer:m_wavefront.shadowIndices offset:0 atIndex:2];
                     [encoder setBuffer:m_wavefront.queueCounters offset:0 atIndex:3];
-                    const MTLSize threadsPerThreadgroup =
-                        PreferredLinearThreadgroupSize(pipelines.wavefrontBuildShadowIndices());
-                    [encoder dispatchThreads:fullGrid threadsPerThreadgroup:threadsPerThreadgroup];
+                    [encoder setBuffer:m_wavefront.activeRays[currentQueueIndex] offset:0 atIndex:4];
+                    dispatchWavefrontStage(encoder, threadsPerThreadgroup, indexArgsReady);
                     [encoder endEncoding];
                 }
                 useIndirectShadow =
                     encodeWavefrontDispatchArgs(
-                        static_cast<uint32_t>(PathTracerShaderTypes::WavefrontQueueType::ShadowRay),
+                        static_cast<uint32_t>(PathTracerShaderTypes::WavefrontQueueType::ShadowPath),
                         shadowThreadsPerThreadgroup);
             }
 
@@ -4565,8 +3703,6 @@ uint32_t RenderLoop::encodeWavefront(MTLCommandBufferHandle commandBuffer,
                 [encoder setComputePipelineState:pipelines.wavefrontSwapQueues()];
                 [encoder setBuffer:m_wavefront.queueCounters offset:0 atIndex:0];
                 [encoder setBuffer:BufferOrDummy(m_statsBuffer, m_dummyBuffer) offset:0 atIndex:1];
-                [encoder setBuffer:sampleUniformBuffer offset:0 atIndex:2];
-                [encoder setBuffer:m_wavefront.pathStates offset:0 atIndex:3];
                 [encoder dispatchThreads:resetThreads threadsPerThreadgroup:resetThreads];
                 [encoder endEncoding];
             }
@@ -4721,6 +3857,9 @@ bool RenderLoop::deferDenoiseForMemoryPressure(uint32_t frameIndex, uint32_t fre
             m_hasDenoisedOutput = false;
             m_denoiseFailureStreak = std::min(m_denoiseFailureStreak + 1u, 6u);
             m_nextDenoiseAttemptFrame = frameIndex + std::max(30u, frequency * (1u << m_denoiseFailureStreak));
+            // The denoiser's own buffers and the worker's filter count in currentAllocatedSize; while deferred they
+            // would only keep it above the resume threshold. Both callers reach here with no denoise in flight.
+            m_denoiser->releaseMetalStagingBuffers();
             return true;
         }
         if (m_denoiseFailureStreak > 0u && currentAllocated > resumeThreshold) {
@@ -5047,17 +4186,16 @@ void RenderLoop::encodePresentation(MTLCommandBufferHandle commandBuffer,
                                     const Pipelines& pipelines) {
     
     id<MTLComputeCommandEncoder> encoder = nil;
-    if (m_gpuTiming.active &&
-        m_gpuTiming.nextSample + 2u <= m_gpuTiming.sampleCapacity &&
+    if (m_gpuTiming.takeSamples() &&
         [commandBuffer respondsToSelector:@selector(computeCommandEncoderWithDescriptor:)]) {
         MTLComputePassDescriptor* passDescriptor = [MTLComputePassDescriptor computePassDescriptor];
         MTLComputePassSampleBufferAttachmentDescriptor* attachment =
             passDescriptor.sampleBufferAttachments[0];
-        attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)m_gpuTiming.sampleBuffer;
         const uint32_t startSample = m_gpuTiming.nextSample++;
         const uint32_t endSample = m_gpuTiming.nextSample++;
-        attachment.startOfEncoderSampleIndex = startSample;
-        attachment.endOfEncoderSampleIndex = endSample;
+        attachment.sampleBuffer = (id<MTLCounterSampleBuffer>)m_gpuTiming.bufferForSample(startSample);
+        attachment.startOfEncoderSampleIndex = startSample % GpuTimingState::kSamplesPerBuffer;
+        attachment.endOfEncoderSampleIndex = endSample % GpuTimingState::kSamplesPerBuffer;
         m_gpuTiming.ranges.push_back(
             {GpuTimingBucket::Presentation, "Path Tracer Present", startSample, endSample});
         encoder = [commandBuffer computeCommandEncoderWithDescriptor:passDescriptor];
@@ -5190,6 +4328,7 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
     FrameResult result{};
     m_wavefrontMegakernelFallback = "none";
     m_wavefrontMegakernelFallbackThisFrame = false;
+    m_wavefrontBuildArgsEncodesThisFrame = 0u;
     m_wavefrontExplicitRestirDiRanFused = false;
     bool hardwareDebugSoftwareFallbackEnabled = false;
 #if PT_DEBUG_TOOLS
@@ -5207,36 +4346,27 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
     const bool explicitRestirDiRequested =
         restirDiRequested && !fusedRestirDiReference &&
         (context.headless() || InteractiveExplicitRestirDiEnabled());
-    // On the megakernel, restir_di's explicit passes would run as screen passes, which read no material textures,
-    // normal maps or occlusion and give wrong light (0.0625 of the exact value on an analytic case). They are refused:
-    // headless runs stop before rendering (main_headless.mm), and the window logs it once and keeps the fused
-    // restir_di. The hybrid's explicit stage on the megakernel and the wavefront's explicit stage are exact.
+    // On the megakernel, restir_di has no explicit stage: the screen passes that ran there read no material textures,
+    // normal maps or occlusion, gave wrong light (0.0625 of the exact value on an analytic case) and are deleted. The
+    // request is refused: headless runs stop before rendering (main_headless.mm), and the window logs it once and
+    // keeps the fused restir_di. The wavefront's explicit stage and the hybrid's integrated stage on the megakernel are
+    // exact. The megakernel runs the hybrid's integrated stage with or without the explicit request (encodeIntegration
+    // sets explicitRestirDiLightingStage = 0); there the request changes no dispatch. It sets m_restirDiPathStatus.
     const bool megakernelExplicitRestirDiRefused =
         explicitRestirDiRequested &&
         settings.executionMode == RenderSettings::ExecutionMode::Megakernel &&
         settings.directLightMode == RenderSettings::DirectLightMode::RestirDi;
     if (megakernelExplicitRestirDiRefused && !m_loggedMegakernelExplicitRestirDiRefusal) {
         m_loggedMegakernelExplicitRestirDiRefusal = true;
-        NSLog(@"[ReSTIR DI] Explicit passes refused on the megakernel (its screen passes ignore material textures, "
-              @"normal maps and occlusion); rendering the fused restir_di. The wavefront runs the explicit passes.");
+        NSLog(@"[ReSTIR DI] Explicit passes refused on the megakernel (restir_di has no explicit stage there); "
+              @"rendering the fused restir_di. The wavefront runs the explicit passes.");
     }
     const bool restirDiEnabled = explicitRestirDiRequested && !megakernelExplicitRestirDiRefused;
     const bool restirDiWavefrontStageEnabled =
         restirDiEnabled &&
         settings.executionMode == RenderSettings::ExecutionMode::Wavefront;
-    const bool restirDiMegakernelIntegratedStageEnabled =
-        restirDiEnabled &&
-        settings.executionMode == RenderSettings::ExecutionMode::Megakernel &&
-        settings.directLightMode == RenderSettings::DirectLightMode::RestirDiRegirHybrid;
-    const bool restirDiScreenPassesEnabled =
-        restirDiEnabled &&
-        !restirDiWavefrontStageEnabled &&
-        !restirDiMegakernelIntegratedStageEnabled;
     m_explicitRestirDiActiveThisFrame = restirDiEnabled;
     m_restirDiWavefrontStageActiveThisFrame = restirDiWavefrontStageEnabled;
-    m_restirDiMegakernelIntegratedStageActiveThisFrame =
-        restirDiMegakernelIntegratedStageEnabled;
-    m_restirDiHardwareTraceActiveThisFrame = false;
     // Homogeneous volumes run restir_di and the hybrid as baseline_emissive (UniformBuilder); say so when that starts.
     const bool restirDiDemotedByVolume = RestirDiDemotedByVolume(settings);
     if (restirDiDemotedByVolume && !m_restirDiDemotedByVolume) {
@@ -5251,10 +4381,9 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
     } else if (!restirDiRequested) {
         m_restirDiPathStatus = "off";
     } else if (restirDiEnabled) {
-        m_restirDiPathStatus = restirDiWavefrontStageEnabled
-            ? "explicit_wavefront"
-            : (restirDiMegakernelIntegratedStageEnabled ? "explicit_megakernel_integrated"
-                                                        : "explicit_graph");
+        // Explicit DI runs only as the wavefront stage or the megakernel integrated stage (hybrid).
+        m_restirDiPathStatus = restirDiWavefrontStageEnabled ? "explicit_wavefront"
+                                                             : "explicit_megakernel_integrated";
     } else if (fusedRestirDiReference) {
         m_restirDiPathStatus = "fused_reference";
     } else if (megakernelExplicitRestirDiRefused) {
@@ -5275,8 +4404,9 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
             NSLog(@"[ReSTIR DI] headless validation is rendering the fused/reference shader path "
                   "because ReSTIR debug is disabled or PT_RESTIR_DI_VALIDATE_FUSED_REFERENCE is set.");
         } else {
-            NSLog(@"[ReSTIR DI] interactive explicit DI passes disabled for responsiveness; "
-                  "set PT_ENABLE_INTERACTIVE_EXPLICIT_RESTIR_DI=1 to profile the explicit pass graph in the GUI.");
+            NSLog(@"[ReSTIR DI] the window renders the fused direct light for responsiveness; set "
+                  "PT_ENABLE_INTERACTIVE_EXPLICIT_RESTIR_DI=1 to profile the wavefront's explicit stage in the GUI. "
+                  "The hybrid on the megakernel runs its integrated stage either way.");
         }
     }
     m_lastPassGraph =
@@ -5284,7 +4414,7 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
                              willClearAccumulation,
                              willRebuildScene,
                              hasDisplayPass,
-                             restirDiScreenPassesEnabled);
+                             false);  // no explicit ReSTIR DI confidence inputs in the executed graph
     if (commandBuffer) {
         commandBuffer.label = @"PathTracer FrameGraph";
         [commandBuffer pushDebugGroup:@"FrameGraph"];
@@ -5294,6 +4424,7 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
 
     m_gpuTiming.active = false;
     m_gpuTiming.nextSample = 0u;
+    m_gpuTiming.samplesWanted = 0u;
     m_gpuTiming.ranges.clear();
     m_gpuTiming.lastIntersectMs = 0.0;
     m_gpuTiming.lastShadeMs = 0.0;
@@ -5301,43 +4432,95 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
     m_gpuTiming.lastCompactionMs = 0.0;
     m_gpuTiming.lastFusedIntegrateMs = 0.0;
     m_gpuTiming.lastPresentationMs = 0.0;
-    if (m_gpuTiming.supported && m_gpuTiming.timestampCounterSet) {
+    if (settings.gpuTimingEnabled && !(m_gpuTiming.supported && m_gpuTiming.timestampCounterSet) &&
+        !m_gpuTiming.loggedUnsupported) {
+        NSLog(@"[PerfTiming] --gpuTiming=1 was requested, but GPU timing is not supported here (it needs a headless "
+              @"run on a device with stage-boundary timestamp counters): no encoder is timed and no [Perf] "
+              @"gpuBuckets line is printed.");
+        m_gpuTiming.loggedUnsupported = true;
+    }
+    if (m_gpuTiming.supported && m_gpuTiming.timestampCounterSet && !settings.gpuTimingEnabled) {
+        // Timing is opt-in: the timestamps cost GPU time, which [Perf] gpu= would include.
+        if (!m_gpuTiming.loggedOff) {
+            NSLog(@"[PerfTiming] GPU buckets are off: no encoder is timed. Pass --gpuTiming=1 to time every encoder "
+                  @"(the timestamps add GPU time to [Perf] gpu=).");
+            m_gpuTiming.loggedOff = true;
+        }
+        m_gpuTiming.sampleBuffers.clear();
+        m_gpuTiming.sampleCapacity = 0u;
+        m_gpuTiming.lastRequestedSamples = 0u;
+    }
+    if (m_gpuTiming.supported && m_gpuTiming.timestampCounterSet && settings.gpuTimingEnabled) {
         const uint32_t requestedSamples = std::max<uint32_t>(1u, settings.samplesPerFrame);
         uint32_t dispatchCountEstimate = 0u;
         if (settings.executionMode == RenderSettings::ExecutionMode::Wavefront) {
             const uint32_t depthCount = std::max<uint32_t>(1u, settings.maxDepth);
             const uint32_t compactionDispatches =
                 WavefrontCompactionEnabled(settings) ? depthCount : 0u;
+            // Each indirect flag adds three encoders per bounce: its stage (resolve, or the indexed shadow kernel)
+            // and two dispatch-argument builds. Measured on sponza, 2 samples, depth 12: 151 encoders with the
+            // flags off, 223 with one flag, 295 with both.
+            const bool shadowIndirectActive =
+                settings.wavefrontShadowIndirectEnabled || WavefrontShadowIndirectEnabled();
+            // Each shade probe adds two encoders per bounce: its dispatch-argument build and the probe kernel.
+            const uint32_t shadeProbeCount =
+                ((settings.wavefrontShadeIndirectProbeEnabled || WavefrontShadeIndirectProbeEnabled()) ? 1u : 0u) +
+                ((settings.wavefrontShadeSurfaceProbeEnabled || WavefrontShadeSurfaceProbeEnabled()) ? 1u : 0u) +
+                ((settings.wavefrontShadeMetadataProbeEnabled || WavefrontShadeMetadataProbeEnabled()) ? 1u : 0u) +
+                ((settings.wavefrontShadeScalarProbeEnabled || WavefrontShadeScalarProbeEnabled()) ? 1u : 0u) +
+                ((settings.wavefrontShadeBsdfProbeEnabled || WavefrontShadeBsdfProbeEnabled()) ? 1u : 0u) +
+                ((settings.wavefrontShadeClosureProbeEnabled || WavefrontShadeClosureProbeEnabled()) ? 1u : 0u);
+            const uint32_t perBounce = (restirDiWavefrontStageEnabled ? 7u : 6u) +
+                                       (WavefrontResolvedShadeActive(settings) ? 3u : 0u) +
+                                       (shadowIndirectActive ? 3u : 0u) + 2u * shadeProbeCount;
+            // The radiance cache trains once per sample, after the last bounce.
+            const uint32_t perSample = 3u + (RadianceCacheActive(settings) ? 1u : 0u);
             dispatchCountEstimate =
-                requestedSamples *
-                    (3u + (restirDiWavefrontStageEnabled ? 7u : 6u) * depthCount +
-                     compactionDispatches) +
-                1u;
+                requestedSamples * (perSample + perBounce * depthCount + compactionDispatches) + 1u;
         } else {
             dispatchCountEstimate = requestedSamples + 1u;
         }
-        dispatchCountEstimate += restirDiScreenPassesEnabled ? 6u : 0u;
-        dispatchCountEstimate +=
-            (restirDiScreenPassesEnabled && settings.restirDebugEnabled) ? 1u : 0u;
-        const uint32_t sampleCountNeeded = dispatchCountEstimate * 2u + 8u;
-        if (!m_gpuTiming.sampleBuffer || m_gpuTiming.sampleCapacity < sampleCountNeeded) {
+        // The estimate covers the first frame; capacityHint, what the last timed frame wanted, covers the others.
+        const uint32_t sampleCountNeeded =
+            std::max<uint32_t>(dispatchCountEstimate * 2u + 8u,
+                               m_gpuTiming.capacityHint.load(std::memory_order_relaxed));
+        // Grow when short; shrink only below half of what is held, so a small change does not reallocate.
+        if (m_gpuTiming.sampleBuffers.empty() || m_gpuTiming.sampleCapacity < sampleCountNeeded ||
+            m_gpuTiming.sampleCapacity / 2u > sampleCountNeeded) {
+            const uint32_t previousCapacity = m_gpuTiming.sampleCapacity;
+            const bool logRequest = sampleCountNeeded != m_gpuTiming.lastRequestedSamples;
+            m_gpuTiming.lastRequestedSamples = sampleCountNeeded;
+            m_gpuTiming.sampleBuffers.clear();
+            m_gpuTiming.sampleCapacity = 0u;
             MTLCounterSampleBufferDescriptor* descriptor = [[MTLCounterSampleBufferDescriptor alloc] init];
             descriptor.counterSet = (id<MTLCounterSet>)m_gpuTiming.timestampCounterSet;
             descriptor.storageMode = MTLStorageModeShared;
-            descriptor.sampleCount = sampleCountNeeded;
             descriptor.label = @"Headless GPU Timing";
-            NSError* error = nil;
-            m_gpuTiming.sampleBuffer = [m_device newCounterSampleBufferWithDescriptor:descriptor error:&error];
-            if (!m_gpuTiming.sampleBuffer) {
-                if (error) {
-                    NSLog(@"[PerfTiming] Failed to create counter sample buffer: %@", error);
+            while (m_gpuTiming.sampleCapacity < sampleCountNeeded) {
+                const uint32_t count = std::min<uint32_t>(GpuTimingState::kSamplesPerBuffer,
+                                                          sampleCountNeeded - m_gpuTiming.sampleCapacity);
+                descriptor.sampleCount = count;
+                NSError* error = nil;
+                id<MTLCounterSampleBuffer> buffer = [m_device newCounterSampleBufferWithDescriptor:descriptor
+                                                                                             error:&error];
+                if (!buffer) {
+                    if (logRequest) {
+                        NSLog(@"[PerfTiming] Failed to create counter sample buffer %zu (%u samples): %@",
+                              m_gpuTiming.sampleBuffers.size(), count, error);
+                    }
+                    break;
                 }
-                m_gpuTiming.sampleCapacity = 0u;
-            } else {
-                m_gpuTiming.sampleCapacity = sampleCountNeeded;
+                m_gpuTiming.sampleBuffers.push_back(buffer);
+                m_gpuTiming.sampleCapacity += count;
+            }
+            if (logRequest && m_gpuTiming.sampleCapacity != previousCapacity) {
+                NSLog(@"[PerfTiming] GPU timing holds %u encoder timestamps in %zu sample buffers (was %u; "
+                      @"this frame asks for %u).",
+                      m_gpuTiming.sampleCapacity, m_gpuTiming.sampleBuffers.size(), previousCapacity,
+                      sampleCountNeeded);
             }
         }
-        m_gpuTiming.active = (m_gpuTiming.sampleBuffer != nil);
+        m_gpuTiming.active = !m_gpuTiming.sampleBuffers.empty();
     }
 
     // Clear the per-frame stats. The radiance cache counters at the end of PathtraceStats accumulate over
@@ -5376,16 +4559,14 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
 #endif
 
     uint32_t samplesDispatched = 0u;
-    uint32_t restirDiInitializeDispatchCount = 0u;
-    uint32_t restirDiInitialCandidateDispatchCount = 0u;
-    uint32_t restirDiTemporalReuseDispatchCount = 0u;
-    uint32_t restirDiSpatialReuseDispatchCount = 0u;
-    uint32_t restirDiVisibilityDispatchCount = 0u;
-    uint32_t restirDiApplyLightingDispatchCount = 0u;
-    uint32_t restirDiDebugAovDispatchCount = 0u;
+    m_integrateDispatchesThisFrame = 0u;
     m_lastPassGraphExecution = ExecuteRenderPassGraph(
         m_lastPassGraph,
         [&](const RenderPassDesc& pass) -> bool {
+            // The graph continues after a failed pass. Never present or denoise a refused frame.
+            if (!result.wavefrontBudgetError.empty()) {
+                return false;
+            }
             const bool useDebugScope =
                 commandBuffer &&
                 pass.debugPolicy == DebugCapturePolicy::Scoped &&
@@ -5415,63 +4596,15 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
                         encodeIntegration(commandBuffer, accumulation, pipelines, scene, settings);
                     break;
                 case RenderPassExecutionId::WavefrontWorkGraph:
-                    samplesDispatched =
-                        encodeWavefront(commandBuffer, accumulation, pipelines, scene, settings);
+                    samplesDispatched = encodeWavefront(commandBuffer, accumulation, pipelines, scene, settings,
+                                                        result.wavefrontBudgetError);
+                    passOk = result.wavefrontBudgetError.empty();
                     break;
                 case RenderPassExecutionId::Present:
                     encodePresentation(commandBuffer, accumulation, pipelines);
                     break;
                 case RenderPassExecutionId::SvgfDenoise:
                     encodeSvgfDenoising(commandBuffer, accumulation, pipelines, settings);
-                    break;
-                case RenderPassExecutionId::RestirDiInitializeReservoirs:
-                    passOk =
-                        encodeRestirDiInitializeReservoirs(commandBuffer, accumulation, pipelines, settings);
-                    if (passOk) {
-                        restirDiInitializeDispatchCount += 1u;
-                    }
-                    break;
-                case RenderPassExecutionId::RestirDiInitialCandidates:
-                    passOk =
-                        encodeRestirDiInitialCandidates(commandBuffer, accumulation, pipelines, scene, settings);
-                    if (passOk) {
-                        restirDiInitialCandidateDispatchCount += 1u;
-                    }
-                    break;
-                case RenderPassExecutionId::RestirDiTemporalReuse:
-                    passOk =
-                        encodeRestirDiTemporalReuse(commandBuffer, accumulation, pipelines, settings);
-                    if (passOk) {
-                        restirDiTemporalReuseDispatchCount += 1u;
-                    }
-                    break;
-                case RenderPassExecutionId::RestirDiSpatialReuse:
-                    passOk =
-                        encodeRestirDiSpatialReuse(commandBuffer, accumulation, pipelines, settings);
-                    if (passOk) {
-                        restirDiSpatialReuseDispatchCount += 1u;
-                    }
-                    break;
-                case RenderPassExecutionId::RestirDiVisibility:
-                    passOk =
-                        encodeRestirDiVisibility(commandBuffer, accumulation, pipelines, scene, settings);
-                    if (passOk) {
-                        restirDiVisibilityDispatchCount += 1u;
-                    }
-                    break;
-                case RenderPassExecutionId::RestirDiDebugAov:
-                    passOk =
-                        encodeRestirDiDebugAov(commandBuffer, accumulation, pipelines, settings);
-                    if (passOk) {
-                        restirDiDebugAovDispatchCount += 1u;
-                    }
-                    break;
-                case RenderPassExecutionId::RestirDiApplyLighting:
-                    passOk =
-                        encodeRestirDiApplyLighting(commandBuffer, accumulation, pipelines, settings);
-                    if (passOk) {
-                        restirDiApplyLightingDispatchCount += 1u;
-                    }
                     break;
                 case RenderPassExecutionId::OidnDenoise:
                     if (!settings.svgfDenoiseEnabled) {
@@ -5517,37 +4650,23 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
         [commandBuffer popDebugGroup];
     }
 
+    if (!result.wavefrontBudgetError.empty()) {
+        return result;
+    }
+
     // Increment frame counter for next frame
     m_frameCounter++;
 
     result.samplesDispatched = samplesDispatched;
-    result.restirDiInitializeDispatchCount = restirDiInitializeDispatchCount;
-    result.restirDiInitialCandidateDispatchCount = restirDiInitialCandidateDispatchCount;
-    result.restirDiTemporalReuseDispatchCount = restirDiTemporalReuseDispatchCount;
-    result.restirDiSpatialReuseDispatchCount = restirDiSpatialReuseDispatchCount;
-    result.restirDiVisibilityDispatchCount = restirDiVisibilityDispatchCount;
-    result.restirDiApplyLightingDispatchCount = restirDiApplyLightingDispatchCount;
-    result.restirDiDebugAovDispatchCount = restirDiDebugAovDispatchCount;
     result.presentationDispatchCount = 1u;
     // A frame the wavefront handed to the megakernel counts as megakernel dispatches.
     if (settings.executionMode == RenderSettings::ExecutionMode::Wavefront && !m_wavefrontMegakernelFallbackThisFrame) {
         const uint32_t depthCount = std::max<uint32_t>(1u, settings.maxDepth);
-        const bool shadeIndirectActive =
-            settings.wavefrontShadeIndirectEnabled || WavefrontShadeIndirectEnabled();
-        const uint32_t buildArgsPerDepth =
-            1u +
-            (shadeIndirectActive ? 2u : 0u) +
-            ((settings.wavefrontShadeIndirectProbeEnabled || WavefrontShadeIndirectProbeEnabled()) ? 1u : 0u) +
-            ((settings.wavefrontShadeSurfaceProbeEnabled || WavefrontShadeSurfaceProbeEnabled()) ? 1u : 0u) +
-            ((settings.wavefrontShadeMetadataProbeEnabled || WavefrontShadeMetadataProbeEnabled()) ? 1u : 0u) +
-            ((settings.wavefrontShadeScalarProbeEnabled || WavefrontShadeScalarProbeEnabled()) ? 1u : 0u) +
-            ((settings.wavefrontShadeClosureProbeEnabled || WavefrontShadeClosureProbeEnabled()) ? 1u : 0u) +
-            ((settings.wavefrontShadeBsdfProbeEnabled || WavefrontShadeBsdfProbeEnabled()) ? 1u : 0u) +
-            (((settings.wavefrontShadowIndirectEnabled || WavefrontShadowIndirectEnabled()) &&
-        !(settings.referencePointExactNee && scene.zeroRadiusReferencePointLightCount() > 0u)) ? 1u : 0u);
+        const bool shadeIndirectActive = WavefrontResolvedShadeActive(settings);
         result.wavefrontResetDispatchCount = samplesDispatched;
         result.wavefrontGenerateDispatchCount = samplesDispatched;
-        result.wavefrontBuildDispatchArgsDispatchCount = samplesDispatched * depthCount * buildArgsPerDepth;
+        // Counted where encoded: a formula per depth missed stages (#280's shadow index build added one per bounce).
+        result.wavefrontBuildDispatchArgsDispatchCount = m_wavefrontBuildArgsEncodesThisFrame;
         result.wavefrontCompactQueueDispatchCount =
             WavefrontCompactionEnabled(settings) ? (samplesDispatched * depthCount) : 0u;
         result.wavefrontPrepareDispatchCount = samplesDispatched * depthCount;
@@ -5564,12 +4683,12 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
              ((settings.wavefrontShadeBsdfProbeEnabled || WavefrontShadeBsdfProbeEnabled()) ? 1u : 0u));
         result.wavefrontShadowDispatchCount =
             samplesDispatched * depthCount *
-            (1u + (((settings.wavefrontShadowIndirectEnabled || WavefrontShadowIndirectEnabled()) &&
-        !(settings.referencePointExactNee && scene.zeroRadiusReferencePointLightCount() > 0u)) ? 1u : 0u));
+            (1u + ((settings.wavefrontShadowIndirectEnabled || WavefrontShadowIndirectEnabled()) ? 1u : 0u));
         result.wavefrontSwapDispatchCount = samplesDispatched * depthCount;
         result.wavefrontAccumulateDispatchCount = samplesDispatched;
     } else {
-        result.integrationDispatchCount = samplesDispatched;
+        // Dispatches, not samples: with the megakernel's sample loop one dispatch runs the frame's samples.
+        result.integrationDispatchCount = m_integrateDispatchesThisFrame;
     }
     const uint64_t svgfComponentCount =
         settings.svgfDenoiseEnabled
@@ -5582,13 +4701,6 @@ FrameResult RenderLoop::encodeFrame(MTLCommandBufferHandle commandBuffer,
             : 0u;
     // Per-frame counts: the 64-bit SVGF and ML terms are small (the ML term is 0 or 1).
     result.totalComputeDispatchCount = static_cast<uint32_t>(
-        result.restirDiInitializeDispatchCount +
-        result.restirDiInitialCandidateDispatchCount +
-        result.restirDiTemporalReuseDispatchCount +
-        result.restirDiSpatialReuseDispatchCount +
-        result.restirDiVisibilityDispatchCount +
-        result.restirDiApplyLightingDispatchCount +
-        result.restirDiDebugAovDispatchCount +
         result.integrationDispatchCount +
         result.presentationDispatchCount +
         result.wavefrontResetDispatchCount +
@@ -5642,19 +4754,49 @@ void RenderLoop::resolveGpuTiming(double totalGpuTimeMs) {
     m_lastPassGraphExecution.passTimingAvailable = false;
     m_lastPassGraphExecution.passTimingNames.clear();
     m_lastPassGraphExecution.passTimingMs.clear();
+    if (m_gpuTiming.active) {
+        // The next allocation follows this frame's need, up or down.
+        const uint32_t previousHint =
+            m_gpuTiming.capacityHint.exchange(m_gpuTiming.samplesWanted, std::memory_order_relaxed);
+        if (m_gpuTiming.samplesWanted > m_gpuTiming.sampleCapacity && m_gpuTiming.samplesWanted > previousHint) {
+            // The buckets are scaled to the command buffer's GPU time below, so an untimed encoder's time is spread
+            // over the timed buckets. Logged each time the need rises; the next allocation logs what it holds.
+            NSLog(@"[PerfTiming] GPU timing held %u of the %u encoder timestamps this frame: %u encoders untimed, "
+                  @"their GPU time spread over the timed buckets. The next frame asks for %u.",
+                  m_gpuTiming.nextSample, m_gpuTiming.samplesWanted,
+                  (m_gpuTiming.samplesWanted - m_gpuTiming.nextSample) / 2u, m_gpuTiming.samplesWanted);
+        }
+    }
     if (!m_gpuTiming.active ||
-        !m_gpuTiming.sampleBuffer ||
+        m_gpuTiming.sampleBuffers.empty() ||
         m_gpuTiming.nextSample == 0u ||
         totalGpuTimeMs <= 0.0) {
         return;
     }
-    NSData* resolved =
-        [(id<MTLCounterSampleBuffer>)m_gpuTiming.sampleBuffer resolveCounterRange:NSMakeRange(0u, m_gpuTiming.nextSample)];
-    if (!resolved || resolved.length < (sizeof(MTLCounterResultTimestamp) * m_gpuTiming.nextSample)) {
-        return;
+    static_assert(GpuTimingState::kSamplesPerBuffer * sizeof(MTLCounterResultTimestamp) == 32768u,
+                  "one counter sample buffer holds at most 32,768 bytes");
+    static_assert(GpuTimingState::kSamplesPerBuffer % 2u == 0u, "an encoder's sample pair stays in one buffer");
+    // Gather the samples of every buffer into one array indexed like nextSample.
+    std::vector<uint64_t> timestamps(m_gpuTiming.nextSample, MTLCounterErrorValue);
+    for (uint32_t first = 0u; first < m_gpuTiming.nextSample; first += GpuTimingState::kSamplesPerBuffer) {
+        const uint32_t count = std::min<uint32_t>(GpuTimingState::kSamplesPerBuffer, m_gpuTiming.nextSample - first);
+        NSData* resolved = [(id<MTLCounterSampleBuffer>)m_gpuTiming.bufferForSample(first)
+            resolveCounterRange:NSMakeRange(0u, count)];
+        if (!resolved || resolved.length < (sizeof(MTLCounterResultTimestamp) * count)) {
+            // Clearing the ranges keeps this frame out of the timed frames: gpuTimingAvailable() needs a range.
+            if (!m_gpuTiming.loggedResolveFailure) {
+                NSLog(@"[PerfTiming] Resolving GPU timestamps %u-%u failed: this frame is not timed. Logged once.",
+                      first, first + count - 1u);
+                m_gpuTiming.loggedResolveFailure = true;
+            }
+            m_gpuTiming.ranges.clear();
+            return;
+        }
+        const auto* resolvedTimestamps = reinterpret_cast<const MTLCounterResultTimestamp*>(resolved.bytes);
+        for (uint32_t i = 0u; i < count; ++i) {
+            timestamps[first + i] = resolvedTimestamps[i].timestamp;
+        }
     }
-    const auto* timestamps =
-        reinterpret_cast<const MTLCounterResultTimestamp*>(resolved.bytes);
     uint64_t intersectTicks = 0u;
     uint64_t shadeTicks = 0u;
     uint64_t shadowQueueTicks = 0u;
@@ -5667,8 +4809,8 @@ void RenderLoop::resolveGpuTiming(double totalGpuTimeMs) {
         if (range.endSample >= m_gpuTiming.nextSample) {
             continue;
         }
-        const uint64_t start = timestamps[range.startSample].timestamp;
-        const uint64_t end = timestamps[range.endSample].timestamp;
+        const uint64_t start = timestamps[range.startSample];
+        const uint64_t end = timestamps[range.endSample];
         if (start == MTLCounterErrorValue || end == MTLCounterErrorValue || end <= start) {
             continue;
         }
@@ -5732,18 +4874,12 @@ void RenderLoop::shutdown() {
     m_lastPassGraph = RenderPassGraphDesc{};
     m_lastPassGraphExecution = RenderPassExecutionResult{};
     m_lastFrameHistoryResetReason = HistoryResetReason::None;
-    m_gpuTiming.sampleBuffer = nullptr;
+    m_gpuTiming.sampleBuffers.clear();
+    m_gpuTiming.sampleCapacity = 0u;
+    m_gpuTiming.lastRequestedSamples = 0u;
     m_gpuTiming.timestampCounterSet = nullptr;
     m_gpuTiming.ranges.clear();
-    m_wavefront.queueCounters = nullptr;
-    m_wavefront.cacheTrainRecords = nullptr;
-    m_wavefront.cacheQueryItems = nullptr;
-    m_wavefront.pathStates = nullptr;
-    m_wavefront.shadowRays = nullptr;
-    m_wavefront.shadowIndices = nullptr;
-    m_wavefront.hitRecords = nullptr;
-    m_wavefront.activeRays[1] = nullptr;
-    m_wavefront.activeRays[0] = nullptr;
+    m_wavefront = {};
     m_frameGraphOwnedBuffers.clear();
     m_restirState.restirPt = nullptr;
     m_restirState.pathGuiding = nullptr;

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <simd/simd.h>
@@ -34,6 +35,10 @@ struct HeadlessCamera {
 };
 
 struct HeadlessRenderOutput {
+    // Guides the OIDN denoise actually received (set by the headless denoise step; false when it did not run).
+    bool denoiseAppliedAlbedo = false;
+    bool denoiseAppliedNormal = false;
+
     static constexpr uint32_t kWavefrontQueueMetricCount = 12;
 
     struct DirectLightShadowPathAudit {
@@ -224,6 +229,7 @@ struct HeadlessRenderOutput {
         simd::float2 uv0 = {0.0f, 0.0f};
         simd::float3 baseColor = {0.0f, 0.0f, 0.0f};
         float roughness = 0.0f;
+        bool baseColorLodAvailable = false;
         float baseColorLod = 0.0f;
         uint32_t baseColorTextureIndex = 0xFFFFFFFFu;
         simd::float4 pbrParams = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -288,16 +294,23 @@ struct HeadlessRenderOutput {
         uint64_t throughputNanInfCount = 0;
         uint64_t radianceNanInfCount = 0;
         uint64_t clampEventCount = 0;
+        // O52: hardware queries started before tMin past an alpha hole; hits rejected in that band, and queries that
+        // spent the band budget and moved to tMin. Metal hardware tracing only (Embree has no band).
+        uint64_t hardwareBandRejectionCount = 0;
+        uint64_t hardwareBandBudgetSpentCount = 0;
+        // O84: alpha holes whose medium segment start stayed at an earlier hole's t.
+        uint64_t hardwareBandSegmentClampCount = 0;
         uint64_t specNeeEnvAddedCount = 0;
         uint64_t specNeeRectAddedCount = 0;
         uint64_t mneeEligibleCount = 0;
         uint64_t mneeEnvAttemptCount = 0;
         uint64_t mneeEnvAddedCount = 0;
-        uint64_t mneeEnvChainUnsupportedCount = 0;
-        uint64_t mneeEnvChainNonDeltaBlockCount = 0;
-        uint64_t mneeEnvChainSampleRejectCount = 0;
-        uint64_t mneeEnvChainWeightRejectCount = 0;
-        uint64_t mneeEnvChainMaxBounceCount = 0;
+        // The software alpha-aware shadow loop (O71): wavefront software shadow rays traced again after their any-hit
+        // probe hit the receiver, steps that used up their origin attempts (counted unoccluded), and rays that used
+        // up kMaxAlphaShadowSkips (counted occluded). The software megakernel's own loop does not count here.
+        uint64_t wavefrontShadowOriginRetraceCount = 0;
+        uint64_t shadowOriginAttemptsUsedUpCount = 0;
+        uint64_t shadowAlphaSkipsUsedUpCount = 0;
         uint64_t mneeRectAddedCount = 0;
         uint64_t mneeContributionCount = 0;
         uint64_t restirDiRegirCandidateCount = 0;
@@ -367,6 +380,8 @@ struct HeadlessRenderOutput {
         uint64_t spectralFallbackCount = 0;
         uint64_t spectralCollapseCount = 0;
         uint64_t spectralWavelengthChannelSampleCount = 0;
+        // Path-ray alpha holes that used a depth because their trace had passed 64 holes: a bias, reported.
+        uint64_t alphaHoleLimitCount = 0;
         std::vector<float> maxThroughputByBounce;
     };
 
@@ -399,15 +414,20 @@ struct HeadlessRenderOutput {
         std::string softwareFallbackBvh;
         // Embree only: --embreeInstancing's outcome, "off", "applied (...)" or "not applied (...)"; empty on Metal.
         std::string embreeInstancing;
-        // Random-walk subsurface over the whole render: walks, exits, absorbed, open mesh, step limit.
-        uint64_t sssWalkStats[5] = {};
+        // Random-walk subsurface over the whole render: walks, exits, absorbed, open mesh, step limit, roulette.
+        uint64_t sssWalkStats[6] = {};
         // The same counts per material that walked, with the material's name and the render's step limit.
         struct SssWalkMaterialStats {
             std::string material;
-            uint64_t stats[5] = {};
+            uint64_t stats[6] = {};
         };
         std::vector<SssWalkMaterialStats> sssWalkMaterials;
         uint32_t sssMaxSteps = 0;
+        // sssWalkRoulette as the backend ran it: sssMaxSteps was the soft limit of the walks' roulette.
+        bool sssWalkRoulette = false;
+        // The segment limit of every walk under sssWalkRoulette as the backend ran it (0: token off). Not above
+        // sssMaxSteps: the roulette had no room.
+        uint32_t sssWalkRouletteCap = 0;
         std::string wavefrontDirectLightFallback = "none";
         std::string wavefrontMegakernelFallback = "none";
         std::string deviceName;
@@ -442,13 +462,6 @@ struct HeadlessRenderOutput {
         uint32_t wavefrontSchedulingPolicy = 0;
         uint32_t wavefrontCompactionEnabled = 0;
         uint64_t totalComputeDispatchCount = 0;
-        uint64_t restirDiInitializeDispatchCount = 0;
-        uint64_t restirDiInitialCandidateDispatchCount = 0;
-        uint64_t restirDiTemporalReuseDispatchCount = 0;
-        uint64_t restirDiSpatialReuseDispatchCount = 0;
-        uint64_t restirDiVisibilityDispatchCount = 0;
-        uint64_t restirDiApplyLightingDispatchCount = 0;
-        uint64_t restirDiDebugAovDispatchCount = 0;
         uint64_t integrationDispatchCount = 0;
         uint64_t presentationDispatchCount = 0;
         uint64_t wavefrontResetDispatchCount = 0;
@@ -464,10 +477,6 @@ struct HeadlessRenderOutput {
         uint64_t wavefrontQueueBytesTotal = 0;
         uint64_t wavefrontBudgetBytes = 0;
         double wavefrontBudgetUsagePercent = 0.0;
-        uint64_t restirDiResourceBytesTotal = 0;
-        uint64_t restirDiReservoirBytesEach = 0;
-        uint64_t restirDiVisibilityBytes = 0;
-        uint64_t restirDiDebugBytes = 0;
         std::string restirDiPathStatus;
         uint64_t transportMemoryBytesTotal = 0;
         uint64_t transportMemoryBytesPrivate = 0;
@@ -619,6 +628,31 @@ struct HeadlessRenderOutput {
     PerformanceSummary performance;
     MaterialMrDebugDump materialMrDebug;
     DirectLightAuditDump directLightAudit;
+
+    // --repeatCheck=N (PT_DEBUG_TOOLS): renders 2..N of the same frame in the same process, each compared bit for
+    // bit with render 1. The tiles are 16x2 pixels of the output image, one 32-lane SIMD group of the megakernel's
+    // 16x16 threadgroup when the image width is a multiple of 16. A narrower threadgroup at the right edge puts its 32
+    // lanes on more rows (8x4 for a width of 8), so there a SIMD group covers parts of two tile rows.
+    struct RepeatCheckReport {
+        static constexpr uint32_t kTileWidth = 16u;
+        static constexpr uint32_t kTileHeight = 2u;
+        static constexpr size_t kMaxListedTiles = 64u;
+        struct Repeat {
+            uint32_t render = 0;             // 2..N
+            uint64_t differingFloats = 0;
+            uint64_t nonFiniteFloats = 0;    // differing floats where either value is NaN or infinite
+            uint32_t differingPixels = 0;
+            uint32_t differingTiles = 0;
+            double maxRelativeDifference = 0.0;  // over finite differing floats: |a - b| / max(|a|, |b|)
+            std::vector<std::pair<uint32_t, uint32_t>> tiles;  // origins (x, y), row order, at most kMaxListedTiles
+        };
+        bool ran = false;
+        uint32_t renders = 0;  // N, render 1 included
+        std::string liveFeatureGates;
+        std::vector<Repeat> repeats;
+        uint32_t differingRepeats = 0;
+    };
+    RepeatCheckReport repeatCheck;
 };
 
 // Headless sample checkpoints (--checkpointEverySamples, --resumeCheckpointJson on a partial checkpoint).
@@ -631,6 +665,13 @@ struct HeadlessSampleCheckpointOptions {
     const PathTracer::AccumulationState* resumeFrom = nullptr;
 };
 
+// Headless repeat check (--repeatCheck=N, PT_DEBUG_TOOLS): after the frame, reset the accumulation and render the same
+// batches again N - 1 times in the same process, each compared bit for bit with render 1 (HeadlessRenderOutput::
+// repeatCheck). 0: off.
+struct HeadlessRepeatCheckOptions {
+    uint32_t renders = 0;
+};
+
 class IHeadlessRenderer {
 public:
     virtual ~IHeadlessRenderer() = default;
@@ -640,6 +681,19 @@ public:
             return true;
         }
         error = "this backend does not support sample checkpoints";
+        return false;
+    }
+    // Keeps one renderer for the render() calls that follow, while the scene, the render size, the ray-tracing
+    // backend and the verbose flag stay the same, for loops that render one short frame per call (--validate-ris).
+    // Each call still applies its own settings, seed included, and resets the accumulation. Returns false if the
+    // backend builds a new renderer for every call. Passing false frees the kept renderer.
+    virtual bool setRendererReuse(bool reuse) { return !reuse; }
+    // Returns false, with a reason, if the backend cannot honour the options.
+    virtual bool setRepeatCheckOptions(const HeadlessRepeatCheckOptions& options, std::string& error) {
+        if (options.renders == 0u) {
+            return true;
+        }
+        error = "this backend does not support --repeatCheck";
         return false;
     }
     virtual bool render(const HeadlessScene& scene,

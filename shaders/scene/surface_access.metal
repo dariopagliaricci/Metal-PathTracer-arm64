@@ -41,7 +41,10 @@ inline float2 barycentric_from_point(const float3 v0,
     float d20 = dot(v0p, v0v1);
     float d21 = dot(v0p, v0v2);
     float denom = d00 * d11 - d01 * d01;
-    if (fabs(denom) < 1.0e-8f) {
+    // denom = |edge1 x edge2|^2 = d00 * d11 * sin^2(angle between the edges). Test it relative to the edge lengths, so
+    // only a degenerate triangle returns (0, 0): an absolute 1e-8 returned (0, 0) for every triangle with an area
+    // under 5e-5 (Lucy at scale 1), which then shaded with vertex 0's normal and UV.
+    if (!(denom > 1.0e-12f * d00 * d11)) {
         return float2(0.0f, 0.0f);
     }
     float v = (d11 * d20 - d01 * d21) / denom;
@@ -62,7 +65,12 @@ inline bool intersect_triangle_parametric(const float3 v0,
     float3 edge2 = v2 - v0;
     float3 pVec = cross(ray.direction, edge2);
     float det = dot(edge1, pVec);
-    if (fabs(det) < 1.0e-8f) {
+    // The same relative test as the software tracer's hit_triangle (visibility.metal): reject parallel rays and
+    // degenerate triangles only. An absolute 1e-8 also rejected small or grazing triangles that the software tracer
+    // hits, and trace_scene_hardware then dropped them as hardware-only near-mesh hits.
+    float3 areaNormal = cross(edge1, edge2);
+    float detScaleSq = dot(areaNormal, areaNormal) * dot(ray.direction, ray.direction);
+    if (!(det * det > 1e-16f * detScaleSq)) {
         return false;
     }
 

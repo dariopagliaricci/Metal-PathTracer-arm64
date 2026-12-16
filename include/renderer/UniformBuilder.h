@@ -33,6 +33,16 @@ public:
         const SceneResources& scene,
         CGSize renderSize);
 
+    /// The uniforms of a wavefront frame: buildPathtraceUniforms with enableMnee at 0. Bounce MNEE runs in the
+    /// megakernel's trace and on Embree only, and no wavefront value depends on the gate (see the definition), so at 0
+    /// it no longer keeps the frame off the default-features shade pipeline (O89). A frame the wavefront hands to the
+    /// megakernel builds its uniforms with buildPathtraceUniforms and keeps MNEE.
+    static PathTracerShaderTypes::PathtraceUniforms buildWavefrontPathtraceUniforms(
+        const RenderSettings& settings,
+        const Accumulation& accumulation,
+        const SceneResources& scene,
+        CGSize renderSize);
+
     /// True when every research and debug gate is 0, so the default-features hardware
     /// megakernel (gates folded at compile time) renders the same features as the general one.
     /// The direct-light mode is not a gate and may have any value.

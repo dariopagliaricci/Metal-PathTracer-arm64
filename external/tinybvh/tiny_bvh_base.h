@@ -597,6 +597,10 @@ void tinybvh_builtin_parallel_for( uint32_t n, void (*fn)(uint32_t index, void* 
 // tinybvh_shutdown_builtin_pool: Releases the process-wide build pool, joining its worker threads.
 // Optional; the pool is released automatically at exit, and re-created on the next build if needed.
 void tinybvh_shutdown_builtin_pool();
+// PathTracer patch (not in TinyBVH 1.9.2; see external/tinybvh/PATCHES.md): the pool's worker count, the stack
+// each worker got (0: the system default), the stack a waiting thread keeps before it runs other jobs (0: no
+// check), and how many waits only waited for lack of stack. Creates the pool if there is none.
+void tinybvh_builtin_pool_info( uint32_t& workers, size_t& workerStackBytes, size_t& waitStackReserveBytes, uint64_t& waitsWithoutHelp );
 #define TINYBVH_DEFAULT_SPAWN tinybvh_builtin_spawn
 #define TINYBVH_DEFAULT_BARRIER tinybvh_builtin_barrier
 #define TINYBVH_DEFAULT_PARALLEL_FOR tinybvh_builtin_parallel_for
@@ -2245,6 +2249,9 @@ private:
 #include <mutex>
 #include <thread>
 #include <vector>
+#ifdef __APPLE__
+#include <pthread.h>	// PathTracer patch: worker stack size, stack headroom
+#endif
 #endif
 
 #ifdef TINYBVH_USE_MESSAGEBOX
@@ -11010,6 +11017,38 @@ bool VoxelSet::IsOccluded( const Ray& ray ) const
 #endif
 #endif // __linux__ || __FreeBSD__
 
+// PathTracer patch (not in TinyBVH 1.9.2; see external/tinybvh/PATCHES.md): stack for the build pool.
+// A thread that waits for a fan-out (JobSystem::Wait) runs other jobs meanwhile, also spawned Bonsai HQ
+// partitions, which wait in turn. Each such level costs one BonsaiHQPartition frame (about 32 KB on arm64),
+// and the nesting is bounded only by the number of spawned tasks. std::thread workers get 512 KB of stack on
+// macOS, which holds about 15 levels; lucy (3 x 28M triangles) overflowed it at 17.
+// - TINYBVH_WORKER_STACK_SIZE: stack of each pool worker, in bytes, rounded up to whole pages. 0 keeps
+//   std::thread and the system default (the unpatched behaviour).
+// - TINYBVH_WAIT_STACK_RESERVE: a waiting thread runs other jobs only while it has at least this much stack
+//   left, else it only waits. Covers the threads that call the build (a 512 KB GCD thread in the window)
+//   and keeps the workers inside their stacks. 0 disables the check (the unpatched behaviour).
+// Neither changes the tree: the partition cells are sorted after partitioning, whoever ran them.
+#ifndef TINYBVH_WORKER_STACK_SIZE
+#define TINYBVH_WORKER_STACK_SIZE (16u << 20)
+#endif
+#ifndef TINYBVH_WAIT_STACK_RESERVE
+#define TINYBVH_WAIT_STACK_RESERVE (256u << 10)
+#endif
+// Stack left below the caller's frame, in bytes; SIZE_MAX where it is not measured (not Apple).
+static size_t tinybvh_stack_headroom()
+{
+#ifdef __APPLE__
+	pthread_t self = pthread_self();
+	const uintptr_t top = (uintptr_t)pthread_get_stackaddr_np( self ); // the highest address; the stack grows down
+	const uintptr_t low = top - (uintptr_t)pthread_get_stacksize_np( self );
+	const uintptr_t here = (uintptr_t)__builtin_frame_address( 0 );
+	return here > low ? (size_t)(here - low) : 0;
+#else
+	return SIZE_MAX;
+#endif
+}
+static std::atomic<uint64_t> tinybvh_waits_without_help{ 0 }; // Waits that only waited, for lack of stack
+
 // Idle workers and waiters spin this long before blocking on a condition variable.
 #ifndef TINYBVH_POOL_SPIN_US
 #define TINYBVH_POOL_SPIN_US 100
@@ -11043,6 +11082,10 @@ public:
 		{ std::scoped_lock lock( res.sleepingMutex ); res.alive.store( false ); }
 		res.sleepingCondition.notify_all();
 		for (auto& thread : res.threads) if (thread.joinable()) thread.join();
+	#ifdef __APPLE__
+		for (pthread_t thread : res.pthreads) pthread_join( thread, nullptr ); // PathTracer patch: sized stacks
+		res.pthreads.clear();
+	#endif
 		res.jobQueue.reset();
 		res.threads.clear();
 		res.numThreads = 0;
@@ -11098,6 +11141,10 @@ public:
 	{
 		uint32_t numThreads = 0;
 		std::vector<std::thread> threads;
+	#ifdef __APPLE__
+		std::vector<pthread_t> pthreads;	// PathTracer patch: workers with a TINYBVH_WORKER_STACK_SIZE stack
+	#endif
+		size_t workerStack = 0;			// PathTracer patch: the workers' stack size; 0: the system default
 		std::unique_ptr<JobQueue[]> jobQueue;
 		std::atomic<uint32_t> nextQueue{ 0 };
 		std::condition_variable sleepingCondition, waitingCondition;
@@ -11174,9 +11221,11 @@ public:
 		res.jobQueue.reset( new JobQueue[res.numThreads] );
 		res.threads.reserve( res.numThreads );
 		Resources& r = res;
+		// PathTracer patch: the workers' stack, in whole 16 KB pages (a multiple of the 4 KB pages too).
+		res.workerStack = ((size_t)TINYBVH_WORKER_STACK_SIZE + 16383) & ~(size_t)16383;
 		for (uint32_t threadID = 0; threadID < res.numThreads; threadID++)
 		{
-			std::thread& worker = res.threads.emplace_back( [threadID, &r]
+			auto loop = [threadID, &r]
 			{
 				tinybvh_tl_queue = (int32_t)threadID;	// this worker's own queue
 				uint64_t seen = r.pushed.load();
@@ -11206,7 +11255,11 @@ public:
 					if (quit) break;
 					seen = r.pushed.load();
 				}
-			} );
+			};
+		#ifdef __APPLE__
+			if (StartSizedWorker( loop )) continue; // PathTracer patch
+		#endif
+			std::thread& worker = res.threads.emplace_back( loop );
 			auto handle = worker.native_handle();
 			(void)handle;
 		#if defined _WIN32 && defined _MSC_VER // TODO: get this working with gcc.
@@ -11227,6 +11280,29 @@ public:
 		#endif
 		}
 	}
+#ifdef __APPLE__
+	// PathTracer patch: start a worker on a pthread with a res.workerStack stack. False when that size is 0, or
+	// when the system refuses it (said on stderr, and res.workerStack becomes 0); the caller then uses std::thread.
+	template <class Loop> bool StartSizedWorker( const Loop& loop )
+	{
+		if (res.workerStack == 0) return false;
+		pthread_attr_t attr;
+		int err = pthread_attr_init( &attr );
+		if (err == 0)
+		{
+			err = pthread_attr_setstacksize( &attr, res.workerStack );
+			Loop* heap = new Loop( loop );
+			pthread_t thread;
+			if (err == 0) err = pthread_create( &thread, &attr, []( void* p ) -> void* { Loop* l = (Loop*)p; (*l)(); delete l; return nullptr; }, heap );
+			if (err == 0) res.pthreads.push_back( thread ); else delete heap;
+			pthread_attr_destroy( &attr );
+		}
+		if (err == 0) return true;
+		fprintf( stderr, "[TinyBVH] build pool: a worker stack of %zu bytes was refused (error %d); the workers from here on use the system default.\n", res.workerStack, err );
+		res.workerStack = 0;
+		return false;
+	}
+#endif
 	// 'local' selects where the job goes, and the two callers want opposite things.
 	void Execute( JobGroup& group, void (*fn)(void*), const void* payload, uint32_t size, bool local )
 	{
@@ -11244,16 +11320,20 @@ public:
 	}
 	void Wait( JobGroup& group )
 	{
+		// PathTracer patch: run other jobs meanwhile only with TINYBVH_WAIT_STACK_RESERVE of stack left; a job
+		// can be a whole subtree partition that waits in turn. Without it, only wait: other threads run the jobs.
+		const bool help = TINYBVH_WAIT_STACK_RESERVE == 0 || tinybvh_stack_headroom() >= TINYBVH_WAIT_STACK_RESERVE;
+		if (!help && IsBusy( group )) tinybvh_waits_without_help.fetch_add( 1, std::memory_order_relaxed );
 		while (IsBusy( group ))
 		{
 			res.wake( true ); // wake any sleeping threads
 			const uint64_t seen = res.pushed.load();
-			res.work( res.nextQueue.fetch_add( 1 ) % res.numThreads, &group );
+			if (help) res.work( res.nextQueue.fetch_add( 1 ) % res.numThreads, &group );
 			if (!IsBusy( group )) break;
 			// Spin before blocking: the group's last jobs usually finish within microseconds,
 			// and a new push means there may be work to help with; both are cheaper to catch
 			// spinning than through waitingCondition.
-			if (Resources::spinUntil( [&] { return !IsBusy( group ) || res.pushed.load() != seen; } )) continue;
+			if (Resources::spinUntil( [&] { return !IsBusy( group ) || (help && res.pushed.load() != seen); } )) continue;
 			std::unique_lock<std::mutex> lock( res.waitingMutex );
 			if (IsBusy( group ))
 				res.waitingCondition.wait( lock, [&group] { return group.counter.load( std::memory_order_relaxed ) == 0; } );
@@ -11277,6 +11357,13 @@ void tinybvh_shutdown_builtin_pool()
 {
 	std::scoped_lock lock( tinybvh_poolMutex );
 	delete tinybvh_poolPtr.exchange( nullptr, std::memory_order_acq_rel ); // joins the workers
+}
+void tinybvh_builtin_pool_info( uint32_t& workers, size_t& workerStackBytes, size_t& waitStackReserveBytes, uint64_t& waitsWithoutHelp )
+{
+	// PathTracer patch: what the stack settings above came to, for the caller's log.
+	JobSystem& pool = tinybvh_pool();
+	workers = pool.res.numThreads, workerStackBytes = pool.res.workerStack;
+	waitStackReserveBytes = TINYBVH_WAIT_STACK_RESERVE, waitsWithoutHelp = tinybvh_waits_without_help.load();
 }
 struct PoolAtExit { ~PoolAtExit() { tinybvh_shutdown_builtin_pool(); } };
 static PoolAtExit tinybvh_poolAtExit;
