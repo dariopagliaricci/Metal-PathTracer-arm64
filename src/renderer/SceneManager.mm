@@ -23,6 +23,8 @@
 #include "renderer/RenderSettings.h"
 #include "renderer/SceneResources.h"
 #include "assets/GltfLoader.h"
+#include "shared/cpp_prelude.h"      // shaders/shared, compiled as C++ (EP8)
+#include "shared/source_features.h"
 #import "renderer/LoadEventPump.h"
 
 #define TINYOBJLOADER_IMPLEMENTATION
@@ -71,6 +73,38 @@ bool SceneLoadDiagnosticsVerboseEnabled() {
                std::strcmp(value, "NO") != 0;
     }();
     return SceneLoadDiagnosticsEnabled() && enabled;
+}
+
+// O97: the backends do not render the holes of a PBR cutout with a source null alike (pbr_cutout_with_source_null,
+// shaders/shared/source_features.h), so the load stops with an error that names the material and the scene. The check
+// runs once every material of the scene is final, so it covers .scene material lines, glTF materials and the meshes
+// and primitives that use them. The window's material panel cannot set an alpha mode, source opacity or the thin
+// model, and the queue has no material keys, so no later edit can make one.
+bool RefusePbrCutoutsWithSourceNull(const SceneResources& resources,
+                                    const std::string& scenePath,
+                                    std::string* errorMessage) {
+    const PathTracerShaderTypes::MaterialData* materials = resources.materialsData();
+    if (!materials) {
+        return true;
+    }
+    for (uint32_t i = 0; i < resources.materialCount(); ++i) {
+        const PathTracerShaderTypes::MaterialData& material = materials[i];
+        if (!pt_shared::pbr_cutout_with_source_null(material)) {
+            continue;
+        }
+        if (errorMessage) {
+            const std::string& name = resources.materialName(i);
+            std::ostringstream oss;
+            oss << "Refused scene '" << scenePath << "': material '" << (name.empty() ? std::string("(unnamed)") : name)
+                << "' (index " << i << ") is a PBR " << (material.pbrExtras.w >= 1.5f ? "BLEND" : "MASK")
+                << " cutout with "
+                << (pt_shared::source_has_opacity(material) ? "source opacity" : "the thin source model")
+                << ", and the backends do not handle the alpha holes of this combination alike";
+            *errorMessage = oss.str();
+        }
+        return false;
+    }
+    return true;
 }
 
 struct MeshDirectiveStats {
@@ -831,11 +865,71 @@ bool SceneManager::loadSceneFromPath(const std::string& path,
         if (status == StagedLoadStatus::Failed) {
             resources.clear();
             if (errorMessage) {
-                *errorMessage = "Failed parsing scene '" + path + "': " + continueError;
+                // A refusal (O97) names the scene itself and is not a parse error.
+                *errorMessage = state.refused ? continueError : "Failed parsing scene '" + path + "': " + continueError;
             }
             return false;
         }
     }
+}
+
+void ResetPerSceneRenderSettings(RenderSettings& settings) {
+    const RenderSettings defaults{};
+    settings.cameraControlMode = defaults.cameraControlMode;
+    settings.firstPersonCameraPosition = defaults.firstPersonCameraPosition;
+    settings.firstPersonMoveSpeed = defaults.firstPersonMoveSpeed;
+    settings.cameraVerticalFov = defaults.cameraVerticalFov;
+    settings.cameraDefocusAngle = defaults.cameraDefocusAngle;
+    settings.cameraFocusDistance = defaults.cameraFocusDistance;
+    settings.explicitCameraEnabled = defaults.explicitCameraEnabled;
+    settings.explicitCameraPosition = defaults.explicitCameraPosition;
+    settings.explicitCameraForward = defaults.explicitCameraForward;
+    settings.explicitCameraUp = defaults.explicitCameraUp;
+    settings.backgroundMode = defaults.backgroundMode;
+    settings.backgroundColor = defaults.backgroundColor;
+    settings.environmentMapPath = defaults.environmentMapPath;
+    settings.environmentRotation = defaults.environmentRotation;
+    settings.environmentIntensity = defaults.environmentIntensity;
+    settings.environmentBackgroundScale = defaults.environmentBackgroundScale;
+    settings.environmentSunClamp = defaults.environmentSunClamp;
+    settings.fireflyClampEnabled = defaults.fireflyClampEnabled;
+    settings.fireflyClampFactor = defaults.fireflyClampFactor;
+    settings.fireflyClampFloor = defaults.fireflyClampFloor;
+    settings.fireflyClampMode = defaults.fireflyClampMode;
+    settings.fireflyClampMaxContribution = defaults.fireflyClampMaxContribution;
+    settings.throughputClamp = defaults.throughputClamp;
+    settings.minSpecularPdf = defaults.minSpecularPdf;
+    settings.renderWidth = defaults.renderWidth;
+    settings.renderHeight = defaults.renderHeight;
+    settings.enableSoftwareRayTracing = defaults.enableSoftwareRayTracing;
+    settings.enableRussianRoulette = defaults.enableRussianRoulette;
+    settings.sourceTransport = defaults.sourceTransport;
+    settings.sourceRayEpsilon = defaults.sourceRayEpsilon;
+    settings.denoiseMirrorGuides = defaults.denoiseMirrorGuides;
+    settings.denoiseTransmissionGuides = defaults.denoiseTransmissionGuides;
+    // glTF load options describe how this scene's assets are read; an interactive scene switch must not
+    // inherit them from the previous scene (e.g. San Miguel's gltfFlipTexcoordV=1 scrambling the next asset).
+    settings.gltfViewerCompatibilityMode = defaults.gltfViewerCompatibilityMode;
+    settings.gltfThinWalledFallback = defaults.gltfThinWalledFallback;
+    settings.gltfEmissiveScale = defaults.gltfEmissiveScale;
+    settings.gltfCompatForceLinearBaseColor = defaults.gltfCompatForceLinearBaseColor;
+    settings.gltfCompatForceLinearEmissive = defaults.gltfCompatForceLinearEmissive;
+    settings.gltfCompatFlipTexcoordV = defaults.gltfCompatFlipTexcoordV;
+    // The direct-light mode is the scene's too: a scene without the token gets the default, not the previous scene's.
+    settings.directLightMode = defaults.directLightMode;
+    // So are the subsurface mode, its step limit and the walk roulette: only scene tokens set them.
+    settings.sssMode = defaults.sssMode;
+    settings.sssMaxSteps = defaults.sssMaxSteps;
+    settings.sssWalkRoulette = defaults.sssWalkRoulette;
+    // So are the spectral mode, the dispersion strength and the wavelengths per path (the renderer tokens spectralMode,
+    // spectralDispersionStrength and spectralWavelengthsPerPath): a scene without them renders RGB. The --spectral*
+    // flags of PathTracerHeadless and of the window apply after the scene's tokens.
+    settings.spectralRenderingMode = defaults.spectralRenderingMode;
+    settings.spectralDispersionStrength = defaults.spectralDispersionStrength;
+    settings.spectralWavelengthsPerPath = defaults.spectralWavelengthsPerPath;
+    // Only the scene's own maxDepth token sets this. maxDepth itself is not reset here: headless keeps its own value,
+    // and a window scene load replaces it with the scene's or the viewport's depth.
+    settings.maxDepthFromScene = defaults.maxDepthFromScene;
 }
 
 bool SceneManager::beginStagedLoadSceneFromPath(const std::string& path,
@@ -857,47 +951,7 @@ bool SceneManager::beginStagedLoadSceneFromPath(const std::string& path,
     state.scenePath = path;
     state.sceneDirectoryOverride = m_sceneDirectory;
     state.parsedSettings = inOutSettings;
-    const RenderSettings defaults{};
-    state.parsedSettings.cameraControlMode = defaults.cameraControlMode;
-    state.parsedSettings.firstPersonCameraPosition = defaults.firstPersonCameraPosition;
-    state.parsedSettings.firstPersonMoveSpeed = defaults.firstPersonMoveSpeed;
-    state.parsedSettings.cameraVerticalFov = defaults.cameraVerticalFov;
-    state.parsedSettings.cameraDefocusAngle = defaults.cameraDefocusAngle;
-    state.parsedSettings.cameraFocusDistance = defaults.cameraFocusDistance;
-    state.parsedSettings.explicitCameraEnabled = defaults.explicitCameraEnabled;
-    state.parsedSettings.explicitCameraPosition = defaults.explicitCameraPosition;
-    state.parsedSettings.explicitCameraForward = defaults.explicitCameraForward;
-    state.parsedSettings.explicitCameraUp = defaults.explicitCameraUp;
-    state.parsedSettings.backgroundMode = defaults.backgroundMode;
-    state.parsedSettings.backgroundColor = defaults.backgroundColor;
-    state.parsedSettings.environmentMapPath = defaults.environmentMapPath;
-    state.parsedSettings.environmentRotation = defaults.environmentRotation;
-    state.parsedSettings.environmentIntensity = defaults.environmentIntensity;
-    state.parsedSettings.environmentBackgroundScale = defaults.environmentBackgroundScale;
-    state.parsedSettings.environmentSunClamp = defaults.environmentSunClamp;
-    state.parsedSettings.fireflyClampEnabled = defaults.fireflyClampEnabled;
-    state.parsedSettings.fireflyClampFactor = defaults.fireflyClampFactor;
-    state.parsedSettings.fireflyClampFloor = defaults.fireflyClampFloor;
-    state.parsedSettings.throughputClamp = defaults.throughputClamp;
-    state.parsedSettings.minSpecularPdf = defaults.minSpecularPdf;
-    state.parsedSettings.renderWidth = defaults.renderWidth;
-    state.parsedSettings.renderHeight = defaults.renderHeight;
-    state.parsedSettings.enableSoftwareRayTracing = defaults.enableSoftwareRayTracing;
-    state.parsedSettings.enableRussianRoulette = defaults.enableRussianRoulette;
-    state.parsedSettings.sourceTransport = defaults.sourceTransport;
-    state.parsedSettings.sourceRayEpsilon = defaults.sourceRayEpsilon;
-    state.parsedSettings.denoiseMirrorGuides = defaults.denoiseMirrorGuides;
-    state.parsedSettings.denoiseTransmissionGuides = defaults.denoiseTransmissionGuides;
-    // glTF load options describe how this scene's assets are read; an interactive scene switch must not
-    // inherit them from the previous scene (e.g. San Miguel's gltfFlipTexcoordV=1 scrambling the next asset).
-    state.parsedSettings.gltfViewerCompatibilityMode = defaults.gltfViewerCompatibilityMode;
-    state.parsedSettings.gltfThinWalledFallback = defaults.gltfThinWalledFallback;
-    state.parsedSettings.gltfEmissiveScale = defaults.gltfEmissiveScale;
-    state.parsedSettings.gltfCompatForceLinearBaseColor = defaults.gltfCompatForceLinearBaseColor;
-    state.parsedSettings.gltfCompatForceLinearEmissive = defaults.gltfCompatForceLinearEmissive;
-    state.parsedSettings.gltfCompatFlipTexcoordV = defaults.gltfCompatFlipTexcoordV;
-    // The direct-light mode is the scene's too: a scene without the token gets the default, not the previous scene's.
-    state.parsedSettings.directLightMode = defaults.directLightMode;
+    ResetPerSceneRenderSettings(state.parsedSettings);
 
     const fs::path directScenePath(path);
     std::string extensionLower = directScenePath.extension().string();
@@ -1039,6 +1093,12 @@ SceneManager::StagedLoadStatus SceneManager::continueStagedLoadScene(StagedLoadS
     };
 
     if (state.nextDirective >= state.directives.size()) {
+        if (!RefusePbrCutoutsWithSourceNull(resources, state.scenePath, errorMessage)) {
+            state.refused = true;
+            // A failed load keeps none of the scene: the window's staged loader does not clear its CPU copy.
+            resources.clear();
+            return StagedLoadStatus::Failed;
+        }
         inOutSettings = state.parsedSettings;
         if (SceneLoadDiagnosticsEnabled()) {
             const MeshDirectiveStats stats = CollectMeshDirectiveStats(resources);
@@ -1063,6 +1123,7 @@ SceneManager::StagedLoadStatus SceneManager::continueStagedLoadScene(StagedLoadS
             if (errorMessage) {
                 *errorMessage = localError;
             }
+            resources.clear();
             return StagedLoadStatus::Failed;
         }
         ++state.nextDirective;
@@ -1070,6 +1131,12 @@ SceneManager::StagedLoadStatus SceneManager::continueStagedLoadScene(StagedLoadS
     }
 
     if (state.nextDirective >= state.directives.size()) {
+        if (!RefusePbrCutoutsWithSourceNull(resources, state.scenePath, errorMessage)) {
+            state.refused = true;
+            // A failed load keeps none of the scene: the window's staged loader does not clear its CPU copy.
+            resources.clear();
+            return StagedLoadStatus::Failed;
+        }
         inOutSettings = state.parsedSettings;
         if (SceneLoadDiagnosticsEnabled()) {
             const MeshDirectiveStats stats = CollectMeshDirectiveStats(resources);
@@ -1712,6 +1779,7 @@ bool SceneManager::parseRenderer(const std::unordered_map<std::string, std::stri
             return false;
         }
         inOutSettings.maxDepth = value;
+        inOutSettings.maxDepthFromScene = true;
     }
 
     if (auto it = tokens.find("tonemap"); it != tokens.end()) {
@@ -1932,6 +2000,15 @@ bool SceneManager::parseRenderer(const std::unordered_map<std::string, std::stri
         inOutSettings.sssMaxSteps = std::max<uint32_t>(1u, value);
     }
 
+    if (auto it = tokens.find("sssWalkRoulette"); it != tokens.end()) {
+        uint32_t flag = 0;
+        if (!parseUInt(it->second, flag)) {
+            errorMessage = "renderer sssWalkRoulette expects 0 or 1";
+            return false;
+        }
+        inOutSettings.sssWalkRoulette = (flag != 0);
+    }
+
     if (auto it = tokens.find("fireflyClampEnabled"); it != tokens.end()) {
         uint32_t flag = 0;
         if (!parseUInt(it->second, flag)) {
@@ -2043,13 +2120,9 @@ bool SceneManager::parseRenderer(const std::unordered_map<std::string, std::stri
         inOutSettings.enableMnee = (flag != 0);
     }
 
-    if (auto it = tokens.find("enableMneeSecondary"); it != tokens.end()) {
-        uint32_t flag = 0;
-        if (!parseUInt(it->second, flag)) {
-            errorMessage = "renderer enableMneeSecondary expects 0 or 1";
-            return false;
-        }
-        inOutSettings.enableMneeSecondary = (flag != 0);
+    if (tokens.find("enableMneeSecondary") != tokens.end()) {
+        errorMessage = "renderer enableMneeSecondary was removed by O72: the secondary environment delta chain double counted the environment. Delete the token.";
+        return false;
     }
 
     if (auto it = tokens.find("causticTransportMode"); it != tokens.end()) {
@@ -2066,6 +2139,42 @@ bool SceneManager::parseRenderer(const std::unordered_map<std::string, std::stri
             errorMessage = "renderer causticTransportMode expects off or path_space";
             return false;
         }
+    }
+
+    // Spectral mode, read the same way by the window and PathTracerHeadless (ResetPerSceneRenderSettings resets these
+    // three first; the --spectral* flags apply after them). The values are those of the flags of the same names.
+    if (auto it = tokens.find("spectralMode"); it != tokens.end()) {
+        std::string mode;
+        mode.reserve(it->second.size());
+        for (char ch : it->second) {
+            mode.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        }
+        if (mode == "off" || mode == "0" || mode == "disabled") {
+            inOutSettings.spectralRenderingMode = RenderSettings::SpectralRenderingMode::Off;
+        } else if (mode == "hero" || mode == "hero_wavelength" || mode == "hero-wavelength" || mode == "1") {
+            inOutSettings.spectralRenderingMode = RenderSettings::SpectralRenderingMode::HeroWavelength;
+        } else {
+            errorMessage = "renderer spectralMode expects off or hero_wavelength";
+            return false;
+        }
+    }
+
+    if (auto it = tokens.find("spectralDispersionStrength"); it != tokens.end()) {
+        float value = 0.0f;
+        if (!parseFloat(it->second, value) || !std::isfinite(value)) {
+            errorMessage = "renderer spectralDispersionStrength expects a finite float";
+            return false;
+        }
+        inOutSettings.spectralDispersionStrength = std::max(value, 0.0f);
+    }
+
+    if (auto it = tokens.find("spectralWavelengthsPerPath"); it != tokens.end()) {
+        uint32_t value = 0;
+        if (!parseUInt(it->second, value) || (value != 1u && value != 3u)) {
+            errorMessage = "renderer spectralWavelengthsPerPath expects 1 or 3";
+            return false;
+        }
+        inOutSettings.spectralWavelengthsPerPath = value;
     }
 
     auto parseBoolRendererToken = [&](const char* tokenName, bool& outValue) -> bool {
@@ -2747,13 +2856,6 @@ bool SceneManager::parseMaterial(const std::unordered_map<std::string, std::stri
     if (isPlastic && !iorExplicit) {
         ior = coatIorValue;
     }
-    // The plastic closure's coat-albedo table (shaders/shared/plastic_coat_albedo.h) covers coat IOR 1 to 3; above
-    // it the diffuse layering takes the IOR 3 value. A coated SSS material's dense limit is a plastic with coatIOR.
-    if (const float layerIor = isPlastic ? ior : coatIorValue; (isPlastic || isSubsurface) && layerIor > 3.0f) {
-        NSLog(@"[Material] warning: %s coat IOR %.3f is above 3; its plastic layering uses the coat albedo at IOR 3",
-              materialName.empty() ? "(unnamed)" : materialName.c_str(), layerIor);
-    }
-
     if (isCarPaint && !iorExplicit) {
         ior = 1.5f;
     }
@@ -2775,6 +2877,14 @@ bool SceneManager::parseMaterial(const std::unordered_map<std::string, std::stri
                 return false;
             }
         }
+    }
+    // The plastic closure's coat-albedo table (shaders/shared/plastic_coat_albedo.h) covers coat IOR 1 to 3; above
+    // it the diffuse layering takes the IOR 3 value. A coated SSS material's dense limit is a plastic with coatIOR.
+    // An uncoated SSS material never reads the table, so it gets no warning.
+    if (const float layerIor = isPlastic ? ior : coatIorValue;
+        (isPlastic || (isSubsurface && sssCoatEnabledValue)) && layerIor > 3.0f) {
+        NSLog(@"[Material] warning: %s coat IOR %.3f is above 3; its plastic layering uses the coat albedo at IOR 3",
+              materialName.empty() ? "(unnamed)" : materialName.c_str(), layerIor);
     }
 
     simd::float3 conductorEta = simd_make_float3(0.0f, 0.0f, 0.0f);
@@ -2838,6 +2948,20 @@ bool SceneManager::parseMaterial(const std::unordered_map<std::string, std::stri
             } else {
                 errorMessage = "material method for sss must be separable or randomwalk";
                 return false;
+            }
+        }
+        // The walk takes sigma_t from mfp and its albedo from base, and a coat takes coatIOR, so an explicit ior= on a
+        // random-walk material changes nothing. Metal and Embree both parse materials here.
+        if (sssMethodValue == 1u && iorExplicit) {
+            if (sssCoatEnabledValue) {
+                NSLog(@"[Material] %s: ior=%s has no effect on a method=randomwalk material: the walk does not use an "
+                      @"IOR, and the coat uses coatIOR (%.3f)",
+                      materialName.empty() ? "(unnamed)" : materialName.c_str(), tokens.at("ior").c_str(),
+                      coatIorValue);
+            } else {
+                NSLog(@"[Material] %s: ior=%s has no effect on a method=randomwalk material: the walk does not use an "
+                      @"IOR, and the material has no coat (a coat uses coatIOR)",
+                      materialName.empty() ? "(unnamed)" : materialName.c_str(), tokens.at("ior").c_str());
             }
         }
         if (auto it = tokens.find("mfp"); it != tokens.end()) {

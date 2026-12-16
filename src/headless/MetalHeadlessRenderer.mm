@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <string>
 
 #include "headless/MetalHeadlessRenderer.h"
@@ -39,7 +42,83 @@ std::string FormatEta(double secondsRemaining) {
     return std::string(buffer);
 }
 
+// --repeatCheck: compares a repeat render with render 1 bit for bit (each float as its 32-bit pattern), by pixel and by
+// 16x2 tile of the output image.
+HeadlessRenderOutput::RepeatCheckReport::Repeat CompareRepeatRender(const std::vector<float>& first,
+                                                                   const std::vector<float>& repeat,
+                                                                   uint32_t width,
+                                                                   uint32_t height,
+                                                                   uint32_t render) {
+    using Report = HeadlessRenderOutput::RepeatCheckReport;
+    Report::Repeat result;
+    result.render = render;
+    const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+    const size_t channels = pixelCount > 0u ? first.size() / pixelCount : 0u;
+    const uint32_t tilesX = (width + Report::kTileWidth - 1u) / Report::kTileWidth;
+    const uint32_t tilesY = (height + Report::kTileHeight - 1u) / Report::kTileHeight;
+    std::vector<uint8_t> tileDiffers(static_cast<size_t>(tilesX) * static_cast<size_t>(tilesY), 0u);
+    for (uint32_t y = 0u; y < height; ++y) {
+        for (uint32_t x = 0u; x < width; ++x) {
+            const size_t base = (static_cast<size_t>(y) * width + x) * channels;
+            bool pixelDiffers = false;
+            for (size_t c = 0u; c < channels; ++c) {
+                const float a = first[base + c];
+                const float b = repeat[base + c];
+                uint32_t bitsA = 0u;
+                uint32_t bitsB = 0u;
+                std::memcpy(&bitsA, &a, sizeof(bitsA));
+                std::memcpy(&bitsB, &b, sizeof(bitsB));
+                if (bitsA == bitsB) {
+                    continue;
+                }
+                pixelDiffers = true;
+                ++result.differingFloats;
+                if (!std::isfinite(a) || !std::isfinite(b)) {
+                    ++result.nonFiniteFloats;
+                    continue;
+                }
+                const double magnitude = std::max(std::fabs(static_cast<double>(a)), std::fabs(static_cast<double>(b)));
+                if (magnitude > 0.0) {
+                    result.maxRelativeDifference = std::max(
+                        result.maxRelativeDifference,
+                        std::fabs(static_cast<double>(a) - static_cast<double>(b)) / magnitude);
+                }
+            }
+            if (pixelDiffers) {
+                ++result.differingPixels;
+                tileDiffers[static_cast<size_t>(y / Report::kTileHeight) * tilesX + x / Report::kTileWidth] = 1u;
+            }
+        }
+    }
+    for (uint32_t ty = 0u; ty < tilesY; ++ty) {
+        for (uint32_t tx = 0u; tx < tilesX; ++tx) {
+            if (tileDiffers[static_cast<size_t>(ty) * tilesX + tx] == 0u) {
+                continue;
+            }
+            ++result.differingTiles;
+            if (result.tiles.size() < Report::kMaxListedTiles) {
+                result.tiles.emplace_back(tx * Report::kTileWidth, ty * Report::kTileHeight);
+            }
+        }
+    }
+    return result;
+}
+
 }  // namespace
+
+MetalHeadlessRenderer::MetalHeadlessRenderer() = default;
+
+MetalHeadlessRenderer::~MetalHeadlessRenderer() = default;
+
+bool MetalHeadlessRenderer::setRendererReuse(bool reuse) {
+    m_reuseRenderer = reuse;
+    if (!reuse && m_keptRenderer) {
+        std::cout << "[Headless] Kept renderer released after " << m_keptRendererCalls << " calls" << std::endl;
+        m_keptRenderer.reset();
+        m_keptRendererCalls = 0;
+    }
+    return true;
+}
 
 bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
                                    const HeadlessCamera&,
@@ -64,28 +143,71 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
     rendererOptions.enableSoftwareRayTracing = rendererSettings.enableSoftwareRayTracing;
     rendererOptions.verbose = verbose;
 
-    MetalRenderer renderer;
-    if (!renderer.init(nullptr, rendererOptions)) {
-        error = "Failed to initialize Metal renderer";
-        return false;
+    // A kept renderer (setRendererReuse) serves this call when it was built for the same scene and init options. A
+    // checkpoint run restores or exports an accumulation, so it always gets a renderer of its own.
+    const RendererKey key{scene.resources, scene.source, scene.isPath, rendererOptions.width, rendererOptions.height,
+                          rendererOptions.enableSoftwareRayTracing, verbose};
+    const bool checkpointRun = m_checkpoint.resumeFrom != nullptr || m_checkpoint.everySamples > 0u;
+    const bool reuse = m_reuseRenderer && !checkpointRun;
+    if (m_reuseRenderer && checkpointRun) {
+        std::cout << "[Headless] Renderer reuse is off for this call: sample checkpoints need a renderer of their own"
+                  << std::endl;
     }
-
-    bool sceneLoaded = false;
-    if (scene.resources) {
-        sceneLoaded = renderer.useSceneResources(*scene.resources, scene.source.c_str());
-    } else if (scene.isPath) {
-        sceneLoaded = renderer.loadSceneFromPath(scene.source.c_str());
+    std::unique_ptr<MetalRenderer> callRenderer;
+    MetalRenderer* activeRenderer = nullptr;
+    const bool keptRendererMatches = reuse && m_keptRenderer && m_keptRendererKey == key;
+    if (keptRendererMatches) {
+        activeRenderer = m_keptRenderer.get();
+        ++m_keptRendererCalls;
     } else {
-        sceneLoaded = renderer.setScene(scene.source.c_str());
-    }
+        if (reuse && m_keptRenderer) {
+            std::cout << "[Headless] Kept renderer replaced after " << m_keptRendererCalls
+                      << " calls: the scene, the render size, the ray-tracing backend or the verbose flag changed"
+                      << std::endl;
+            m_keptRenderer.reset();
+            m_keptRendererCalls = 0;
+        }
+        auto freshRenderer = std::make_unique<MetalRenderer>();
+        if (!freshRenderer->init(nullptr, rendererOptions)) {
+            error = "Failed to initialize Metal renderer";
+            return false;
+        }
 
-    if (!sceneLoaded) {
-        error = "Failed to load scene: " + scene.source;
+        bool sceneLoaded = false;
+        if (scene.resources) {
+            sceneLoaded = freshRenderer->useSceneResources(*scene.resources, scene.source.c_str());
+        } else if (scene.isPath) {
+            sceneLoaded = freshRenderer->loadSceneFromPath(scene.source.c_str());
+        } else {
+            sceneLoaded = freshRenderer->setScene(scene.source.c_str());
+        }
+
+        if (!sceneLoaded) {
+            error = "Failed to load scene: " + scene.source;
+            return false;
+        }
+        PathTracerLoadMemory::Log("scene loaded (headless)", UINT64_MAX);
+        if (reuse) {
+            m_keptRenderer = std::move(freshRenderer);
+            m_keptRendererKey = key;
+            m_keptRendererCalls = 1;
+            activeRenderer = m_keptRenderer.get();
+            std::cout << "[Headless] One renderer is kept for the calls that follow"
+                      << " (same scene, size, backend and verbose flag)" << std::endl;
+        } else {
+            callRenderer = std::move(freshRenderer);
+            activeRenderer = callRenderer.get();
+        }
+    }
+    MetalRenderer& renderer = *activeRenderer;
+
+    // Sets this call's settings (its seed included) and clears the accumulation, as on a new renderer.
+    renderer.applySettings(rendererSettings, true);
+    if (keptRendererMatches && renderer.sampleCount() != 0u) {
+        error = "The kept renderer still holds " + std::to_string(renderer.sampleCount()) +
+                " samples after its accumulation reset";
         return false;
     }
-    PathTracerLoadMemory::Log("scene loaded (headless)", UINT64_MAX);
-
-    renderer.applySettings(rendererSettings, true);
 
     const uint32_t targetSamples = std::max<uint32_t>(1u, sppTotal);
     uint32_t accumulatedSamples = renderer.sampleCount();
@@ -119,6 +241,18 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
     }
     const uint32_t checkpointEvery = m_checkpoint.write ? m_checkpoint.everySamples : 0u;
     uint32_t maxBatch = rendererSettings.enableSoftwareRayTracing ? 1u : 16u;
+    if (rendererSettings.enableSoftwareRayTracing) {
+        // Test only: batch the software megakernel's samples as RenderLoop runs them under the same switch, so its
+        // sample loop can be checked bit for bit against one dispatch per sample.
+        if (const char* testSamples = std::getenv("PT_TEST_SWRT_SAMPLES_PER_FRAME"); testSamples && *testSamples) {
+            const unsigned long parsed = std::strtoul(testSamples, nullptr, 10);
+            if (parsed > 0ul) {
+                maxBatch = static_cast<uint32_t>(std::min<unsigned long>(parsed, 16ul));
+                std::cout << "[Test] PT_TEST_SWRT_SAMPLES_PER_FRAME: software batches of " << maxBatch << " samples"
+                          << std::endl;
+            }
+        }
+    }
 #if PT_MNEE_SWRT_RAYS
     if (verbose) {
         NSLog(@"[Warning] PT_MNEE_SWRT_RAYS enabled: MNEE rays use SWRT (slow diagnostic mode)");
@@ -146,13 +280,6 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
     uint64_t totalShadowRayCount = 0;
     uint64_t totalTracedRayCount = 0;
     uint64_t totalComputeDispatchCount = 0;
-    uint64_t totalRestirDiInitializeDispatchCount = 0;
-    uint64_t totalRestirDiInitialCandidateDispatchCount = 0;
-    uint64_t totalRestirDiTemporalReuseDispatchCount = 0;
-    uint64_t totalRestirDiSpatialReuseDispatchCount = 0;
-    uint64_t totalRestirDiVisibilityDispatchCount = 0;
-    uint64_t totalRestirDiApplyLightingDispatchCount = 0;
-    uint64_t totalRestirDiDebugAovDispatchCount = 0;
     uint64_t totalIntegrationDispatchCount = 0;
     uint64_t totalPresentationDispatchCount = 0;
     uint64_t totalWavefrontResetDispatchCount = 0;
@@ -189,10 +316,6 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
     uint64_t wavefrontQueueBytesTotal = 0;
     uint64_t wavefrontBudgetBytes = 0;
     double wavefrontBudgetUsagePercent = 0.0;
-    uint64_t restirDiResourceBytesTotal = 0;
-    uint64_t restirDiReservoirBytesEach = 0;
-    uint64_t restirDiVisibilityBytes = 0;
-    uint64_t restirDiDebugBytes = 0;
     std::string restirDiPathStatus;
     uint64_t transportMemoryBytesTotal = 0;
     uint64_t transportMemoryBytesPrivate = 0;
@@ -212,9 +335,11 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
     std::string hardwareRaytracingFallbackReason;
     std::string megakernelIntegratePipeline;
     std::string softwareFallbackBvh;
-    uint64_t sssWalkStats[5] = {};
+    uint64_t sssWalkStats[6] = {};
     std::vector<HeadlessRenderOutput::PerformanceSummary::SssWalkMaterialStats> sssWalkMaterials;
     uint32_t sssMaxSteps = 0;
+    bool sssWalkRoulette = false;
+    uint32_t sssWalkRouletteCap = 0;
     std::string wavefrontDirectLightFallback = "none";
     std::string wavefrontMegakernelFallback = "none";
     std::string deviceName;
@@ -364,7 +489,10 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
 
         uint32_t before = awaitingResumedFrame ? accumulatedSamples : renderer.sampleCount();
         CFAbsoluteTime frameStart = CFAbsoluteTimeGetCurrent();
-        renderer.drawFrame();
+        renderer.drawFrame(&error);
+        if (!error.empty()) {
+            return false;
+        }
         CFAbsoluteTime frameEnd = CFAbsoluteTimeGetCurrent();
         MetalRenderer::RuntimeStatsSnapshot postFrameStats{};
         if (renderer.captureRuntimeStats(postFrameStats) &&
@@ -397,20 +525,6 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
             totalShadowRayCount += statsSnapshot.shadowRayCount;
             totalTracedRayCount += statsSnapshot.tracedRayCount;
             totalComputeDispatchCount += statsSnapshot.totalComputeDispatchCount;
-            totalRestirDiInitializeDispatchCount +=
-                statsSnapshot.restirDiInitializeDispatchCount;
-            totalRestirDiInitialCandidateDispatchCount +=
-                statsSnapshot.restirDiInitialCandidateDispatchCount;
-            totalRestirDiTemporalReuseDispatchCount +=
-                statsSnapshot.restirDiTemporalReuseDispatchCount;
-            totalRestirDiSpatialReuseDispatchCount +=
-                statsSnapshot.restirDiSpatialReuseDispatchCount;
-            totalRestirDiVisibilityDispatchCount +=
-                statsSnapshot.restirDiVisibilityDispatchCount;
-            totalRestirDiApplyLightingDispatchCount +=
-                statsSnapshot.restirDiApplyLightingDispatchCount;
-            totalRestirDiDebugAovDispatchCount +=
-                statsSnapshot.restirDiDebugAovDispatchCount;
             totalIntegrationDispatchCount += statsSnapshot.integrationDispatchCount;
             totalPresentationDispatchCount += statsSnapshot.presentationDispatchCount;
             totalWavefrontResetDispatchCount += statsSnapshot.wavefrontResetDispatchCount;
@@ -461,10 +575,6 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
             wavefrontQueueBytesTotal = statsSnapshot.wavefrontQueueBytesTotal;
             wavefrontBudgetBytes = statsSnapshot.wavefrontBudgetBytes;
             wavefrontBudgetUsagePercent = statsSnapshot.wavefrontBudgetUsagePercent;
-            restirDiResourceBytesTotal = statsSnapshot.restirDiResourceBytesTotal;
-            restirDiReservoirBytesEach = statsSnapshot.restirDiReservoirBytesEach;
-            restirDiVisibilityBytes = statsSnapshot.restirDiVisibilityBytes;
-            restirDiDebugBytes = statsSnapshot.restirDiDebugBytes;
             transportMemoryBytesTotal = statsSnapshot.transportMemoryBytesTotal;
             transportMemoryBytesPrivate = statsSnapshot.transportMemoryBytesPrivate;
             transportMemoryBytesShared = statsSnapshot.transportMemoryBytesShared;
@@ -498,6 +608,8 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
                 sssWalkMaterials.push_back(std::move(copy));
             }
             sssMaxSteps = statsSnapshot.sssMaxSteps;
+            sssWalkRoulette = statsSnapshot.sssWalkRoulette;
+            sssWalkRouletteCap = statsSnapshot.sssWalkRouletteCap;
             // A fallback on any frame stays in the metadata, not only one on the last frame.
             if (wavefrontDirectLightFallback == "none") {
                 wavefrontDirectLightFallback = statsSnapshot.wavefrontDirectLightFallback;
@@ -837,6 +949,8 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
     std::copy(std::begin(sssWalkStats), std::end(sssWalkStats), out.performance.sssWalkStats);
     out.performance.sssWalkMaterials = sssWalkMaterials;
     out.performance.sssMaxSteps = sssMaxSteps;
+    out.performance.sssWalkRoulette = sssWalkRoulette;
+    out.performance.sssWalkRouletteCap = sssWalkRouletteCap;
     out.performance.wavefrontDirectLightFallback = wavefrontDirectLightFallback;
     out.performance.wavefrontMegakernelFallback = wavefrontMegakernelFallback;
     out.performance.deviceName = std::move(deviceName);
@@ -876,20 +990,6 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
             ? (static_cast<double>(totalTracedRayCount) / (accumulatedGpuTimeMs / 1000.0))
             : 0.0;
     out.performance.totalComputeDispatchCount = totalComputeDispatchCount;
-    out.performance.restirDiInitializeDispatchCount =
-        totalRestirDiInitializeDispatchCount;
-    out.performance.restirDiInitialCandidateDispatchCount =
-        totalRestirDiInitialCandidateDispatchCount;
-    out.performance.restirDiTemporalReuseDispatchCount =
-        totalRestirDiTemporalReuseDispatchCount;
-    out.performance.restirDiSpatialReuseDispatchCount =
-        totalRestirDiSpatialReuseDispatchCount;
-    out.performance.restirDiVisibilityDispatchCount =
-        totalRestirDiVisibilityDispatchCount;
-    out.performance.restirDiApplyLightingDispatchCount =
-        totalRestirDiApplyLightingDispatchCount;
-    out.performance.restirDiDebugAovDispatchCount =
-        totalRestirDiDebugAovDispatchCount;
     out.performance.integrationDispatchCount = totalIntegrationDispatchCount;
     out.performance.presentationDispatchCount = totalPresentationDispatchCount;
     out.performance.wavefrontResetDispatchCount = totalWavefrontResetDispatchCount;
@@ -907,10 +1007,6 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
     out.performance.wavefrontQueueBytesTotal = wavefrontQueueBytesTotal;
     out.performance.wavefrontBudgetBytes = wavefrontBudgetBytes;
     out.performance.wavefrontBudgetUsagePercent = wavefrontBudgetUsagePercent;
-    out.performance.restirDiResourceBytesTotal = restirDiResourceBytesTotal;
-    out.performance.restirDiReservoirBytesEach = restirDiReservoirBytesEach;
-    out.performance.restirDiVisibilityBytes = restirDiVisibilityBytes;
-    out.performance.restirDiDebugBytes = restirDiDebugBytes;
     out.performance.restirDiPathStatus = restirDiPathStatus;
     out.performance.transportMemoryBytesTotal = transportMemoryBytesTotal;
     out.performance.transportMemoryBytesPrivate = transportMemoryBytesPrivate;
@@ -1077,16 +1173,17 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
         out.pbrMetrics.throughputNanInfCount = pbrSnapshot.throughputNanInfCount;
         out.pbrMetrics.radianceNanInfCount = pbrSnapshot.radianceNanInfCount;
         out.pbrMetrics.clampEventCount = pbrSnapshot.clampEventCount;
+        out.pbrMetrics.hardwareBandRejectionCount = pbrSnapshot.hardwareBandRejectionCount;
+        out.pbrMetrics.hardwareBandBudgetSpentCount = pbrSnapshot.hardwareBandBudgetSpentCount;
+        out.pbrMetrics.hardwareBandSegmentClampCount = pbrSnapshot.hardwareBandSegmentClampCount;
         out.pbrMetrics.specNeeEnvAddedCount = pbrSnapshot.specNeeEnvAddedCount;
         out.pbrMetrics.specNeeRectAddedCount = pbrSnapshot.specNeeRectAddedCount;
         out.pbrMetrics.mneeEligibleCount = pbrSnapshot.mneeEligibleCount;
         out.pbrMetrics.mneeEnvAttemptCount = pbrSnapshot.mneeEnvAttemptCount;
         out.pbrMetrics.mneeEnvAddedCount = pbrSnapshot.mneeEnvAddedCount;
-        out.pbrMetrics.mneeEnvChainUnsupportedCount = pbrSnapshot.mneeEnvChainUnsupportedCount;
-        out.pbrMetrics.mneeEnvChainNonDeltaBlockCount = pbrSnapshot.mneeEnvChainNonDeltaBlockCount;
-        out.pbrMetrics.mneeEnvChainSampleRejectCount = pbrSnapshot.mneeEnvChainSampleRejectCount;
-        out.pbrMetrics.mneeEnvChainWeightRejectCount = pbrSnapshot.mneeEnvChainWeightRejectCount;
-        out.pbrMetrics.mneeEnvChainMaxBounceCount = pbrSnapshot.mneeEnvChainMaxBounceCount;
+        out.pbrMetrics.wavefrontShadowOriginRetraceCount = pbrSnapshot.wavefrontShadowOriginRetraceCount;
+        out.pbrMetrics.shadowOriginAttemptsUsedUpCount = pbrSnapshot.shadowOriginAttemptsUsedUpCount;
+        out.pbrMetrics.shadowAlphaSkipsUsedUpCount = pbrSnapshot.shadowAlphaSkipsUsedUpCount;
         out.pbrMetrics.mneeRectAddedCount = pbrSnapshot.mneeRectAddedCount;
         out.pbrMetrics.mneeContributionCount = pbrSnapshot.mneeContributionCount;
         out.pbrMetrics.restirDiRegirCandidateCount = pbrSnapshot.restirDiRegirCandidateCount;
@@ -1178,9 +1275,99 @@ bool MetalHeadlessRenderer::render(const HeadlessScene& scene,
         out.pbrMetrics.spectralFallbackCount = pbrSnapshot.spectralFallbackCount;
         out.pbrMetrics.spectralCollapseCount = pbrSnapshot.spectralCollapseCount;
         out.pbrMetrics.spectralWavelengthChannelSampleCount = pbrSnapshot.spectralWavelengthChannelSampleCount;
+        out.pbrMetrics.alphaHoleLimitCount = pbrSnapshot.alphaHoleLimitCount;
         out.pbrMetrics.maxThroughputByBounce = std::move(pbrSnapshot.maxThroughputByBounce);
     }
     renderer.captureMaterialMrDebugDump(out.materialMrDebug);
     renderer.captureDirectLightAuditDump(out.directLightAudit);
+
+    if (m_repeatCheck.renders >= 2u) {
+        // --repeatCheck: the same frame again in this process, after every field of render 1 is in `out`. The CLI
+        // refuses the settings that keep state between frames (RepeatCheckRefusal); these are the backend's own guards.
+        if (checkpointEvery > 0u || m_checkpoint.resumeFrom != nullptr || useRendererDenoisedOutput) {
+            error = "--repeatCheck is refused with sample checkpoints, resume and SVGF";
+            return false;
+        }
+        auto& report = out.repeatCheck;
+        report = {};
+        report.ran = true;
+        report.renders = m_repeatCheck.renders;
+        report.liveFeatureGates = renderer.liveFeatureGates();
+        std::cout << "[RepeatCheck] " << report.renders << " renders of " << accumulatedSamples
+                  << " samples in one process, each compared bit for bit with render 1; live feature gates: "
+                  << (report.liveFeatureGates.empty() ? "none" : report.liveFeatureGates) << std::endl;
+        for (uint32_t render = 2u; render <= m_repeatCheck.renders; ++render) {
+            const std::string label = "--repeatCheck render " + std::to_string(render);
+            // Headless frames complete before drawFrame returns, so the reset is not deferred: the next frame starts
+            // at frame index 0 and sample count 0, as render 1 did.
+            renderer.resetAccumulation();
+            if (renderer.sampleCount() != 0u) {
+                error = label + ": the accumulation reset was deferred (sample count " +
+                        std::to_string(renderer.sampleCount()) + " after the reset)";
+                return false;
+            }
+            // The same batches as render 1: checkpoints are refused, so its batch sizes depend only on maxBatch and
+            // the samples left.
+            uint32_t repeatSamples = 0u;
+            while (repeatSamples < targetSamples) {
+                const uint32_t remaining = targetSamples - repeatSamples;
+                const uint32_t request = (maxBatch == 0) ? remaining : std::min(maxBatch, remaining);
+                renderer.setSamplesPerFrame(request);
+                const uint32_t before = renderer.sampleCount();
+                renderer.drawFrame();
+                MetalRenderer::RuntimeStatsSnapshot repeatStats{};
+                if (renderer.captureRuntimeStats(repeatStats) && !repeatStats.lastCommandBufferCompleted) {
+                    error = label + ": Metal command buffer failed; see command-buffer diagnostics in stderr";
+                    return false;
+                }
+                const uint32_t after = renderer.sampleCount();
+                if (after <= before) {
+                    error = label + ": the sample count did not advance";
+                    return false;
+                }
+                repeatSamples += after - before;
+            }
+            if (repeatSamples != accumulatedSamples) {
+                error = label + ": rendered " + std::to_string(repeatSamples) + " samples, render 1 rendered " +
+                        std::to_string(accumulatedSamples);
+                return false;
+            }
+            uint32_t repeatWidth = 0u;
+            uint32_t repeatHeight = 0u;
+            std::vector<float> repeatRGB;
+            if (!renderer.captureRawImage(repeatRGB, repeatWidth, repeatHeight, nullptr) || repeatWidth != width ||
+                repeatHeight != height || repeatRGB.size() != out.linearRGB.size()) {
+                error = label + ": the capture failed or its size differs from render 1";
+                return false;
+            }
+            auto result = CompareRepeatRender(out.linearRGB, repeatRGB, width, height, render);
+            if (result.differingFloats == 0u) {
+                std::cout << "[RepeatCheck] render " << render << " of " << report.renders
+                          << ": bit-identical to render 1" << std::endl;
+            } else {
+                ++report.differingRepeats;
+                // Printed with its own format, so a small difference does not print as 0.00 in the stream's format.
+                char maxRel[32];
+                std::snprintf(maxRel, sizeof(maxRel), "%.3e", result.maxRelativeDifference);
+                std::cout << "[RepeatCheck] render " << render << " of " << report.renders
+                          << ": differs from render 1 in " << result.differingPixels << " px ("
+                          << result.differingFloats << " floats, " << result.nonFiniteFloats << " non-finite), "
+                          << result.differingTiles << " tile(s) of " << HeadlessRenderOutput::RepeatCheckReport::kTileWidth
+                          << "x" << HeadlessRenderOutput::RepeatCheckReport::kTileHeight << ", max rel "
+                          << maxRel << "; tile origins x,y:";
+                const size_t listed = std::min<size_t>(result.tiles.size(), 8u);
+                for (size_t i = 0u; i < listed; ++i) {
+                    std::cout << " " << result.tiles[i].first << "," << result.tiles[i].second;
+                }
+                if (result.differingTiles > listed) {
+                    std::cout << " ...";
+                }
+                std::cout << std::endl;
+            }
+            report.repeats.push_back(std::move(result));
+        }
+        std::cout << "[RepeatCheck] " << report.differingRepeats << " of " << (report.renders - 1u)
+                  << " repeat render(s) differ from render 1" << std::endl;
+    }
     return true;
 }

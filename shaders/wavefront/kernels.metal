@@ -7,6 +7,19 @@ inline uint wavefront_shadow_receiver_flags(const MaterialData receiver,
             ? kWavefrontShadowFlagPavilionReceiver : 0u);
 }
 
+// A queued light sample's clamp events (clamp_firefly_contribution_events) travel in its shadow flags. The
+// shadow kernel counts them only when the shadow ray is unoccluded, as the megakernel and Embree count only the
+// samples they add; before, the wavefront also counted occluded samples and samples with no free shadow slot.
+inline uint wavefront_shadow_clamp_flags(const uint clampEvents) {
+    return clampEvents << kWavefrontShadowClampEventShift;
+}
+
+inline void wavefront_count_shadow_clamp_events(const ShadowRay queued, device PathtraceStats* stats) {
+    count_firefly_clamp_events((queued.flags >> kWavefrontShadowClampEventShift) &
+                                   (kFireflyClampEventClamped | kFireflyClampEventNanInf),
+                               stats);
+}
+
 inline bool wavefront_reference_punctual_shadow(constant PathtraceUniforms& uniforms,
                                                 const ShadowRay shadow,
                                                 device const RectData* rectangles) {
@@ -20,6 +33,14 @@ inline bool wavefront_reference_punctual_shadow(constant PathtraceUniforms& unif
 }
 
 constant uint kWavefrontExplicitRestirDiSurfaceAccepted = 0x52444941u;
+
+// PathState.reserved1 when the explicit ReSTIR DI stage accepted the path's surface in this bounce. The epoch is at
+// most 0xFFFF (queues.metal), so the tag never equals the zero that Generate Primary writes, and a tag from an
+// earlier bounce does not match.
+inline uint wavefront_restir_di_accept_tag(const uint epoch) {
+    return kWavefrontExplicitRestirDiSurfaceAccepted ^ epoch;
+}
+
 constant bool kWavefrontShadeUseResolvedSurface [[function_constant(1)]];
 
 inline void apply_resolved_surface_material(thread MaterialData& material,
@@ -37,11 +58,12 @@ inline void apply_resolved_surface_material(thread MaterialData& material,
 }
 
 inline WavefrontResolvedSurface pack_resolved_surface(thread const WavefrontSurfaceState& surfaceState,
-                                                      const uint pathIndex,
                                                       const uint materialIndex,
                                                       const uint rngState) {
     WavefrontResolvedSurface packed{};
-    packed.hit = pack_wavefront_hit(surfaceState.rec, pathIndex, true);
+    // The resolved hit never starts a hole resume (the shade kernel's alpha-discard branch reads its own hit
+    // record), so it carries no hardware distance and no resume distance.
+    packed.hit = pack_wavefront_hit(surfaceState.rec, -1.0f, -1.0f, true);
     packed.materialBaseColorRoughness = surfaceState.resolvedBaseColorRoughness;
     packed.materialTypeEta = surfaceState.resolvedTypeEta;
     packed.materialEmission = surfaceState.resolvedEmission;
@@ -353,7 +375,7 @@ kernel void wavefrontGeneratePrimaryKernel(constant PathtraceUniforms* uniformsB
 
     WavefrontRay ray{};
     ray.originMinT = float4(origin, kEpsilon);
-    ray.directionMaxT = float4(direction, kInfinity);
+    ray.directionHoleHardwareT = float4(direction, -1.0f);
     ray.mediumState = volume_make_global_medium_state(uniforms, 0u, 0u);
     wavefront_store_primary_ray_diff(ray, primaryRayDiff);
     RayCone primaryCone = make_primary_ray_cone(uniforms);
@@ -380,7 +402,7 @@ kernel void wavefrontGeneratePrimaryKernel(constant PathtraceUniforms* uniformsB
     state.mediumDepth = 0u;
     state.currentMediumId = 0u;
     state.volumeScatteringDepth = 0u;
-    SpectralPathState spectralState = spectral_make_path_state(uniforms, rngState, stats);
+    SpectralPathState spectralState = spectral_make_path_state(uniforms, uniforms.frameIndex, rngState, stats);
     state.spectralWavelengthNm = spectralState.wavelengthNm;
     state.spectralSampleIndex = spectralState.sampleIndex;
     if (spectralState.enabled) {
@@ -403,17 +425,11 @@ kernel void wavefrontGeneratePrimaryKernel(constant PathtraceUniforms* uniformsB
     }
 }
 
+// One thread. It no longer clears PathState.reserved0/1 of every path: the iterationIndex it bumps is the bounce
+// epoch those words carry (queues.metal, wavefront_bounce_epoch).
 kernel void wavefrontPrepareIterationKernel(device QueueCounters* queueCounters [[buffer(0)]],
                                             device PathtraceStats* stats [[buffer(1)]],
-                                            device PathState* pathStates [[buffer(2)]],
-                                            constant PathtraceUniforms* uniformsBuffer [[buffer(3)]],
                                             uint gid [[thread_position_in_grid]]) {
-    constant PathtraceUniforms& uniforms = uniformsBuffer[0];
-    const uint pixelCount = max(uniforms.width * uniforms.height, 1u);
-    if (pathStates && gid < pixelCount) {
-        pathStates[gid].reserved0 = 0u;
-        pathStates[gid].reserved1 = 0u;
-    }
     if (gid == 0u && queueCounters) {
         atomic_store_explicit(&queueCounters->nextRayCount, 0u, memory_order_relaxed);
         atomic_store_explicit(&queueCounters->shadowRayCount, 0u, memory_order_relaxed);
@@ -448,6 +464,10 @@ kernel void wavefrontBuildDispatchArgsKernel(device QueueCounters* queueCounters
     case kWavefrontQueueShadowRay:
         activeCount = atomic_load_explicit(&queueCounters->shadowRayQueue.activeCount,
                                            memory_order_relaxed);
+        break;
+    case kWavefrontQueueShadowPath:
+        // Indexed shadow dispatch: one entry per path, counted in reserved0.
+        activeCount = atomic_load_explicit(&queueCounters->reserved0, memory_order_relaxed);
         break;
     case kWavefrontQueueDiffuseRay:
         activeCount = atomic_load_explicit(&queueCounters->diffuseRayQueue.activeCount,
@@ -625,11 +645,29 @@ inline float wavefront_source_distance_offset(const WavefrontRay ray) {
     return kSourceFeatures ? ray.rayDiffDOdx.w : 0.0f;
 }
 
+// After an alpha hole the next ray is the same ray, resumed one float past the hole (rule P1). Its hit's t counts from
+// the last real vertex, and the medium absorbs only past the hole: the segment starts at the hole's t (rayDiffDOdy.w,
+// 0 for every other ray).
+inline float wavefront_hole_segment_start(const WavefrontRay ray) {
+    return ray.rayDiffDOdy.w;
+}
+
 inline float wavefront_shadow_software_t_min(const ShadowRay queued) {
     return (kSourceFeatures && (queued.flags & kWavefrontShadowFlagInterfacePrecision) != 0u) ? kInterfaceMinT : kEpsilon;
 }
 
-inline bool wavefront_alpha_cutout_continuation(
+// A path-ray alpha hole is visibility, not a vertex: the path passes it on the same ray, one float past it (rule P1),
+// and uses no depth for it, as on the megakernel (path_integrators.metal, alphaHoleTraceSkips). So the intersect loop
+// passes every hole on a PBR triangle, as Metal alpha-tests path rays on PBR triangles only. A hole that went to shade
+// would take a bounce of the fixed bounce loop. Shade still passes a source null, and the hole past the trace's
+// kPathAlphaHoleTraceLimit, the limit of every backend. A PBR cutout with a source null (pbr_cutout_with_source_null,
+// shaders/shared/source_features.h) is refused at scene load, so this loop never meets one; it leaves one to shade.
+// MASK tests the hit point's own alpha at mip 0, as shade (path_cutout_alpha) and shadow rays do. A BLEND texel lets
+// the path through with probability 1 - alpha, drawn from the path's random numbers as shade draws it. The loop keeps
+// the draw of a pass and of a stop. A stop marks the hit (blendDecided, kWavefrontHitFlagBlendDecided), so the ReSTIR
+// DI stage, the resolve kernel and shade do not test the texel again: the hit is kept with probability alpha, whatever
+// shade draws first (a free flight in a scattering medium draws two numbers before the surface is resolved).
+inline bool wavefront_path_alpha_hole(
     constant PathtraceUniforms& uniforms,
     thread const HitRecord& rec,
     device const MaterialData* materials,
@@ -637,37 +675,60 @@ inline bool wavefront_alpha_cutout_continuation(
     device const MaterialTextureInfo* materialTextureInfos,
     device const MeshInfo* meshInfos,
     device const SceneVertex* sceneVertices,
-    device const uint3* meshIndices) {
+    device const uint3* meshIndices,
+    device PathState* pathStates,
+    const uint pathIndex,
+    thread uint& rngState,
+    thread bool& rngLoaded,
+    thread bool& rngAdvanced,
+    thread bool& blendDecided) {
+    blendDecided = false;
     if (!materials || rec.primitiveType != kPrimitiveTypeTriangle ||
         rec.materialIndex >= uniforms.materialCount) {
         return false;
     }
     const MaterialData material = materials[rec.materialIndex];
-    if ((material.materialFlags & (kMaterialFlagAlphaCutoutContinuation | kMaterialFlagSingleScatterSpecular)) == 0u ||
-        material.pbrExtras.w <= 0.5f || material.pbrExtras.w >= 1.5f) {
+    const float alphaMode = material.pbrExtras.w;
+    if (static_cast<uint>(material.typeEta.x) != 7u || alphaMode <= 0.5f) {
         return false;
     }
+    // The scene loader refuses these materials (O97). Shade draws a source null's number before the BLEND number.
+    if (pbr_cutout_with_source_null(material)) {
+        return false;
+    }
+    const bool blend = alphaMode >= 1.5f;
+    const float alphaCutoff = clamp(material.pbrExtras.y, 0.0f, 1.0f);
     float alpha = clamp(material.pbrExtras.x, 0.0f, 1.0f);
     const uint textureIndex = material.textureIndices0.x;
-    if (!material_texture_valid(uniforms, textureIndex)) return alpha < material.pbrExtras.y;
-    // Resolve only opacity in the intersection loop. Full surface resolution
-    // belongs in shade and needlessly loads normals/ORM/emission for rejected
-    // cards, with excessive scratch storage on hardware traversal kernels.
-    const uint uvSet = material.textureUvSet0.x == 1u ? 1u : 0u;
-    const float2 uv = interpolate_uv(uniforms, rec.meshIndex, rec.primitiveIndex,
-                                     rec.barycentric, uvSet, meshInfos, sceneVertices, meshIndices);
-    // MASK tests the hit point's own alpha at mip 0, as shade (path_cutout_alpha) and shadow rays do.
-    const PbrTextureSamplingContext ctx = make_pbr_texture_sampling_context(material,
-        kPbrTextureSlotBaseColor, uv, uv, false, float2(0.0f), float2(0.0f), 0.0f,
-        false, float2(0.0f), float2(0.0f), 0.0f);
-    const uint samplerIndex = min(materialTextureInfos[textureIndex].flags, kMaxMaterialSamplers - 1u);
-    float4 texel = materialResources.textures[textureIndex].sample(materialResources.samplers[samplerIndex],
-        ctx.uv, level(0.0f));
-    if ((material.materialFlags & kMaterialFlagBlackKeyAlphaFromRgb) != 0u) {
-        texel.w = smoothstep(0.72f, 0.90f, dot(texel.xyz, kLuminanceWeights));
+    if (material_texture_valid(uniforms, textureIndex)) {
+        // Resolve only opacity in the intersection loop. Full surface resolution
+        // belongs in shade and needlessly loads normals/ORM/emission for rejected
+        // cards, with excessive scratch storage on hardware traversal kernels.
+        const uint uvSet = pbr_texture_uv_set(material, kPbrTextureSlotBaseColor);
+        const float2 uv = interpolate_uv(uniforms, rec.meshIndex, rec.primitiveIndex,
+                                         rec.barycentric, uvSet, meshInfos, sceneVertices, meshIndices);
+        const PbrTextureSamplingContext ctx = make_pbr_texture_sampling_context(material,
+            kPbrTextureSlotBaseColor, uv, uv, false, float2(0.0f), float2(0.0f), 0.0f,
+            false, float2(0.0f), float2(0.0f), 0.0f);
+        const uint samplerIndex = min(materialTextureInfos[textureIndex].flags, kMaxMaterialSamplers - 1u);
+        float4 texel = materialResources.textures[textureIndex].sample(materialResources.samplers[samplerIndex],
+            ctx.uv, level(0.0f));
+        if ((material.materialFlags & kMaterialFlagBlackKeyAlphaFromRgb) != 0u) {
+            texel.w = smoothstep(0.72f, 0.90f, dot(texel.xyz, kLuminanceWeights));
+        }
+        alpha = clamp(alpha * texel.w, 0.0f, 1.0f);
     }
-    return clamp(alpha * texel.w, 0.0f, 1.0f) < material.pbrExtras.y;
-
+    if (!blend) {
+        return alpha < alphaCutoff;
+    }
+    if (!rngLoaded) {
+        rngState = pathStates[pathIndex].rngState;
+        rngLoaded = true;
+    }
+    const bool pass = rand_uniform(rngState) > alpha;
+    rngAdvanced = true;
+    blendDecided = !pass;
+    return pass;
 }
 
 kernel void wavefrontIntersectKernel(constant PathtraceUniforms* uniformsBuffer [[buffer(0)]],
@@ -690,6 +751,7 @@ kernel void wavefrontIntersectKernel(constant PathtraceUniforms* uniformsBuffer 
                                      device QueueCounters* queueCounters [[buffer(17)]],
                                      device const MaterialData* materials [[buffer(18)]],
                                      device const MaterialTextureInfo* materialTextureInfos [[buffer(19)]],
+                                     device PathState* pathStates [[buffer(20)]],
                                      constant MaterialTextureArgumentBuffer& materialResources [[buffer(23)]],
                                      uint gid [[thread_position_in_grid]]) {
     constant PathtraceUniforms& uniforms = uniformsBuffer[0];
@@ -705,13 +767,25 @@ kernel void wavefrontIntersectKernel(constant PathtraceUniforms* uniformsBuffer 
     WavefrontRay queuedRay = activeRays[gid];
     Ray ray;
     ray.origin = queuedRay.originMinT.xyz;
-    ray.direction = queuedRay.directionMaxT.xyz;
+    ray.direction = queuedRay.directionHoleHardwareT.xyz;
     ray.mediumState = queuedRay.mediumState;
 
     HitRecord rec = make_empty_hit_record();
     bool hit = false;
     float intersectionMinT = queuedRay.originMinT.w;
-    for (uint alphaSkip = 0u; alphaSkip <= 64u; ++alphaSkip) {
+    // The ray's origin triangle stays excluded through the whole hole loop, and the last hole the ray resumes past
+    // (in this loop, or a counted hole before the ray was re-queued) is excluded besides it (O58).
+    const uint excludeMesh = queuedRay.excludeMeshIndex;
+    const uint excludePrimitive = queuedRay.excludePrimitiveIndex;
+    uint holeExcludeMesh = kInvalidIndex;
+    uint holeExcludePrimitive = kInvalidIndex;
+    wavefront_hole_exclusion(queuedRay, holeExcludeMesh, holeExcludePrimitive);
+    uint rngState = 0u;
+    bool rngLoaded = false;
+    bool rngAdvanced = false;
+    bool blendDecided = false;
+    bool holeLimit = false;
+    for (uint alphaSkip = 0u; alphaSkip <= kPathAlphaHoleTraceLimit; ++alphaSkip) {
         rec = make_empty_hit_record();
         hit = trace_scene_software_with_exclusion(uniforms,
                                                          spheres,
@@ -727,28 +801,53 @@ kernel void wavefrontIntersectKernel(constant PathtraceUniforms* uniformsBuffer 
                                                          stats,
                                                          ray,
                                                          intersectionMinT,
-                                                         queuedRay.directionMaxT.w,
-                                                         queuedRay.excludeMeshIndex,
-                                                         queuedRay.excludePrimitiveIndex,
-                                                         rec);
-        if (!hit || alphaSkip == 64u ||
-            !wavefront_alpha_cutout_continuation(uniforms, rec,
-                                                  materials, materialResources,
-                                                  materialTextureInfos, meshInfos,
-                                                  sceneVertices, meshIndices)) {
+                                                         kInfinity,
+                                                         excludeMesh,
+                                                         excludePrimitive,
+                                                         rec,
+                                                         holeExcludeMesh,
+                                                         holeExcludePrimitive);
+        // The hit past kPathAlphaHoleTraceLimit holes goes to shade untested; a hole there uses a depth and is counted.
+        holeLimit = hit && alphaSkip == kPathAlphaHoleTraceLimit;
+        if (!hit || holeLimit ||
+            !wavefront_path_alpha_hole(uniforms, rec,
+                                       materials, materialResources,
+                                       materialTextureInfos, meshInfos,
+                                       sceneVertices, meshIndices,
+                                       pathStates, queuedRay.pathIndex,
+                                       rngState, rngLoaded, rngAdvanced, blendDecided)) {
             break;
         }
         // Retain the original ray origin: the accepted hit's t remains the
         // full segment distance used by attenuation and texture footprints.
-        const float nextMinT = rec.t + kEpsilon;
-        if (!isfinite(nextMinT) || nextMinT <= intersectionMinT ||
-            nextMinT >= queuedRay.directionMaxT.w) {
+        // The next trace resumes one float past the hole (rule P1), with the hole's
+        // triangle excluded, as the megakernel and the shadow rays do: on hardware
+        // tracing rec.t is the Möller-Trumbore t, the hardware distance can lie a few
+        // floats past it, and the next query must not report the same triangle again.
+        // A planar triangle meets the ray once, so this exclusion cannot hide a surface.
+        // The last vertex's triangle stays excluded too (O58): with the legacy offset
+        // spawn the ray can cross its own triangle past tMin.
+        const float nextMinT = nextafter(max(rec.t, intersectionMinT), INFINITY);
+        if (!isfinite(nextMinT)) {
             hit = false;
             break;
         }
         intersectionMinT = nextMinT;
+        const bool holeIsTriangle = rec.primitiveType == kPrimitiveTypeTriangle;
+        holeExcludeMesh = holeIsTriangle ? rec.meshIndex : kInvalidIndex;
+        holeExcludePrimitive = holeIsTriangle ? rec.primitiveIndex : kInvalidIndex;
     }
-    hitRecords[gid] = pack_wavefront_hit(rec, queuedRay.pathIndex, hit);
+    if (rngAdvanced) {
+        pathStates[queuedRay.pathIndex].rngState = rngState;
+    }
+    // Software tracing: no hardware distance, and the resume past a counted hole is one float past its t (rule P1),
+    // as in the loop above.
+    WavefrontHitRecord packedHit = pack_wavefront_hit(rec, -1.0f, nextafter(max(rec.t, intersectionMinT), INFINITY),
+                                                    hit);
+    if (hit) {
+        packedHit.hit |= (blendDecided ? kWavefrontHitFlagBlendDecided : 0u) | (holeLimit ? kWavefrontHitFlagHoleLimit : 0u);
+    }
+    hitRecords[gid] = packedHit;
 }
 
 #if __METAL_VERSION__ >= 310
@@ -769,6 +868,7 @@ kernel void wavefrontIntersectHardwareKernel(constant PathtraceUniforms* uniform
                                              device QueueCounters* queueCounters [[buffer(14)]],
                                              device const MaterialData* materials [[buffer(18)]],
                                              device const MaterialTextureInfo* materialTextureInfos [[buffer(19)]],
+                                             device PathState* pathStates [[buffer(20)]],
                                              constant MaterialTextureArgumentBuffer& materialResources [[buffer(23)]],
                                              uint gid [[thread_position_in_grid]]) {
     constant PathtraceUniforms& uniforms = uniformsBuffer[0];
@@ -784,15 +884,29 @@ kernel void wavefrontIntersectHardwareKernel(constant PathtraceUniforms* uniform
     WavefrontRay queuedRay = activeRays[gid];
     Ray ray;
     ray.origin = queuedRay.originMinT.xyz;
-    ray.direction = queuedRay.directionMaxT.xyz;
+    ray.direction = queuedRay.directionHoleHardwareT.xyz;
     ray.mediumState = queuedRay.mediumState;
 
     HitRecord rec = make_empty_hit_record();
     bool hit = false;
     float intersectionMinT = queuedRay.originMinT.w;
-    for (uint alphaSkip = 0u; alphaSkip <= 64u; ++alphaSkip) {
+    // The hardware distance of the hole the ray resumes past (negative: none; see below).
+    // A ray queued at a counted hole carries that hole's hardware distance from the shade kernel.
+    float holeHardwareT = queuedRay.directionHoleHardwareT.w;
+    // The origin triangle and the last hole, as in the software kernel (O58).
+    const uint excludeMesh = queuedRay.excludeMeshIndex;
+    const uint excludePrimitive = queuedRay.excludePrimitiveIndex;
+    uint holeExcludeMesh = kInvalidIndex;
+    uint holeExcludePrimitive = kInvalidIndex;
+    wavefront_hole_exclusion(queuedRay, holeExcludeMesh, holeExcludePrimitive);
+    uint rngState = 0u;
+    bool rngLoaded = false;
+    bool rngAdvanced = false;
+    bool blendDecided = false;
+    bool holeLimit = false;
+    for (uint alphaSkip = 0u; alphaSkip <= kPathAlphaHoleTraceLimit; ++alphaSkip) {
         rec = make_empty_hit_record();
-        hit = trace_scene_hardware(uniforms,
+        hit = trace_scene_hardware_from(uniforms,
                                           accel,
                                           meshInfos,
                                           triangleData,
@@ -806,27 +920,61 @@ kernel void wavefrontIntersectHardwareKernel(constant PathtraceUniforms* uniform
                                           stats,
                                           ray,
                                           intersectionMinT,
-                                          queuedRay.directionMaxT.w,
+                                          holeHardwareT,
+                                          kInfinity,
                                           /*anyHitOnly=*/false,
-                                          queuedRay.excludeMeshIndex,
-                                          queuedRay.excludePrimitiveIndex,
-                                          rec);
-        if (!hit || alphaSkip == 64u ||
-            !wavefront_alpha_cutout_continuation(uniforms, rec,
-                                                  materials, materialResources,
-                                                  materialTextureInfos, meshInfos,
-                                                  sceneVertices, meshIndices)) {
+                                          excludeMesh,
+                                          excludePrimitive,
+                                          /*shadowAudit=*/nullptr,
+                                          rec,
+                                          holeExcludeMesh,
+                                          holeExcludePrimitive);
+        // The hit past kPathAlphaHoleTraceLimit holes goes to shade untested; a hole there uses a depth and is counted.
+        holeLimit = hit && alphaSkip == kPathAlphaHoleTraceLimit;
+        if (!hit || holeLimit ||
+            !wavefront_path_alpha_hole(uniforms, rec,
+                                       materials, materialResources,
+                                       materialTextureInfos, meshInfos,
+                                       sceneVertices, meshIndices,
+                                       pathStates, queuedRay.pathIndex,
+                                       rngState, rngLoaded, rngAdvanced, blendDecided)) {
             break;
         }
-        const float nextMinT = rec.t + kEpsilon;
-        if (!isfinite(nextMinT) || nextMinT <= intersectionMinT ||
-            nextMinT >= queuedRay.directionMaxT.w) {
+        // One float past the hole (rule P1), with the hole's triangle excluded besides the origin's (see the software
+        // kernel).
+        // A hole kept from the band leaves tMin as it is (hardware_resume_min_past_hole). A path ray has no maximum
+        // distance (WavefrontRay::directionHoleHardwareT).
+        const float nextMinT = hardware_resume_min_past_hole(rec, intersectionMinT, holeHardwareT);
+        if (!isfinite(nextMinT)) {
             hit = false;
             break;
         }
         intersectionMinT = nextMinT;
+        const bool holeIsTriangle = rec.primitiveType == kPrimitiveTypeTriangle;
+        holeExcludeMesh = holeIsTriangle ? rec.meshIndex : kInvalidIndex;
+        holeExcludePrimitive = holeIsTriangle ? rec.primitiveIndex : kInvalidIndex;
+        // The hole's hardware distance can lie past its t, and a query from one float past t then reports the hole's
+        // triangle again; it can lie before t, and that query then skips a triangle between the two. So the hardware
+        // triangle query starts at the hole's hardware distance itself (see trace_scene_hardware_from), as in the
+        // alpha-aware shadow loop (trace_scene_hardware_alpha_aware_shadow; see
+        // there: where the hardware's minimum distance is exclusive, as measured on one machine, that start is rule P1
+        // on the hardware's distances; where it is inclusive, the hole is reported again and retried as the excluded
+        // triangle).
+        holeHardwareT = holeIsTriangle ? rec.hardwareT : -1.0f;
     }
-    hitRecords[gid] = pack_wavefront_hit(rec, queuedRay.pathIndex, hit);
+    if (rngAdvanced) {
+        pathStates[queuedRay.pathIndex].rngState = rngState;
+    }
+    // A counted hole kept from the band resumes from the same tMin, as in the loop above and on the megakernel
+    // (hardware_resume_min_past_hole); intersectionMinT and holeHardwareT are those of the trace that returned rec.
+    WavefrontHitRecord packedHit = pack_wavefront_hit(rec, (hit && rec.primitiveType == kPrimitiveTypeTriangle)
+                                                                ? rec.hardwareT : -1.0f,
+                                                    hardware_resume_min_past_hole(rec, intersectionMinT, holeHardwareT),
+                                                    hit);
+    if (hit) {
+        packedHit.hit |= (blendDecided ? kWavefrontHitFlagBlendDecided : 0u) | (holeLimit ? kWavefrontHitFlagHoleLimit : 0u);
+    }
+    hitRecords[gid] = packedHit;
 }
 #endif
 
@@ -896,7 +1044,7 @@ kernel void wavefrontRestirDiDirectLightingKernel(
 
     Ray incomingRay;
     incomingRay.origin = queuedRay.originMinT.xyz;
-    incomingRay.direction = queuedRay.directionMaxT.xyz;
+    incomingRay.direction = queuedRay.directionHoleHardwareT.xyz;
     incomingRay.mediumState = queuedRay.mediumState;
     HitRecord rec = unpack_wavefront_hit(packedHit);
     if (!all(isfinite(rec.shadingNormal)) || dot(rec.shadingNormal, rec.shadingNormal) <= 0.0f) {
@@ -909,7 +1057,7 @@ kernel void wavefrontRestirDiDirectLightingKernel(
     if (mediumDepth > 0u) {
         float3 sigma = state.mediumStack[mediumDepth - 1u].xyz;
         if (any(sigma > float3(0.0f))) {
-            lightingThroughput *= exp(-sigma * max(rec.t + wavefront_source_distance_offset(queuedRay), 0.0f));
+            lightingThroughput *= exp(-sigma * max(rec.t - wavefront_hole_segment_start(queuedRay) + wavefront_source_distance_offset(queuedRay), 0.0f));
         }
     }
 
@@ -937,7 +1085,7 @@ kernel void wavefrontRestirDiDirectLightingKernel(
         ray_segment_world_length(incomingRay, rec.t),
         rayCone,
         rngState,
-        false,
+        (packedHit.hit & kWavefrontHitFlagBlendDecided) != 0u,
         materialResources.textures,
         materialResources.samplers,
         materialTextureInfos,
@@ -952,7 +1100,7 @@ kernel void wavefrontRestirDiDirectLightingKernel(
     MaterialData material = materials ? materials[materialIndex] : MaterialData{};
     apply_resolved_surface_material(material, surfaceState);
     state.rngState = rngState;
-    state.reserved1 = kWavefrontExplicitRestirDiSurfaceAccepted;
+    state.reserved1 = wavefront_restir_di_accept_tag(wavefront_bounce_epoch(queueCounters));
     pathStates[pathIndex] = state;
     if (!material_closure_direct_lighting_eligible(material)) {
         return;
@@ -1175,10 +1323,11 @@ kernel void wavefrontRestirDiDirectLightingKernel(
                 float3 contribution = eval.value * winner.emission;
                 contribution *= cosThetaSurface * reservoir.W;
                 if (all(isfinite(contribution))) {
-                    contribution = clamp_firefly_contribution(lightingThroughput,
-                                                              contribution,
-                                                              clampParams,
-                                                              stats);
+                    uint clampEvents = 0u;
+                    contribution = clamp_firefly_contribution_events(lightingThroughput,
+                                                                     contribution,
+                                                                     clampParams,
+                                                                     clampEvents);
                     uint shadowIndex = wavefront_reserve_shadow_slot(uniforms,
                                                                      pathIndex,
                                                                      state,
@@ -1207,7 +1356,8 @@ kernel void wavefrontRestirDiDirectLightingKernel(
                         shadow.pathIndex = pathIndex;
                         shadow.depth = queuedRay.depth;
                         shadow.lightId = winner.primitiveIndex;
-                        shadow.flags = wavefront_shadow_receiver_flags(material, shadowFlags, winnerDirectional);
+                        shadow.flags = wavefront_shadow_receiver_flags(material, shadowFlags, winnerDirectional) |
+                            wavefront_shadow_clamp_flags(clampEvents);
                         shadow.excludeMeshIndex = shadowExcludeMesh;
                         shadow.excludePrimitiveIndex = shadowExcludePrim;
                         shadowRays[shadowIndex] = shadow;
@@ -1288,7 +1438,7 @@ kernel void wavefrontShadeSurfaceProbeKernel(
         rec.shadingNormal = safe_normalize(rec.shadingNormal);
         Ray incomingRay;
         incomingRay.origin = queuedRay.originMinT.xyz;
-        incomingRay.direction = queuedRay.directionMaxT.xyz;
+        incomingRay.direction = queuedRay.directionHoleHardwareT.xyz;
         incomingRay.mediumState = queuedRay.mediumState;
         uint materialIndex = rec.materialIndex;
         if (uniforms.materialCount > 0u) {
@@ -1315,7 +1465,7 @@ kernel void wavefrontShadeSurfaceProbeKernel(
             ray_segment_world_length(incomingRay, rec.t),
             rayCone,
             state.rngState,
-            false,
+            (packedHit.hit & kWavefrontHitFlagBlendDecided) != 0u,
             materialResources.textures,
             materialResources.samplers,
             materialTextureInfos,
@@ -1353,23 +1503,17 @@ kernel void wavefrontShadeResolveSurfaceKernel(
         return;
     }
 
-    WavefrontResolvedSurface invalid{};
-    resolvedSurfaces[gid] = invalid;
-
+    // The shade reads a resolved surface only after its own path, alive and hit exits, and it skips one whose meta.x
+    // is 0. So a skipped path clears only meta (16 bytes) and a resolved path is written once, not cleared first.
+    // The hit test comes first: hitRecords is read in gid order, pathStates is read at a scattered path index.
     const WavefrontRay queuedRay = activeRays[gid];
     const uint pixelCount = max(uniforms.width * uniforms.height, 1u);
-    if (queuedRay.pathIndex >= pixelCount) {
+    const WavefrontHitRecord packedHit = hitRecords[gid];
+    if (queuedRay.pathIndex >= pixelCount || packedHit.hit == 0u || pathStates[queuedRay.pathIndex].alive == 0u) {
+        resolvedSurfaces[gid].meta = uint4(0u);
         return;
     }
     PathState state = pathStates[queuedRay.pathIndex];
-    if (state.alive == 0u) {
-        return;
-    }
-
-    const WavefrontHitRecord packedHit = hitRecords[gid];
-    if (packedHit.hit == 0u) {
-        return;
-    }
 
     HitRecord rec = unpack_wavefront_hit(packedHit);
     if (!all(isfinite(rec.shadingNormal)) || dot(rec.shadingNormal, rec.shadingNormal) <= 0.0f) {
@@ -1378,7 +1522,7 @@ kernel void wavefrontShadeResolveSurfaceKernel(
     rec.shadingNormal = safe_normalize(rec.shadingNormal);
     Ray incomingRay;
     incomingRay.origin = queuedRay.originMinT.xyz;
-    incomingRay.direction = queuedRay.directionMaxT.xyz;
+    incomingRay.direction = queuedRay.directionHoleHardwareT.xyz;
     incomingRay.mediumState = queuedRay.mediumState;
 
     uint materialIndex = rec.materialIndex;
@@ -1394,7 +1538,7 @@ kernel void wavefrontShadeResolveSurfaceKernel(
          uniforms.directLightMode == kDirectLightModeRestirDiRegirHybrid);
     const bool explicitRestirDiSurfaceAccepted =
         explicitRestirDiLightingStage &&
-        state.reserved1 == kWavefrontExplicitRestirDiSurfaceAccepted;
+        state.reserved1 == wavefront_restir_di_accept_tag(wavefront_bounce_epoch(queueCounters));
     RayCone rayCone = wavefront_ray_cone(queuedRay);
     if (!(rayCone.width > 0.0f) && !(rayCone.spread > 0.0f)) {
         rayCone = make_primary_ray_cone(uniforms);
@@ -1413,7 +1557,7 @@ kernel void wavefrontShadeResolveSurfaceKernel(
         ray_segment_world_length(incomingRay, rec.t),
         rayCone,
         rngState,
-        explicitRestirDiSurfaceAccepted,
+        explicitRestirDiSurfaceAccepted || (packedHit.hit & kWavefrontHitFlagBlendDecided) != 0u,
         materialResources.textures,
         materialResources.samplers,
         materialTextureInfos,
@@ -1422,7 +1566,6 @@ kernel void wavefrontShadeResolveSurfaceKernel(
         meshIndices);
 
     resolvedSurfaces[gid] = pack_resolved_surface(surfaceState,
-                                                  queuedRay.pathIndex,
                                                   materialIndex,
                                                   rngState);
 }
@@ -1467,7 +1610,7 @@ kernel void wavefrontShadeMetadataProbeKernel(
         rec.shadingNormal = safe_normalize(rec.shadingNormal);
         Ray incomingRay;
         incomingRay.origin = queuedRay.originMinT.xyz;
-        incomingRay.direction = queuedRay.directionMaxT.xyz;
+        incomingRay.direction = queuedRay.directionHoleHardwareT.xyz;
         incomingRay.mediumState = queuedRay.mediumState;
         uint materialIndex = rec.materialIndex;
         if (uniforms.materialCount > 0u) {
@@ -1528,7 +1671,7 @@ kernel void wavefrontShadeScalarProbeKernel(
         rec.shadingNormal = safe_normalize(rec.shadingNormal);
         Ray incomingRay;
         incomingRay.origin = queuedRay.originMinT.xyz;
-        incomingRay.direction = queuedRay.directionMaxT.xyz;
+        incomingRay.direction = queuedRay.directionHoleHardwareT.xyz;
         incomingRay.mediumState = queuedRay.mediumState;
         uint materialIndex = rec.materialIndex;
         if (uniforms.materialCount > 0u) {
@@ -1590,7 +1733,7 @@ kernel void wavefrontShadeBsdfProbeKernel(
         rec.shadingNormal = safe_normalize(rec.shadingNormal);
         Ray incomingRay;
         incomingRay.origin = queuedRay.originMinT.xyz;
-        incomingRay.direction = queuedRay.directionMaxT.xyz;
+        incomingRay.direction = queuedRay.directionHoleHardwareT.xyz;
         incomingRay.mediumState = queuedRay.mediumState;
         uint materialIndex = rec.materialIndex;
         if (uniforms.materialCount > 0u) {
@@ -1673,7 +1816,7 @@ kernel void wavefrontShadeClosureProbeKernel(
         rec.shadingNormal = safe_normalize(rec.shadingNormal);
         Ray incomingRay;
         incomingRay.origin = queuedRay.originMinT.xyz;
-        incomingRay.direction = queuedRay.directionMaxT.xyz;
+        incomingRay.direction = queuedRay.directionHoleHardwareT.xyz;
         incomingRay.mediumState = queuedRay.mediumState;
         uint materialIndex = rec.materialIndex;
         if (uniforms.materialCount > 0u) {
@@ -1701,7 +1844,7 @@ kernel void wavefrontShadeClosureProbeKernel(
             ray_segment_world_length(incomingRay, rec.t),
             rayCone,
             rngState,
-            false,
+            (packedHit.hit & kWavefrontHitFlagBlendDecided) != 0u,
             materialResources.textures,
             materialResources.samplers,
             materialTextureInfos,
@@ -1803,7 +1946,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
     const WavefrontHitRecord packedHit = hitRecords[gid];
     Ray incomingRay;
     incomingRay.origin = queuedRay.originMinT.xyz;
-    incomingRay.direction = queuedRay.directionMaxT.xyz;
+    incomingRay.direction = queuedRay.directionHoleHardwareT.xyz;
     incomingRay.mediumState = queuedRay.mediumState;
 
     if (packedHit.hit == 0u) {
@@ -1922,7 +2065,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
     rec.shadingNormal = safe_normalize(rec.shadingNormal);
     if (volume_transport_enabled(uniforms)) {
         MediumDescriptor medium = volume_make_global_medium(uniforms);
-        const float segment = max(rec.t, 0.0f);
+        const float segment = max(rec.t - wavefront_hole_segment_start(queuedRay), 0.0f);
         const float3 segmentEmission = volume_emission_integral(medium, segment);
         const float3 segmentTransmittance = volume_transmittance(medium, segment, stats);
         if (PT_DEFAULT_OFF(uniforms.volumeDebug) != 0u) {
@@ -1951,7 +2094,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
             sampledFreeFlight = true;
             freeFlightWeight = flight.weight;
             if (flight.scattered) {
-                const float3 scatterPoint = incomingRay.origin + incomingRay.direction * sampledDistance;
+                const float3 scatterPoint = incomingRay.origin + incomingRay.direction * (wavefront_hole_segment_start(queuedRay) + sampledDistance);
                 const float3 transmittance = volume_transmittance(medium, sampledDistance, stats);
                 if (PT_DEFAULT_OFF(uniforms.volumeDebug) != 0u) {
                     state.firstHitMaterial =
@@ -1990,10 +2133,13 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                                 // MIS against the phase-sampled hit of the same light (volume_nee_mis_weight).
                                 const float misWeight = lightSample.isReferencePoint
                                     ? 1.0f : volume_nee_mis_weight(lightSample.pdf, phase);
-                                const float3 contribution = clamp_firefly_contribution(
+                                // Counted after the shadow test, as surface NEE's clamp is (before, never counted).
+                                uint clampEvents = 0u;
+                                const float3 contribution = clamp_firefly_contribution_events(
                                     state.throughput.xyz,
                                     lightSample.emission * phase * shadowTr * misWeight / max(lightSample.pdf, 1.0e-6f),
-                                    clampParams);
+                                    clampParams,
+                                    clampEvents);
                                 uint shadowIndex = wavefront_reserve_shadow_slot(uniforms,
                                                                                  pathIndex,
                                                                                  state,
@@ -2013,7 +2159,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                                     shadow.pathIndex = pathIndex;
                                     shadow.depth = queuedRay.depth;
                                     shadow.lightId = lightSample.rectIndex;
-                                    shadow.flags = 0u;
+                                    shadow.flags = wavefront_shadow_clamp_flags(clampEvents);
                                     shadow.excludeMeshIndex = kInvalidIndex;
                                     shadow.excludePrimitiveIndex = kInvalidIndex;
                                     shadowRays[shadowIndex] = shadow;
@@ -2043,7 +2189,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                     wavefront_note_queue_enqueue(queueCounters->diffuseRayQueue);
                     WavefrontRay nextRay{};
                     nextRay.originMinT = float4(scatterPoint + phaseDir * kRayOriginEpsilon, kEpsilon);
-                    nextRay.directionMaxT = float4(phaseDir, kInfinity);
+                    nextRay.directionHoleHardwareT = float4(phaseDir, -1.0f);
                     nextRay.mediumState =
                         volume_make_global_medium_state(uniforms,
                                                         state.mediumDepth,
@@ -2084,7 +2230,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
     if (mediumDepth > 0u) {
         float3 sigma = state.mediumStack[mediumDepth - 1u].xyz;
         if (any(sigma > float3(0.0f))) {
-            float segment = max(rec.t + wavefront_source_distance_offset(queuedRay), 0.0f);
+            float segment = max(rec.t - wavefront_hole_segment_start(queuedRay) + wavefront_source_distance_offset(queuedRay), 0.0f);
             state.throughput.xyz *= exp(-sigma * segment);
         }
     }
@@ -2102,15 +2248,14 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
          uniforms.directLightMode == kDirectLightModeRestirDiRegirHybrid);
     bool explicitRestirDiSurfaceAccepted =
         explicitRestirDiLightingStage &&
-        state.reserved1 == kWavefrontExplicitRestirDiSurfaceAccepted;
+        state.reserved1 == wavefront_restir_di_accept_tag(wavefront_bounce_epoch(queueCounters));
     RayCone rayCone = wavefront_ray_cone(queuedRay);
     if (!(rayCone.width > 0.0f) && !(rayCone.spread > 0.0f)) {
         rayCone = make_primary_ray_cone(uniforms);
     }
     WavefrontSurfaceState surfaceState{};
     if (kWavefrontShadeUseResolvedSurface) {
-        device const WavefrontResolvedSurface* resolvedSurfaces =
-            reinterpret_cast<device const WavefrontResolvedSurface*>(materialTextureInfos);
+        device const WavefrontResolvedSurface* resolvedSurfaces = materialResources.resolvedSurfaces;
         if (!resolvedSurfaces) {
             return;
         }
@@ -2119,7 +2264,9 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
             return;
         }
         surfaceState = unpack_resolved_surface(packedSurface);
-        rec = surfaceState.rec;
+        // rec keeps this kernel's own hit until the alpha-discard branch below has run, as on the direct branch: an
+        // opacity discard returns from the resolver before it fills surfaceState.rec, so the packed hit is all zero
+        // there, and the continuation ray would start at the world origin. rec = surfaceState.rec follows the branch.
         materialIndex = packedSurface.meta.z;
         rngState = packedSurface.meta.w;
     } else {
@@ -2138,7 +2285,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
             ray_segment_world_length(incomingRay, rec.t),
             rayCone,
             rngState,
-            explicitRestirDiSurfaceAccepted,
+            explicitRestirDiSurfaceAccepted || (packedHit.hit & kWavefrontHitFlagBlendDecided) != 0u,
             materialResources.textures,
             materialResources.samplers,
             materialTextureInfos,
@@ -2164,17 +2311,47 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
             // pass is such a discard too.
             if (state.sourceNullOrigin.w == 0.0f)
                 state.sourceNullOrigin = float4(incomingRay.origin,1.0f);
-            nextRay.originMinT = float4(offset_ray_origin(rec, incomingRay.direction), kEpsilon);
-            nextRay.directionMaxT = float4(incomingRay.direction, kInfinity);
+            // A PBR hole is visibility, not a vertex (rule P1, as the shadow rays): the path resumes one float past it
+            // on the same ray, with its cone and differential, so the next hit's t and texture footprint count from
+            // the last real vertex, and nothing just past the hole is skipped. The intersect kernel computed that tMin
+            // (packedHit.resumeMinT): a hole kept from the band resumes from its trace's tMin again
+            // (hardware_resume_min_past_hole), as on the megakernel.
+            nextRay.originMinT = float4(incomingRay.origin, packedHit.resumeMinT);
+            // The hole's hardware distance can lie past its t, and a query from one float past t then reports the
+            // hole's triangle again; it can lie before t, and that query then skips a triangle between the two. So
+            // the next hardware triangle query starts at the hole's hardware distance itself (trace_scene_hardware_from),
+            // as the megakernel's hole resume and the alpha-aware shadow loop do (O52). A source null resumes by its
+            // own offset below, and a software hit carries no hardware distance (rec.hardwareT < 0).
+            const float holeHardwareT =
+                (!sourceNull && rec.primitiveType == kPrimitiveTypeTriangle) ? rec.hardwareT : -1.0f;
+            nextRay.directionHoleHardwareT = float4(incomingRay.direction, holeHardwareT);
             nextRay.mediumState =
                 volume_make_global_medium_state(uniforms,
                                                 state.mediumDepth,
                                                 state.volumeScatteringDepth);
             wavefront_store_primary_ray_diff(nextRay, wavefront_primary_ray_diff(queuedRay));
+            // The medium absorbs only past the hole. A source null below keeps its own offset (rayDiffDOdx.w).
+            // The queued ray's medium was taken from its own segment start, an earlier hole's t on this ray (0 for
+            // every other ray). When this hole lies before it, which only a hole kept from the band of a hardware
+            // trace can do, the next segment still starts there, so no stretch is taken twice (O84, as the
+            // megakernel's holeResumeT). Software tracing resumes one float past each hole, so there this is rec.t.
+            const float queuedSegmentStartT = wavefront_hole_segment_start(queuedRay);
+            if (!sourceNull && rec.t < queuedSegmentStartT && stats) {
+                atomic_fetch_add_explicit(&stats->hardwareBandSegmentClampCount, 1u, memory_order_relaxed);
+            }
+            nextRay.rayDiffDOdy.w = sourceNull ? 0.0f : max(rec.t, queuedSegmentStartT);
             wavefront_store_ray_cone(nextRay, wavefront_ray_cone(queuedRay));
             nextRay.pixelIndex = queuedRay.pixelIndex;
             nextRay.pathIndex = pathIndex;
+            // The intersect loop passes the other alpha holes (wavefront_path_alpha_hole). A source null, a PBR hole
+            // of a material with a source null (source opacity or a thin source), and the hole past the trace's
+            // kPathAlphaHoleTraceLimit come here and use a depth. The last is counted: its path loses that bounce
+            // and can end at the depth limit with no light, a bias.
             nextRay.depth = queuedRay.depth + 1u;
+            // A source null is not an alpha hole: the megakernel and Embree do not count it either.
+            if (stats && !sourceNull && (packedHit.hit & kWavefrontHitFlagHoleLimit) != 0u) {
+                atomic_fetch_add_explicit(&stats->alphaHoleLimitCount, 1u, memory_order_relaxed);
+            }
             if (sourceNull) {
                 state.throughput.xyz *= surfaceState.sourceForwardWeight;
                 nextRay.mediumState = queuedRay.mediumState;
@@ -2182,15 +2359,23 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                 nextRay.originMinT = float4(incomingRay.origin,source_forward_min_t(incomingRay,rec.t,source_ray_epsilon(uniforms)));
                 nextRay.rayDiffDOdx.w = -rec.t;
             }
-            nextRay.flags = sourceNull ? queuedRay.flags :
-                (queuedRay.flags & ~kWavefrontRayFlagPavilionSmoothDifferentials);
+            // The ray and its differential are unchanged, so a smooth Pavilion differential stays smooth, as on the
+            // megakernel.
+            nextRay.flags = queuedRay.flags;
             // A camera null has no BSDF/NEE competitor, even after depth advances.
             if (queuedRay.depth == 0u) {
                 const uint cameraFlags = kWavefrontFlagLastScatterDelta | kWavefrontFlagLastDeltaUnpaired;
                 nextRay.flags |= cameraFlags;
                 state.flags |= cameraFlags;
             }
-            compute_exclusion_indices(rec, nextRay.excludeMeshIndex, nextRay.excludePrimitiveIndex);
+            // The ray keeps its origin triangle excluded (O58), and the hole's triangle is excluded besides it. This
+            // follows wavefront_store_primary_ray_diff, which clears the hole lanes.
+            nextRay.excludeMeshIndex = queuedRay.excludeMeshIndex;
+            nextRay.excludePrimitiveIndex = queuedRay.excludePrimitiveIndex;
+            uint holeMesh = kInvalidIndex;
+            uint holePrimitive = kInvalidIndex;
+            compute_exclusion_indices(rec, holeMesh, holePrimitive);
+            wavefront_store_hole_exclusion(nextRay, holeMesh, holePrimitive);
             nextRays[nextIndex] = nextRay;
             state.alive = 1u;
             state.rngState = rngState;
@@ -2393,6 +2578,8 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                                   material.typeEta.x,
                                   0.0f),
                            shadingNormal);
+        // Wavefront does not track base_color_lod; aux.y = 0.0f marks it
+        // unavailable so the audit JSON does not present 0 as a measured LOD.
         record_debug_event(*debugCtxPtr,
                            kDebugEventDirectLightAuditMaterial,
                            queuedRay.depth,
@@ -2716,10 +2903,11 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                     contribution *= weight * cosThetaSurface / max(lightSample.pdf, 1.0e-6f);
                     contribution *= volume_surface_nee_transmittance(uniforms, sqrt(distSq), lightSampleDirectional, stats);
                     if (all(isfinite(contribution))) {
-                        contribution = clamp_firefly_contribution(state.throughput.xyz,
-                                                                  contribution,
-                                                                  clampParams,
-                                                                  stats);
+                        uint clampEvents = 0u;
+                        contribution = clamp_firefly_contribution_events(state.throughput.xyz,
+                                                                         contribution,
+                                                                         clampParams,
+                                                                         clampEvents);
                         uint shadowIndex = wavefront_reserve_shadow_slot(uniforms,
                                                                          pathIndex,
                                                                          state,
@@ -2752,7 +2940,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                             shadow.lightId = lightSample.primitiveIndex;
                             shadow.flags = wavefront_shadow_receiver_flags(material,
                                 lightSampleDirectional ? 0u : kWavefrontShadowFlagEmissivePrimitive,
-                                lightSampleDirectional);
+                                lightSampleDirectional) | wavefront_shadow_clamp_flags(clampEvents);
                             shadow.excludeMeshIndex = shadowExcludeMesh;
                             shadow.excludePrimitiveIndex = shadowExcludePrim;
                             if (source_transport_enabled(uniforms)) {
@@ -3292,10 +3480,11 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                     contribution *= volume_surface_nee_transmittance(uniforms, sqrt(distSq), winnerDirectional, stats);
                     if (all(isfinite(contribution))) {
                         risAuditContribution = contribution;
-                        contribution = clamp_firefly_contribution(state.throughput.xyz,
-                                                                  contribution,
-                                                                  clampParams,
-                                                                  stats);
+                        uint clampEvents = 0u;
+                        contribution = clamp_firefly_contribution_events(state.throughput.xyz,
+                                                                         contribution,
+                                                                         clampParams,
+                                                                         clampEvents);
                         uint shadowIndex = wavefront_reserve_shadow_slot(uniforms,
                                                                          pathIndex,
                                                                          state,
@@ -3330,7 +3519,8 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                             shadow.pathIndex = pathIndex;
                             shadow.depth = queuedRay.depth;
                             shadow.lightId = winner.primitiveIndex;
-                            shadow.flags = wavefront_shadow_receiver_flags(material, shadowFlags, winnerDirectional);
+                            shadow.flags = wavefront_shadow_receiver_flags(material, shadowFlags, winnerDirectional) |
+                                wavefront_shadow_clamp_flags(clampEvents);
                             shadow.excludeMeshIndex = shadowExcludeMesh;
                             shadow.excludePrimitiveIndex = shadowExcludePrim;
                             if (source_transport_enabled(uniforms)) {
@@ -3521,11 +3711,12 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                         rectContribution *= weight / lightSample.pdf;
                     }
                     rectContribution *= volume_surface_nee_transmittance(uniforms, lightSample.distance, false, stats);
-                    const float3 contribution = clamp_firefly_contribution(
+                    uint clampEvents = 0u;
+                    const float3 contribution = clamp_firefly_contribution_events(
                         state.throughput.xyz,
                         rectContribution,
                         clampParams,
-                        stats);
+                        clampEvents);
                     uint shadowIndex = wavefront_reserve_shadow_slot(uniforms,
                                                                      pathIndex,
                                                                      state,
@@ -3548,7 +3739,8 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                         shadow.pathIndex = pathIndex;
                         shadow.depth = queuedRay.depth;
                         shadow.lightId = lightSample.rectIndex;
-                        shadow.flags = wavefront_shadow_receiver_flags(material, kWavefrontShadowFlagRectangleLight);
+                        shadow.flags = wavefront_shadow_receiver_flags(material, kWavefrontShadowFlagRectangleLight) |
+                            wavefront_shadow_clamp_flags(clampEvents);
                         shadow.excludeMeshIndex = shadowExcludeMesh;
                         shadow.excludePrimitiveIndex = shadowExcludePrim;
                         if (source_transport_enabled(uniforms)) {
@@ -3987,6 +4179,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
         if (uniforms.intersectionMode == kIntersectionModeHardwareRT &&
             meshInfos && triangleData && sceneVertices && meshIndices && instanceUserIds) {
             occluded = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                      uniforms.frameIndex,
                                                                       accel,
                                                                       meshInfos,
                                                                       triangleData,
@@ -4011,7 +4204,8 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
         } else
 #endif
         {
-            occluded = trace_scene_software_alpha_aware_shadow<false>(uniforms,
+            occluded = trace_scene_software_alpha_aware_shadow_inline<false>(uniforms,
+                                                                      uniforms.frameIndex,
                                                                       spheres,
                                                                       rectangles,
                                                                       triangleData,
@@ -4026,6 +4220,8 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                                                                       neeRay,
                                                                       spawn_ray_min(material, kEpsilon),
                                                                       kInfinity,
+                                                                      neeExcludeMesh,
+                                                                      neeExcludePrim,
                                                                       materials,
                                                                       materialResources.textures,
                                                                       materialResources.samplers,
@@ -4088,6 +4284,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
         if (uniforms.intersectionMode == kIntersectionModeHardwareRT &&
             meshInfos && triangleData && sceneVertices && meshIndices && instanceUserIds) {
             hitLight = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                      uniforms.frameIndex,
                                                                       accel,
                                                                       meshInfos,
                                                                       triangleData,
@@ -4112,7 +4309,8 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
         } else
 #endif
         {
-            hitLight = trace_scene_software_alpha_aware_shadow<false>(uniforms,
+            hitLight = trace_scene_software_alpha_aware_shadow_inline<false>(uniforms,
+                                                                      uniforms.frameIndex,
                                                                       spheres,
                                                                       rectangles,
                                                                       triangleData,
@@ -4127,6 +4325,8 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
                                                                       neeRay,
                                                                       spawn_ray_min(material, kEpsilon),
                                                                       kInfinity,
+                                                                      neeExcludeMesh,
+                                                                      neeExcludePrim,
                                                                       materials,
                                                                       materialResources.textures,
                                                                       materialResources.samplers,
@@ -4237,7 +4437,7 @@ kernel void wavefrontShadeKernel(constant PathtraceUniforms* uniformsBuffer [[bu
         wavefront_note_queue_enqueue(queueCounters->diffuseRayQueue);
         WavefrontRay nextRay{};
         nextRay.originMinT = float4(nextOrigin, (interface_precision(material) || source_transport_enabled(uniforms)) ? source_ray_epsilon(uniforms) : kEpsilon);
-        nextRay.directionMaxT = float4(nextDirection, kInfinity);
+        nextRay.directionHoleHardwareT = float4(nextDirection, -1.0f);
         nextRay.mediumState =
             volume_make_global_medium_state(uniforms, mediumDepth, state.volumeScatteringDepth);
         PrimaryRayDiff nextDiff = wavefront_primary_ray_diff(queuedRay);
@@ -4300,24 +4500,49 @@ kernel void wavefrontBuildShadowIndicesKernel(constant PathtraceUniforms* unifor
                                               device const PathState* pathStates [[buffer(1)]],
                                               device uint* shadowIndices [[buffer(2)]],
                                               device QueueCounters* queueCounters [[buffer(3)]],
+                                              device const WavefrontRay* activeRays [[buffer(4)]],
                                               uint gid [[thread_position_in_grid]]) {
+    // Runs over this bounce's active ray list (indirect dispatch), not the full grid: only the paths that the
+    // direct lighting and shade stages ran on can hold shadow slots, and the others never read reserved0 here.
     constant PathtraceUniforms& uniforms = uniformsBuffer[0];
-    const uint pixelCount = max(uniforms.width * uniforms.height, 1u);
-    if (gid >= pixelCount || !pathStates || !shadowIndices || !queueCounters) {
+    if (!pathStates || !shadowIndices || !queueCounters || !activeRays) {
         return;
     }
-
-    const uint slotCount = min(pathStates[gid].reserved0, wavefront_shadow_stride(uniforms));
-    const uint shadowCapacity = wavefront_shadow_capacity(uniforms);
-    for (uint slot = 0u; slot < slotCount; ++slot) {
-        const uint outIndex =
-            atomic_fetch_add_explicit(&queueCounters->reserved0, 1u, memory_order_relaxed);
-        if (outIndex < shadowCapacity) {
-            shadowIndices[outIndex] = gid * wavefront_shadow_stride(uniforms) + slot;
-        } else {
-            atomic_store_explicit(&queueCounters->overflowFlag, 1u, memory_order_relaxed);
-            wavefront_note_queue_overflow(queueCounters->shadowRayQueue);
+    const uint pixelCount = max(uniforms.width * uniforms.height, 1u);
+    const uint activeCount = atomic_load_explicit(&queueCounters->activeRayCount, memory_order_relaxed);
+    uint pathIndex = kInvalidIndex;
+    uint slotCount = 0u;
+    if (gid < activeCount) {
+        pathIndex = activeRays[gid].pathIndex;
+        if (pathIndex < pixelCount) {
+            const uint epoch = wavefront_bounce_epoch(queueCounters);
+            slotCount = min(wavefront_shadow_slot_count(pathStates[pathIndex].reserved0, epoch),
+                            wavefront_shadow_stride(uniforms));
         }
+    }
+    // One entry per path that has shadow rays. The indexed shadow kernels process every slot of a path
+    // in one thread, so they never write the same PathState from two threads. One atomic per SIMD group:
+    // the first lane reserves the group's entries, and each lane takes its place by prefix sum.
+    const uint wanted = slotCount > 0u ? 1u : 0u;
+    const uint groupCount = simd_sum(wanted);
+    if (groupCount == 0u) {
+        return;
+    }
+    const uint groupOffset = simd_prefix_exclusive_sum(wanted);
+    uint groupBase = 0u;
+    if (simd_is_first()) {
+        groupBase = atomic_fetch_add_explicit(&queueCounters->reserved0, groupCount, memory_order_relaxed);
+    }
+    groupBase = simd_broadcast_first(groupBase);
+    if (wanted == 0u) {
+        return;
+    }
+    const uint outIndex = groupBase + groupOffset;
+    if (outIndex < min(wavefront_shadow_capacity(uniforms), pixelCount)) {
+        shadowIndices[outIndex] = pathIndex;
+    } else {
+        atomic_store_explicit(&queueCounters->overflowFlag, 1u, memory_order_relaxed);
+        wavefront_note_queue_overflow(queueCounters->shadowRayQueue);
     }
 }
 
@@ -4353,12 +4578,15 @@ kernel void wavefrontShadowKernel(constant PathtraceUniforms* uniformsBuffer [[b
         return;
     }
 
-    PathState state = pathStates[gid];
+    // Read the slot count before the full PathState: most pixels have no shadow slot on a bounce, and loading the
+    // whole state for them first cost about 30% of the wavefront frame on small scenes.
     const uint slotCount =
-        min(state.reserved0, wavefront_shadow_stride(uniforms));
+        min(wavefront_shadow_slot_count(pathStates[gid].reserved0, wavefront_bounce_epoch(queueCounters)),
+            wavefront_shadow_stride(uniforms));
     if (slotCount == 0u) {
         return;
     }
+    PathState state = pathStates[gid];
 
     for (uint slot = 0u; slot < slotCount; ++slot) {
         ShadowRay queued = shadowRays[gid * wavefront_shadow_stride(uniforms) + slot];
@@ -4370,6 +4598,10 @@ kernel void wavefrontShadowKernel(constant PathtraceUniforms* uniformsBuffer [[b
         shadowRay.origin = queued.originTMax.xyz;
         shadowRay.direction = queued.direction.xyz;
         HitRecord shadowRec = make_empty_hit_record();
+        // The probe writes the ray's stats once (a ray, a shadow ray and its traversal) and reports its early exit
+        // here instead of counting it: the early exit is counted below only when no retrace replaces the probe's
+        // answer. A retrace writes no ray stats of its own (O71).
+        bool probeEarlyExit = false;
         bool occluded = trace_scene_software(uniforms,
                                              spheres,
                                              rectangles,
@@ -4387,20 +4619,36 @@ kernel void wavefrontShadowKernel(constant PathtraceUniforms* uniformsBuffer [[b
                                              queued.originTMax.w,
                                              /*anyHitOnly=*/true,
                                              /*includeTriangles=*/true,
-                                             shadowRec);
-        const bool referenceMaskShadow = wavefront_reference_punctual_shadow(uniforms, queued, rectangles) &&
-            pavilion_mask_shadow_hit(uniforms, shadowRec, materials);
+                                             /*shadowAudit=*/nullptr,
+                                             shadowRec,
+                                             &probeEarlyExit);
+        // Any-hit can return the receiver before a real blocker. Retrace from the
+        // original minimum so the closest-hit loop can exclude it in order (P1).
+        const bool hitOrigin = occluded &&
+            software_shadow_hit_origin(shadowRec, queued.excludeMeshIndex, queued.excludePrimitiveIndex);
+        // The receiver and the light decide the Pavilion reference shadow rule, as in the megakernel, not the
+        // probe's hit: a retrace that runs for any reason applies it to every blocker it meets.
+        const bool referenceMaskShadow = wavefront_reference_punctual_shadow(uniforms, queued, rectangles);
         bool closestShadowHit = false;
-        if (source_transport_enabled(uniforms) || scene_has_source_opacity(uniforms, materials) || (occluded && (referenceMaskShadow ||
-            wavefront_shadow_hit_alpha_tested(uniforms, shadowRec, materials)))) {
-            occluded = trace_scene_software_alpha_aware_shadow<true>(
-                uniforms, spheres, rectangles, triangleData,
+        bool probeAnswerReplaced = false;
+        if (source_transport_enabled(uniforms) || scene_has_source_opacity(uniforms, materials) || hitOrigin ||
+            (occluded && wavefront_shadow_hit_alpha_tested(uniforms, shadowRec, materials))) {
+            if (hitOrigin && stats) {
+                atomic_fetch_add_explicit(&stats->wavefrontShadowOriginRetraceCount, 1u, memory_order_relaxed);
+            }
+            // The first step gets one more origin attempt, as the megakernel's software loop gives (O71).
+            occluded = trace_scene_software_alpha_aware_shadow_inline<true>(
+                uniforms, uniforms.frameIndex, spheres, rectangles, triangleData,
                 tlasNodes, tlasPrimIndices, instanceInfos, blasNodes, blasPrimIndices,
                 nodes, primitiveIndices, stats, shadowRay, wavefront_shadow_software_t_min(queued), queued.originTMax.w,
+                queued.excludeMeshIndex,
+                queued.excludePrimitiveIndex,
                 materials, materialResources.textures, materialResources.samplers,
                 materialTextureInfos, meshInfos, sceneVertices, meshIndices, shadowRec, referenceMaskShadow, queued.depth, queued.sourceSigma.xyz,
-                dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction));
+                dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction),
+                /*firstStepExtraOriginAttempts=*/1u, /*tracesWriteStats=*/false);
             closestShadowHit = true;
+            probeAnswerReplaced = true;
         }
         // The any-hit trace can return the sampled light although a blocker lies in front of it. Trace the
         // closest hit, as the megakernel's shadow rays do, before the light-hit rule below.
@@ -4409,13 +4657,20 @@ kernel void wavefrontShadowKernel(constant PathtraceUniforms* uniformsBuffer [[b
             occluded &&
             shadowRec.primitiveType == kPrimitiveTypeTriangle &&
             shadowRec.primitiveIndex == queued.lightId) {
-            occluded = trace_scene_software_alpha_aware_shadow<true>(
-                uniforms, spheres, rectangles, triangleData,
+            probeAnswerReplaced = true;
+            occluded = trace_scene_software_alpha_aware_shadow_inline<true>(
+                uniforms, uniforms.frameIndex, spheres, rectangles, triangleData,
                 tlasNodes, tlasPrimIndices, instanceInfos, blasNodes, blasPrimIndices,
                 nodes, primitiveIndices, stats, shadowRay, wavefront_shadow_software_t_min(queued), queued.originTMax.w,
+                queued.excludeMeshIndex,
+                queued.excludePrimitiveIndex,
                 materials, materialResources.textures, materialResources.samplers,
                 materialTextureInfos, meshInfos, sceneVertices, meshIndices, shadowRec, referenceMaskShadow, queued.depth, queued.sourceSigma.xyz,
-                dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction));
+                dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction),
+                /*firstStepExtraOriginAttempts=*/1u, /*tracesWriteStats=*/false);
+        }
+        if (probeEarlyExit && !probeAnswerReplaced && stats) {
+            atomic_fetch_add_explicit(&stats->shadowRayEarlyExitCount, 1u, memory_order_relaxed);
         }
         if ((queued.flags & kWavefrontShadowFlagEmissivePrimitive) != 0u &&
             occluded &&
@@ -4430,44 +4685,9 @@ kernel void wavefrontShadowKernel(constant PathtraceUniforms* uniformsBuffer [[b
             occluded = false;
         }
         if ((queued.flags & kWavefrontShadowFlagEnvironment) != 0u) {
-            bool connected = !occluded;
-            float3 envDirection = shadowRay.direction;
-            float3 chainWeight = float3(1.0f);
-            bool usedDeltaChain = false;
-            FireflyClampParams clampParams = make_firefly_params(uniforms);
-            if (!connected &&
-                (PT_DEFAULT_OFF(uniforms.enableMnee) != 0u) &&
-                (uniforms.enableMneeSecondary != 0u)) {
-                connected = trace_environment_delta_chain_software(uniforms,
-                                                                   spheres,
-                                                                   rectangles,
-                                                                   triangleData,
-                                                                   tlasNodes,
-                                                                   tlasPrimIndices,
-                                                                   instanceInfos,
-                                                                   blasNodes,
-                                                                   blasPrimIndices,
-                                                                   nodes,
-                                                                   primitiveIndices,
-                                                                   materials,
-                                                                   stats,
-                                                                   state.rngState,
-                                                                   clampParams,
-                                                                   (uniforms.debugSpecularOnly != 0u),
-                                                                   shadowRay,
-                                                                   envDirection,
-                                                                   chainWeight,
-                                                                   usedDeltaChain);
-            }
-            if (connected) {
-                float3 envRadiance = usedDeltaChain
-                    ? environment_color(environmentTexture,
-                                        envDirection,
-                                        uniforms.environmentRotation,
-                                        uniforms.environmentIntensity,
-                                        uniforms)
-                    : queued.environmentRadiance.xyz;
-                float3 contribution = source_shadow_weight(queued.contribution.xyz, shadowRec) * envRadiance * chainWeight;
+            if (!occluded) {
+                FireflyClampParams clampParams = make_firefly_params(uniforms);
+                float3 contribution = source_shadow_weight(queued.contribution.xyz, shadowRec) * queued.environmentRadiance.xyz;
                 wavefront_add_shadow_radiance(
                     state,
                     materialResources.radianceCacheTrainRecords,
@@ -4480,6 +4700,7 @@ kernel void wavefrontShadowKernel(constant PathtraceUniforms* uniformsBuffer [[b
                                                stats));
             }
         } else if (!occluded) {
+            wavefront_count_shadow_clamp_events(queued, stats);
             wavefront_add_shadow_radiance(state, materialResources.radianceCacheTrainRecords, uniforms, gid, queued.depth, source_shadow_weight(queued.contribution.xyz, shadowRec));
         }
     }
@@ -4514,143 +4735,144 @@ kernel void wavefrontShadowIndexedKernel(constant PathtraceUniforms* uniformsBuf
     if (gid == 0u) {
         wavefront_store_queue_stats(queueCounters, stats);
     }
-    const uint activeCount =
-        queueCounters ? atomic_load_explicit(&queueCounters->shadowRayQueue.activeCount, memory_order_relaxed) : 0u;
-    if (gid >= activeCount || !shadowIndices) {
+    // One entry per path (wavefrontBuildShadowIndicesKernel): a thread owns every shadow slot of its
+    // path, so the PathState read-modify-write below cannot race.
+    const uint pathCount =
+        queueCounters ? atomic_load_explicit(&queueCounters->reserved0, memory_order_relaxed) : 0u;
+    if (gid >= pathCount || !shadowIndices) {
         return;
     }
-
-    const uint shadowSlot = shadowIndices[gid];
-    if (shadowSlot >= wavefront_shadow_capacity(uniforms)) {
-        return;
-    }
-    ShadowRay queued = shadowRays[shadowSlot];
     const uint pixelCount = max(uniforms.width * uniforms.height, 1u);
-    if (queued.pathIndex >= pixelCount) {
+    const uint pathIndex = shadowIndices[gid];
+    if (pathIndex >= pixelCount) {
         return;
     }
-    PathState state = pathStates[queued.pathIndex];
-    if (stats) {
-        atomic_fetch_add_explicit(&stats->wavefrontShadowProcessedCount, 1u, memory_order_relaxed);
+
+    PathState state = pathStates[pathIndex];
+    const uint slotCount =
+        min(wavefront_shadow_slot_count(state.reserved0, wavefront_bounce_epoch(queueCounters)),
+            wavefront_shadow_stride(uniforms));
+    if (slotCount == 0u) {
+        return;
     }
 
-    Ray shadowRay;
-    shadowRay.origin = queued.originTMax.xyz;
-    shadowRay.direction = queued.direction.xyz;
-    HitRecord shadowRec = make_empty_hit_record();
-    bool occluded = trace_scene_software(uniforms,
-                                         spheres,
-                                         rectangles,
-                                         triangleData,
-                                         tlasNodes,
-                                         tlasPrimIndices,
-                                         instanceInfos,
-                                         blasNodes,
-                                         blasPrimIndices,
-                                         nodes,
-                                         primitiveIndices,
-                                         stats,
-                                         shadowRay,
-                                         wavefront_shadow_software_t_min(queued),
-                                         queued.originTMax.w,
-                                         /*anyHitOnly=*/true,
-                                         /*includeTriangles=*/true,
-                                         shadowRec);
-    const bool referenceMaskShadow = wavefront_reference_punctual_shadow(uniforms, queued, rectangles) &&
-        pavilion_mask_shadow_hit(uniforms, shadowRec, materials);
-    bool closestShadowHit = false;
-    if (source_transport_enabled(uniforms) || scene_has_source_opacity(uniforms, materials) || (occluded && (referenceMaskShadow ||
-        wavefront_shadow_hit_alpha_tested(uniforms, shadowRec, materials)))) {
-        occluded = trace_scene_software_alpha_aware_shadow<true>(
-            uniforms, spheres, rectangles, triangleData,
-            tlasNodes, tlasPrimIndices, instanceInfos, blasNodes, blasPrimIndices,
-            nodes, primitiveIndices, stats, shadowRay, wavefront_shadow_software_t_min(queued), queued.originTMax.w,
-            materials, materialResources.textures, materialResources.samplers,
-            materialTextureInfos, meshInfos, sceneVertices, meshIndices, shadowRec, referenceMaskShadow, queued.depth, queued.sourceSigma.xyz,
-            dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction));
-        closestShadowHit = true;
-    }
-    // The any-hit trace can return the sampled light although a blocker lies in front of it. Trace the
-    // closest hit, as the megakernel's shadow rays do, before the light-hit rule below.
-    if (!closestShadowHit &&
-        (queued.flags & kWavefrontShadowFlagEmissivePrimitive) != 0u &&
-        occluded &&
-        shadowRec.primitiveType == kPrimitiveTypeTriangle &&
-        shadowRec.primitiveIndex == queued.lightId) {
-        occluded = trace_scene_software_alpha_aware_shadow<true>(
-            uniforms, spheres, rectangles, triangleData,
-            tlasNodes, tlasPrimIndices, instanceInfos, blasNodes, blasPrimIndices,
-            nodes, primitiveIndices, stats, shadowRay, wavefront_shadow_software_t_min(queued), queued.originTMax.w,
-            materials, materialResources.textures, materialResources.samplers,
-            materialTextureInfos, meshInfos, sceneVertices, meshIndices, shadowRec, referenceMaskShadow, queued.depth, queued.sourceSigma.xyz,
-            dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction));
-    }
-    if ((queued.flags & kWavefrontShadowFlagEmissivePrimitive) != 0u &&
-        occluded &&
-        shadowRec.primitiveType == kPrimitiveTypeTriangle &&
-        shadowRec.primitiveIndex == queued.lightId) {
-        occluded = false;
-    }
-    if ((queued.flags & kWavefrontShadowFlagRectangleLight) != 0u &&
-        occluded &&
-        shadowRec.primitiveType == kPrimitiveTypeRectangle &&
-        shadowRec.primitiveIndex == queued.lightId) {
-        occluded = false;
-    }
-    if ((queued.flags & kWavefrontShadowFlagEnvironment) != 0u) {
-        bool connected = !occluded;
-        float3 envDirection = shadowRay.direction;
-        float3 chainWeight = float3(1.0f);
-        bool usedDeltaChain = false;
-        FireflyClampParams clampParams = make_firefly_params(uniforms);
-        if (!connected &&
-            (PT_DEFAULT_OFF(uniforms.enableMnee) != 0u) &&
-            (uniforms.enableMneeSecondary != 0u)) {
-            connected = trace_environment_delta_chain_software(uniforms,
-                                                               spheres,
-                                                               rectangles,
-                                                               triangleData,
-                                                               tlasNodes,
-                                                               tlasPrimIndices,
-                                                               instanceInfos,
-                                                               blasNodes,
-                                                               blasPrimIndices,
-                                                               nodes,
-                                                               primitiveIndices,
-                                                               materials,
-                                                               stats,
-                                                               state.rngState,
-                                                               clampParams,
-                                                               (uniforms.debugSpecularOnly != 0u),
-                                                               shadowRay,
-                                                               envDirection,
-                                                               chainWeight,
-                                                               usedDeltaChain);
+    for (uint slot = 0u; slot < slotCount; ++slot) {
+        ShadowRay queued = shadowRays[pathIndex * wavefront_shadow_stride(uniforms) + slot];
+        if (stats) {
+            atomic_fetch_add_explicit(&stats->wavefrontShadowProcessedCount, 1u, memory_order_relaxed);
         }
-        if (connected) {
-            float3 envRadiance = usedDeltaChain
-                ? environment_color(environmentTexture,
-                                    envDirection,
-                                    uniforms.environmentRotation,
-                                    uniforms.environmentIntensity,
-                                    uniforms)
-                : queued.environmentRadiance.xyz;
-            float3 contribution = source_shadow_weight(queued.contribution.xyz, shadowRec) * envRadiance * chainWeight;
-            wavefront_add_shadow_radiance(
-                state,
-                materialResources.radianceCacheTrainRecords,
-                uniforms,
-                queued.pathIndex,
-                queued.depth,
-                clamp_firefly_contribution(queued.throughput.xyz,
-                                           contribution,
-                                           clampParams,
-                                           stats));
+
+        Ray shadowRay;
+        shadowRay.origin = queued.originTMax.xyz;
+        shadowRay.direction = queued.direction.xyz;
+        HitRecord shadowRec = make_empty_hit_record();
+        // The probe writes the ray's stats once (a ray, a shadow ray and its traversal) and reports its early exit
+        // here instead of counting it: the early exit is counted below only when no retrace replaces the probe's
+        // answer. A retrace writes no ray stats of its own (O71).
+        bool probeEarlyExit = false;
+        bool occluded = trace_scene_software(uniforms,
+                                             spheres,
+                                             rectangles,
+                                             triangleData,
+                                             tlasNodes,
+                                             tlasPrimIndices,
+                                             instanceInfos,
+                                             blasNodes,
+                                             blasPrimIndices,
+                                             nodes,
+                                             primitiveIndices,
+                                             stats,
+                                             shadowRay,
+                                             wavefront_shadow_software_t_min(queued),
+                                             queued.originTMax.w,
+                                             /*anyHitOnly=*/true,
+                                             /*includeTriangles=*/true,
+                                             /*shadowAudit=*/nullptr,
+                                             shadowRec,
+                                             &probeEarlyExit);
+        // Any-hit can return the receiver before a real blocker. Retrace from the
+        // original minimum so the closest-hit loop can exclude it in order (P1).
+        const bool hitOrigin = occluded &&
+            software_shadow_hit_origin(shadowRec, queued.excludeMeshIndex, queued.excludePrimitiveIndex);
+        // The receiver and the light decide the Pavilion reference shadow rule, as in the megakernel, not the
+        // probe's hit: a retrace that runs for any reason applies it to every blocker it meets.
+        const bool referenceMaskShadow = wavefront_reference_punctual_shadow(uniforms, queued, rectangles);
+        bool closestShadowHit = false;
+        bool probeAnswerReplaced = false;
+        if (source_transport_enabled(uniforms) || scene_has_source_opacity(uniforms, materials) || hitOrigin ||
+            (occluded && wavefront_shadow_hit_alpha_tested(uniforms, shadowRec, materials))) {
+            if (hitOrigin && stats) {
+                atomic_fetch_add_explicit(&stats->wavefrontShadowOriginRetraceCount, 1u, memory_order_relaxed);
+            }
+            // The first step gets one more origin attempt, as the megakernel's software loop gives (O71).
+            occluded = trace_scene_software_alpha_aware_shadow_inline<true>(
+                uniforms, uniforms.frameIndex, spheres, rectangles, triangleData,
+                tlasNodes, tlasPrimIndices, instanceInfos, blasNodes, blasPrimIndices,
+                nodes, primitiveIndices, stats, shadowRay, wavefront_shadow_software_t_min(queued), queued.originTMax.w,
+                queued.excludeMeshIndex,
+                queued.excludePrimitiveIndex,
+                materials, materialResources.textures, materialResources.samplers,
+                materialTextureInfos, meshInfos, sceneVertices, meshIndices, shadowRec, referenceMaskShadow, queued.depth, queued.sourceSigma.xyz,
+                dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction),
+                /*firstStepExtraOriginAttempts=*/1u, /*tracesWriteStats=*/false);
+            closestShadowHit = true;
+            probeAnswerReplaced = true;
         }
-    } else if (!occluded) {
-        wavefront_add_shadow_radiance(state, materialResources.radianceCacheTrainRecords, uniforms, queued.pathIndex, queued.depth, source_shadow_weight(queued.contribution.xyz, shadowRec));
+        // The any-hit trace can return the sampled light although a blocker lies in front of it. Trace the
+        // closest hit, as the megakernel's shadow rays do, before the light-hit rule below.
+        if (!closestShadowHit &&
+            (queued.flags & kWavefrontShadowFlagEmissivePrimitive) != 0u &&
+            occluded &&
+            shadowRec.primitiveType == kPrimitiveTypeTriangle &&
+            shadowRec.primitiveIndex == queued.lightId) {
+            probeAnswerReplaced = true;
+            occluded = trace_scene_software_alpha_aware_shadow_inline<true>(
+                uniforms, uniforms.frameIndex, spheres, rectangles, triangleData,
+                tlasNodes, tlasPrimIndices, instanceInfos, blasNodes, blasPrimIndices,
+                nodes, primitiveIndices, stats, shadowRay, wavefront_shadow_software_t_min(queued), queued.originTMax.w,
+                queued.excludeMeshIndex,
+                queued.excludePrimitiveIndex,
+                materials, materialResources.textures, materialResources.samplers,
+                materialTextureInfos, meshInfos, sceneVertices, meshIndices, shadowRec, referenceMaskShadow, queued.depth, queued.sourceSigma.xyz,
+                dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction),
+                /*firstStepExtraOriginAttempts=*/1u, /*tracesWriteStats=*/false);
+        }
+        if (probeEarlyExit && !probeAnswerReplaced && stats) {
+            atomic_fetch_add_explicit(&stats->shadowRayEarlyExitCount, 1u, memory_order_relaxed);
+        }
+        if ((queued.flags & kWavefrontShadowFlagEmissivePrimitive) != 0u &&
+            occluded &&
+            shadowRec.primitiveType == kPrimitiveTypeTriangle &&
+            shadowRec.primitiveIndex == queued.lightId) {
+            occluded = false;
+        }
+        if ((queued.flags & kWavefrontShadowFlagRectangleLight) != 0u &&
+            occluded &&
+            shadowRec.primitiveType == kPrimitiveTypeRectangle &&
+            shadowRec.primitiveIndex == queued.lightId) {
+            occluded = false;
+        }
+        if ((queued.flags & kWavefrontShadowFlagEnvironment) != 0u) {
+            if (!occluded) {
+                FireflyClampParams clampParams = make_firefly_params(uniforms);
+                float3 contribution = source_shadow_weight(queued.contribution.xyz, shadowRec) * queued.environmentRadiance.xyz;
+                wavefront_add_shadow_radiance(
+                    state,
+                    materialResources.radianceCacheTrainRecords,
+                    uniforms,
+                    pathIndex,
+                    queued.depth,
+                    clamp_firefly_contribution(queued.throughput.xyz,
+                                               contribution,
+                                               clampParams,
+                                               stats));
+            }
+        } else if (!occluded) {
+            wavefront_count_shadow_clamp_events(queued, stats);
+            wavefront_add_shadow_radiance(state, materialResources.radianceCacheTrainRecords, uniforms, pathIndex, queued.depth, source_shadow_weight(queued.contribution.xyz, shadowRec));
+        }
     }
-    pathStates[queued.pathIndex] = state;
+    pathStates[pathIndex] = state;
 }
 
 #if __METAL_VERSION__ >= 310
@@ -4688,12 +4910,15 @@ kernel void wavefrontShadowHardwareKernel(constant PathtraceUniforms* uniformsBu
         return;
     }
 
-    PathState state = pathStates[gid];
+    // Read the slot count before the full PathState: most pixels have no shadow slot on a bounce, and loading the
+    // whole state for them first cost about 30% of the wavefront frame on small scenes.
     const uint slotCount =
-        min(state.reserved0, wavefront_shadow_stride(uniforms));
+        min(wavefront_shadow_slot_count(pathStates[gid].reserved0, wavefront_bounce_epoch(queueCounters)),
+            wavefront_shadow_stride(uniforms));
     if (slotCount == 0u) {
         return;
     }
+    PathState state = pathStates[gid];
 
     for (uint slot = 0u; slot < slotCount; ++slot) {
         ShadowRay queued = shadowRays[gid * wavefront_shadow_stride(uniforms) + slot];
@@ -4724,13 +4949,14 @@ kernel void wavefrontShadowHardwareKernel(constant PathtraceUniforms* uniformsBu
                                              queued.excludeMeshIndex,
                                              queued.excludePrimitiveIndex,
                                              shadowRec);
-        const bool referenceMaskShadow = wavefront_reference_punctual_shadow(uniforms, queued, rectangles) &&
-            pavilion_mask_shadow_hit(uniforms, shadowRec, materials);
+        // The receiver and the light decide the Pavilion reference shadow rule, as in the megakernel, not the
+        // occlusion trace's hit: a retrace that runs for any reason applies it to every blocker it meets.
+        const bool referenceMaskShadow = wavefront_reference_punctual_shadow(uniforms, queued, rectangles);
         bool closestShadowHit = false;
-        if (source_transport_enabled(uniforms) || scene_has_source_opacity(uniforms, materials) || (occluded && (referenceMaskShadow ||
-            wavefront_shadow_hit_alpha_tested(uniforms, shadowRec, materials)))) {
+        if (source_transport_enabled(uniforms) || scene_has_source_opacity(uniforms, materials) ||
+            (occluded && wavefront_shadow_hit_alpha_tested(uniforms, shadowRec, materials))) {
             occluded = trace_scene_hardware_alpha_aware_shadow<true>(
-                uniforms, accel, meshInfos, triangleData, sceneVertices, meshIndices,
+                uniforms, uniforms.frameIndex, accel, meshInfos, triangleData, sceneVertices, meshIndices,
                 instanceUserIds, spheres, rectangles, nodes, primitiveIndices, stats,
                 shadowRay, wavefront_shadow_t_min(queued), queued.originTMax.w,
                 queued.excludeMeshIndex, queued.excludePrimitiveIndex,
@@ -4748,7 +4974,7 @@ kernel void wavefrontShadowHardwareKernel(constant PathtraceUniforms* uniformsBu
             shadowRec.primitiveType == kPrimitiveTypeTriangle &&
             shadowRec.primitiveIndex == queued.lightId) {
             occluded = trace_scene_hardware_alpha_aware_shadow<true>(
-                uniforms, accel, meshInfos, triangleData, sceneVertices, meshIndices,
+                uniforms, uniforms.frameIndex, accel, meshInfos, triangleData, sceneVertices, meshIndices,
                 instanceUserIds, spheres, rectangles, nodes, primitiveIndices, stats,
                 shadowRay, wavefront_shadow_t_min(queued), queued.originTMax.w,
                 queued.excludeMeshIndex, queued.excludePrimitiveIndex,
@@ -4769,44 +4995,9 @@ kernel void wavefrontShadowHardwareKernel(constant PathtraceUniforms* uniformsBu
             occluded = false;
         }
         if ((queued.flags & kWavefrontShadowFlagEnvironment) != 0u) {
-            bool connected = !occluded;
-            float3 envDirection = shadowRay.direction;
-            float3 chainWeight = float3(1.0f);
-            bool usedDeltaChain = false;
-            FireflyClampParams clampParams = make_firefly_params(uniforms);
-            if (!connected &&
-                (PT_DEFAULT_OFF(uniforms.enableMnee) != 0u) &&
-                (uniforms.enableMneeSecondary != 0u)) {
-                connected = trace_environment_delta_chain_hardware(uniforms,
-                                                                   accel,
-                                                                   meshInfos,
-                                                                   triangleData,
-                                                                   sceneVertices,
-                                                                   meshIndices,
-                                                                   instanceUserIds,
-                                                                   spheres,
-                                                                   rectangles,
-                                                                   nodes,
-                                                                   primitiveIndices,
-                                                                   materials,
-                                                                   stats,
-                                                                   state.rngState,
-                                                                   clampParams,
-                                                                   (uniforms.debugSpecularOnly != 0u),
-                                                                   shadowRay,
-                                                                   envDirection,
-                                                                   chainWeight,
-                                                                   usedDeltaChain);
-            }
-            if (connected) {
-                float3 envRadiance = usedDeltaChain
-                    ? environment_color(environmentTexture,
-                                        envDirection,
-                                        uniforms.environmentRotation,
-                                        uniforms.environmentIntensity,
-                                        uniforms)
-                    : queued.environmentRadiance.xyz;
-                float3 contribution = source_shadow_weight(queued.contribution.xyz, shadowRec) * envRadiance * chainWeight;
+            if (!occluded) {
+                FireflyClampParams clampParams = make_firefly_params(uniforms);
+                float3 contribution = source_shadow_weight(queued.contribution.xyz, shadowRec) * queued.environmentRadiance.xyz;
                 wavefront_add_shadow_radiance(
                     state,
                     materialResources.radianceCacheTrainRecords,
@@ -4819,6 +5010,7 @@ kernel void wavefrontShadowHardwareKernel(constant PathtraceUniforms* uniformsBu
                                                stats));
             }
         } else if (!occluded) {
+            wavefront_count_shadow_clamp_events(queued, stats);
             wavefront_add_shadow_radiance(state, materialResources.radianceCacheTrainRecords, uniforms, gid, queued.depth, source_shadow_weight(queued.contribution.xyz, shadowRec));
         }
     }
@@ -4861,165 +5053,130 @@ kernel void wavefrontShadowIndexedHardwareKernel(constant PathtraceUniforms* uni
     if (gid == 0u) {
         wavefront_store_queue_stats(queueCounters, stats);
     }
-    const uint activeCount =
-        queueCounters ? atomic_load_explicit(&queueCounters->shadowRayQueue.activeCount, memory_order_relaxed) : 0u;
-    if (gid >= activeCount || !shadowIndices) {
+    // One entry per path (wavefrontBuildShadowIndicesKernel): a thread owns every shadow slot of its
+    // path, so the PathState read-modify-write below cannot race.
+    const uint pathCount =
+        queueCounters ? atomic_load_explicit(&queueCounters->reserved0, memory_order_relaxed) : 0u;
+    if (gid >= pathCount || !shadowIndices) {
         return;
     }
-
-    const uint shadowSlot = shadowIndices[gid];
-    if (shadowSlot >= wavefront_shadow_capacity(uniforms)) {
-        return;
-    }
-    ShadowRay queued = shadowRays[shadowSlot];
     const uint pixelCount = max(uniforms.width * uniforms.height, 1u);
-    if (queued.pathIndex >= pixelCount) {
+    const uint pathIndex = shadowIndices[gid];
+    if (pathIndex >= pixelCount) {
         return;
     }
-    PathState state = pathStates[queued.pathIndex];
-    if (stats) {
-        atomic_fetch_add_explicit(&stats->wavefrontShadowProcessedCount, 1u, memory_order_relaxed);
+
+    PathState state = pathStates[pathIndex];
+    const uint slotCount =
+        min(wavefront_shadow_slot_count(state.reserved0, wavefront_bounce_epoch(queueCounters)),
+            wavefront_shadow_stride(uniforms));
+    if (slotCount == 0u) {
+        return;
     }
 
-    Ray shadowRay;
-    shadowRay.origin = queued.originTMax.xyz;
-    shadowRay.direction = queued.direction.xyz;
-    HitRecord shadowRec = make_empty_hit_record();
-    bool occluded = trace_scene_hardware(uniforms,
-                                         accel,
-                                         meshInfos,
-                                         triangleData,
-                                         sceneVertices,
-                                         meshIndices,
-                                         instanceUserIds,
-                                         spheres,
-                                         rectangles,
-                                         nodes,
-                                         primitiveIndices,
-                                         stats,
-                                         shadowRay,
-                                         wavefront_shadow_t_min(queued),
-                                         queued.originTMax.w,
-                                         /*anyHitOnly=*/true,
-                                         queued.excludeMeshIndex,
-                                         queued.excludePrimitiveIndex,
-                                         shadowRec);
-    const bool referenceMaskShadow = wavefront_reference_punctual_shadow(uniforms, queued, rectangles) &&
-        pavilion_mask_shadow_hit(uniforms, shadowRec, materials);
-    bool closestShadowHit = false;
-    if (source_transport_enabled(uniforms) || scene_has_source_opacity(uniforms, materials) || (occluded && (referenceMaskShadow ||
-        wavefront_shadow_hit_alpha_tested(uniforms, shadowRec, materials)))) {
-        occluded = trace_scene_hardware_alpha_aware_shadow<true>(
-            uniforms, accel, meshInfos, triangleData, sceneVertices, meshIndices,
-            instanceUserIds, spheres, rectangles, nodes, primitiveIndices, stats,
-            shadowRay, wavefront_shadow_t_min(queued), queued.originTMax.w,
-            queued.excludeMeshIndex, queued.excludePrimitiveIndex,
-            materials, materialResources.textures, materialResources.samplers,
-            materialTextureInfos, shadowRec, referenceMaskShadow, queued.depth, queued.sourceSigma.xyz,
-            dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction));
-        closestShadowHit = true;
-    }
-    // The occlusion trace returns the closest triangle and tests spheres and rectangles only when it hits no
-    // triangle, so it can return the sampled light although an analytic blocker lies in front of it. Trace the
-    // closest hit over every primitive, as the megakernel's shadow rays do, before the light-hit rule below.
-    if (!closestShadowHit &&
-        (queued.flags & kWavefrontShadowFlagEmissivePrimitive) != 0u &&
-        occluded &&
-        shadowRec.primitiveType == kPrimitiveTypeTriangle &&
-        shadowRec.primitiveIndex == queued.lightId) {
-        occluded = trace_scene_hardware_alpha_aware_shadow<true>(
-            uniforms, accel, meshInfos, triangleData, sceneVertices, meshIndices,
-            instanceUserIds, spheres, rectangles, nodes, primitiveIndices, stats,
-            shadowRay, wavefront_shadow_t_min(queued), queued.originTMax.w,
-            queued.excludeMeshIndex, queued.excludePrimitiveIndex,
-            materials, materialResources.textures, materialResources.samplers,
-            materialTextureInfos, shadowRec, referenceMaskShadow, queued.depth, queued.sourceSigma.xyz,
-            dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction));
-    }
-    if ((queued.flags & kWavefrontShadowFlagEmissivePrimitive) != 0u &&
-        occluded &&
-        shadowRec.primitiveType == kPrimitiveTypeTriangle &&
-        shadowRec.primitiveIndex == queued.lightId) {
-        occluded = false;
-    }
-    if ((queued.flags & kWavefrontShadowFlagRectangleLight) != 0u &&
-        occluded &&
-        shadowRec.primitiveType == kPrimitiveTypeRectangle &&
-        shadowRec.primitiveIndex == queued.lightId) {
-        occluded = false;
-    }
-    if ((queued.flags & kWavefrontShadowFlagEnvironment) != 0u) {
-        bool connected = !occluded;
-        float3 envDirection = shadowRay.direction;
-        float3 chainWeight = float3(1.0f);
-        bool usedDeltaChain = false;
-        FireflyClampParams clampParams = make_firefly_params(uniforms);
-        if (!connected &&
-            (PT_DEFAULT_OFF(uniforms.enableMnee) != 0u) &&
-            (uniforms.enableMneeSecondary != 0u)) {
-            connected = trace_environment_delta_chain_hardware(uniforms,
-                                                               accel,
-                                                               meshInfos,
-                                                               triangleData,
-                                                               sceneVertices,
-                                                               meshIndices,
-                                                               instanceUserIds,
-                                                               spheres,
-                                                               rectangles,
-                                                               nodes,
-                                                               primitiveIndices,
-                                                               materials,
-                                                               stats,
-                                                               state.rngState,
-                                                               clampParams,
-                                                               (uniforms.debugSpecularOnly != 0u),
-                                                               shadowRay,
-                                                               envDirection,
-                                                               chainWeight,
-                                                               usedDeltaChain);
+    for (uint slot = 0u; slot < slotCount; ++slot) {
+        ShadowRay queued = shadowRays[pathIndex * wavefront_shadow_stride(uniforms) + slot];
+        if (stats) {
+            atomic_fetch_add_explicit(&stats->wavefrontShadowProcessedCount, 1u, memory_order_relaxed);
         }
-        if (connected) {
-            float3 envRadiance = usedDeltaChain
-                ? environment_color(environmentTexture,
-                                    envDirection,
-                                    uniforms.environmentRotation,
-                                    uniforms.environmentIntensity,
-                                    uniforms)
-                : queued.environmentRadiance.xyz;
-            float3 contribution = source_shadow_weight(queued.contribution.xyz, shadowRec) * envRadiance * chainWeight;
-            wavefront_add_shadow_radiance(
-                state,
-                materialResources.radianceCacheTrainRecords,
-                uniforms,
-                queued.pathIndex,
-                queued.depth,
-                clamp_firefly_contribution(queued.throughput.xyz,
-                                           contribution,
-                                           clampParams,
-                                           stats));
+
+        Ray shadowRay;
+        shadowRay.origin = queued.originTMax.xyz;
+        shadowRay.direction = queued.direction.xyz;
+        HitRecord shadowRec = make_empty_hit_record();
+        bool occluded = trace_scene_hardware(uniforms,
+                                             accel,
+                                             meshInfos,
+                                             triangleData,
+                                             sceneVertices,
+                                             meshIndices,
+                                             instanceUserIds,
+                                             spheres,
+                                             rectangles,
+                                             nodes,
+                                             primitiveIndices,
+                                             stats,
+                                             shadowRay,
+                                             wavefront_shadow_t_min(queued),
+                                             queued.originTMax.w,
+                                             /*anyHitOnly=*/true,
+                                             queued.excludeMeshIndex,
+                                             queued.excludePrimitiveIndex,
+                                             shadowRec);
+        // The receiver and the light decide the Pavilion reference shadow rule, as in the megakernel, not the
+        // occlusion trace's hit: a retrace that runs for any reason applies it to every blocker it meets.
+        const bool referenceMaskShadow = wavefront_reference_punctual_shadow(uniforms, queued, rectangles);
+        bool closestShadowHit = false;
+        if (source_transport_enabled(uniforms) || scene_has_source_opacity(uniforms, materials) ||
+            (occluded && wavefront_shadow_hit_alpha_tested(uniforms, shadowRec, materials))) {
+            occluded = trace_scene_hardware_alpha_aware_shadow<true>(
+                uniforms, uniforms.frameIndex, accel, meshInfos, triangleData, sceneVertices, meshIndices,
+                instanceUserIds, spheres, rectangles, nodes, primitiveIndices, stats,
+                shadowRay, wavefront_shadow_t_min(queued), queued.originTMax.w,
+                queued.excludeMeshIndex, queued.excludePrimitiveIndex,
+                materials, materialResources.textures, materialResources.samplers,
+                materialTextureInfos, shadowRec, referenceMaskShadow, queued.depth, queued.sourceSigma.xyz,
+                dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction));
+            closestShadowHit = true;
         }
-    } else if (!occluded) {
-        wavefront_add_shadow_radiance(state, materialResources.radianceCacheTrainRecords, uniforms, queued.pathIndex, queued.depth, source_shadow_weight(queued.contribution.xyz, shadowRec));
+        // The occlusion trace returns the closest triangle and tests spheres and rectangles only when it hits no
+        // triangle, so it can return the sampled light although an analytic blocker lies in front of it. Trace the
+        // closest hit over every primitive, as the megakernel's shadow rays do, before the light-hit rule below.
+        if (!closestShadowHit &&
+            (queued.flags & kWavefrontShadowFlagEmissivePrimitive) != 0u &&
+            occluded &&
+            shadowRec.primitiveType == kPrimitiveTypeTriangle &&
+            shadowRec.primitiveIndex == queued.lightId) {
+            occluded = trace_scene_hardware_alpha_aware_shadow<true>(
+                uniforms, uniforms.frameIndex, accel, meshInfos, triangleData, sceneVertices, meshIndices,
+                instanceUserIds, spheres, rectangles, nodes, primitiveIndices, stats,
+                shadowRay, wavefront_shadow_t_min(queued), queued.originTMax.w,
+                queued.excludeMeshIndex, queued.excludePrimitiveIndex,
+                materials, materialResources.textures, materialResources.samplers,
+                materialTextureInfos, shadowRec, referenceMaskShadow, queued.depth, queued.sourceSigma.xyz,
+                dot(shadowRay.origin-queued.sourceOrigin.xyz,shadowRay.direction));
+        }
+        if ((queued.flags & kWavefrontShadowFlagEmissivePrimitive) != 0u &&
+            occluded &&
+            shadowRec.primitiveType == kPrimitiveTypeTriangle &&
+            shadowRec.primitiveIndex == queued.lightId) {
+            occluded = false;
+        }
+        if ((queued.flags & kWavefrontShadowFlagRectangleLight) != 0u &&
+            occluded &&
+            shadowRec.primitiveType == kPrimitiveTypeRectangle &&
+            shadowRec.primitiveIndex == queued.lightId) {
+            occluded = false;
+        }
+        if ((queued.flags & kWavefrontShadowFlagEnvironment) != 0u) {
+            if (!occluded) {
+                FireflyClampParams clampParams = make_firefly_params(uniforms);
+                float3 contribution = source_shadow_weight(queued.contribution.xyz, shadowRec) * queued.environmentRadiance.xyz;
+                wavefront_add_shadow_radiance(
+                    state,
+                    materialResources.radianceCacheTrainRecords,
+                    uniforms,
+                    pathIndex,
+                    queued.depth,
+                    clamp_firefly_contribution(queued.throughput.xyz,
+                                               contribution,
+                                               clampParams,
+                                               stats));
+            }
+        } else if (!occluded) {
+            wavefront_count_shadow_clamp_events(queued, stats);
+            wavefront_add_shadow_radiance(state, materialResources.radianceCacheTrainRecords, uniforms, pathIndex, queued.depth, source_shadow_weight(queued.contribution.xyz, shadowRec));
+        }
     }
-    pathStates[queued.pathIndex] = state;
+    pathStates[pathIndex] = state;
 }
 #endif
 
 kernel void wavefrontSwapQueuesKernel(device QueueCounters* queueCounters [[buffer(0)]],
                                       device PathtraceStats* stats [[buffer(1)]],
-                                      constant PathtraceUniforms* uniformsBuffer [[buffer(2)]],
-                                      device PathState* pathStates [[buffer(3)]],
                                       uint gid [[thread_position_in_grid]]) {
     if (!queueCounters) {
         return;
-    }
-    if (uniformsBuffer && pathStates) {
-        constant PathtraceUniforms& uniforms = uniformsBuffer[0];
-        const uint pixelCount = max(uniforms.width * uniforms.height, 1u);
-        if (gid < pixelCount) {
-            pathStates[gid].reserved0 = 0u;
-            pathStates[gid].reserved1 = 0u;
-        }
     }
     if (gid == 0u) {
         const uint nextCount = atomic_load_explicit(&queueCounters->nextRayCount, memory_order_relaxed);

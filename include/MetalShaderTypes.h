@@ -46,6 +46,8 @@ constexpr uint32_t kMaterialResourceCausticConnectionIndex =
     kMaterialResourceCausticLightVertexIndex + 1u;
 constexpr uint32_t kMaterialResourceCausticConnectionResultIndex =
     kMaterialResourceCausticConnectionIndex + 1u;
+constexpr uint32_t kMaterialResourceResolvedSurfaceIndex =
+    kMaterialResourceCausticConnectionResultIndex + 1u;
 constexpr uint32_t kWavefrontShadowCapacityMultiplier = 4;
 constexpr uint32_t kRestirPathReservoirDepthCount = 8;
 constexpr uint32_t kRestirPtEnhancedFeaturePairedSpatialReuse = 1u << 0;
@@ -320,7 +322,6 @@ struct PathtraceUniforms {
     uint32_t directLightMode = 0;
     uint32_t enableSpecularNee = 1;
     uint32_t enableMnee = 0;
-    uint32_t enableMneeSecondary = 1;
     uint32_t risCandidateCount = 8;
     uint32_t spatialReuseNeighborCount = 4;
     float worldReuseCellSize = 0.5f;
@@ -412,6 +413,8 @@ struct PathtraceUniforms {
     uint32_t debugEnvNearest = 0;
     // Former padding word: zero preserves normal-variance filtering and the ABI.
     uint32_t disableNormalVarianceRoughness = 0;
+    // Renderer token sssWalkRoulette: 1 makes sssMaxSteps the soft limit of a random walk (Russian roulette past it).
+    uint32_t sssWalkRoulette = 0;
 };
 
 // Radiance cache diagnostics: one 64-bit counter as (lo, hi) 32-bit words; the shader carries into hi.
@@ -424,7 +427,37 @@ constexpr uint32_t kSssWalkStatExits = 1u;
 constexpr uint32_t kSssWalkStatAbsorbed = 2u;
 constexpr uint32_t kSssWalkStatOpenMesh = 3u;
 constexpr uint32_t kSssWalkStatStepLimit = 4u;
-constexpr uint32_t kSssWalkStatCount = 5u;
+// Walks ended by the roulette on the walk's length (sssWalkRoulette). Not a loss: the surviving walks carry the weight.
+constexpr uint32_t kSssWalkStatRoulette = 5u;
+constexpr uint32_t kSssWalkStatCount = 6u;
+// Under sssWalkRoulette no walk traces more segments than this, whatever the soft limit (mirror of
+// kSssWalkRouletteCap in shaders/common.metal).
+constexpr uint32_t kSssWalkRouletteCap = 1048576u;
+// True when the firefly clamp's throughput clamp acts on a path (clamp on with throughputClamp > 0). The roulette's
+// cap then follows throughputClamp: a walk that exits on segment n past the soft limit K carries the weight n / K, and
+// at a path throughput of 1 the throughput clamp cuts a weight above its value without counting the loss.
+constexpr bool SssWalkRouletteCapFollowsClamp(bool fireflyClampEnabled, float throughputClamp) {
+    return fireflyClampEnabled && throughputClamp > 0.0f;
+}
+// The segment limit of every walk under sssWalkRoulette with the soft limit sssMaxSteps (mirror of
+// sss_walk_roulette_cap in shaders/bsdf/closures_eval.metal). With the firefly clamp on and throughputClamp > 0 it is
+// throughputClamp times the soft limit, at most kSssWalkRouletteCap. With the clamp off, or with throughputClamp=0
+// (the throughput clamp then does nothing), it is kSssWalkRouletteCap. A walk still inside its mesh there ends with
+// no light and counts as a step-limit ending. When the value is not above the soft limit (a soft limit at or above
+// kSssWalkRouletteCap, or a throughputClamp of about 1 or less), the roulette has no room: the value is the soft
+// limit, and the walks stop there as with the token off.
+constexpr uint32_t SssWalkRouletteCap(uint32_t softLimit, bool fireflyClampEnabled, float throughputClamp) {
+    if (softLimit >= kSssWalkRouletteCap) {
+        return softLimit;
+    }
+    if (!SssWalkRouletteCapFollowsClamp(fireflyClampEnabled, throughputClamp)) {
+        return kSssWalkRouletteCap;
+    }
+    const float scaled = static_cast<float>(softLimit) * throughputClamp;
+    const uint32_t cap =
+        scaled < static_cast<float>(kSssWalkRouletteCap) ? static_cast<uint32_t>(scaled) : kSssWalkRouletteCap;
+    return cap > softLimit ? cap : softLimit;
+}
 struct RadianceCacheStatCounter {
     PathtraceStatsAtomic lo;
     PathtraceStatsAtomic hi;
@@ -481,20 +514,13 @@ struct PathtraceStats {
     PathtraceStatsAtomic mneeEligibleCount;
     PathtraceStatsAtomic mneeEnvAttemptCount;
     PathtraceStatsAtomic mneeEnvAddedCount;
-    PathtraceStatsAtomic mneeEnvChainUnsupportedCount;
-    PathtraceStatsAtomic mneeEnvChainNonDeltaBlockCount;
-    PathtraceStatsAtomic mneeEnvChainSampleRejectCount;
-    PathtraceStatsAtomic mneeEnvChainWeightRejectCount;
-    PathtraceStatsAtomic mneeEnvChainMaxBounceCount;
     PathtraceStatsAtomic mneeRectAttemptCount;
     PathtraceStatsAtomic mneeRectAddedCount;
     PathtraceStatsAtomic mneeContributionCount;
     PathtraceStatsAtomic mneeContributionLumaSumLo;
     PathtraceStatsAtomic mneeContributionLumaSumHi;
-    PathtraceStatsAtomic hardwareSelfHitRejectedCount;
     PathtraceStatsAtomic hardwareMissDistanceBins[32];
     PathtraceStatsAtomic hardwareMissLastDistanceBits;
-    PathtraceStatsAtomic hardwareSelfHitLastDistanceBits;
     PathtraceStatsAtomic hardwareExcludeRetryHistogram[4];
     PathtraceStatsAtomic hardwareMissLastInstanceId;
     PathtraceStatsAtomic hardwareMissLastPrimitiveId;
@@ -566,13 +592,6 @@ struct PathtraceStats {
     PathtraceStatsAtomic spectralMaterialLookupCount;
     PathtraceStatsAtomic spectralDispersionEventCount;
     PathtraceStatsAtomic spectralFallbackCount;
-    // Shadow-ray tMin=0 retry diagnostics.
-    // Incremented each time the none→tMin=0 retry fires for a shadow (anyHit) ray.
-    PathtraceStatsAtomic hardwareShadowTMinRetryCount;
-    // Incremented when the tMin=0 retry finds a hit at t < kEpsilon on a mesh that
-    // is NOT the origin surface (not caught by selfHit or the excluded-mesh filter).
-    // A high count here indicates false-positive occlusion diverging from SWRT.
-    PathtraceStatsAtomic hardwareShadowNearForeignHitCount;
     PathtraceStatsAtomic wavefrontActiveRayCount;
     PathtraceStatsAtomic wavefrontNextRayCount;
     PathtraceStatsAtomic wavefrontShadowRayCount;
@@ -597,6 +616,26 @@ struct PathtraceStats {
     // Dispatches of the default-features hardware megakernel that saw a research or debug gate
     // on (host and shader gate lists drifted apart). Must stay 0; logged as an error.
     PathtraceStatsAtomic defaultFeatureGateViolationCount;
+    // Path-ray alpha holes that used a depth because their trace had passed 64 holes (the limit of every backend).
+    // A path that reaches the limit loses that bounce: a bias. Reported in the render log and the metadata.
+    PathtraceStatsAtomic alphaHoleLimitCount;
+    // Hardware queries that start before tMin past an alpha hole (O52): hits rejected in that band, and queries
+    // that spent the band budget and moved to tMin (trace_scene_hardware_from). Printed with the renderer's
+    // metrics. Embree has one distance per hit, so it has no band and no such counts.
+    PathtraceStatsAtomic hardwareBandRejectionCount;
+    PathtraceStatsAtomic hardwareBandBudgetSpentCount;
+    // O84: path-ray alpha holes kept from the band whose t lay before the medium segment start that an earlier hole
+    // on the same ray had set. The segment start stays at the earlier hole's t, so no stretch of the medium is taken
+    // twice (the megakernel's holeResumeT, the wavefront's wavefront_hole_segment_start).
+    PathtraceStatsAtomic hardwareBandSegmentClampCount;
+    // The software alpha-aware shadow loop (trace_scene_software_alpha_aware_shadow_inline: the wavefront software
+    // shadow kernels and the PT_DEBUG_TOOLS software sites of trace_path_hardware). Software wavefront shadow rays
+    // whose any-hit probe hit their own receiver triangle and were traced again (O71). Steps that used up their
+    // origin attempts, which count as unoccluded. Rays that used up kMaxAlphaShadowSkips, which count as occluded.
+    // The megakernel's software loop (trace_scene_software_alpha_aware_shadow) does not count here.
+    PathtraceStatsAtomic wavefrontShadowOriginRetraceCount;
+    PathtraceStatsAtomic shadowOriginAttemptsUsedUpCount;
+    PathtraceStatsAtomic shadowAlphaSkipsUsedUpCount;
     // Not cleared each frame: RenderLoop clears the per-frame counters above this field only, and clears these
     // on a history reset, so they accumulate over a whole render.
     RadianceCacheStatCounter radianceCacheStats[kRadianceCacheStatCount];
@@ -609,7 +648,9 @@ constexpr uint32_t kWavefrontMediumStackSize = 8u;
 
 struct WavefrontRay {
     simd::float4 originMinT = {0.0f, 0.0f, 0.0f, 0.0f};
-    simd::float4 directionMaxT = {0.0f, 0.0f, -1.0f, 1.0e20f};
+    // xyz: the direction. w: the hardware distance of the counted alpha hole the ray resumes past, negative when
+    // there is none. A path ray has no maximum distance (shaders/common.metal).
+    simd::float4 directionHoleHardwareT = {0.0f, 0.0f, -1.0f, -1.0f};
     simd::float4 rayDiffDOdx = {0.0f, 0.0f, 0.0f, 0.0f};
     simd::float4 rayDiffDOdy = {0.0f, 0.0f, 0.0f, 0.0f};
     simd::float4 rayDiffDDdx = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -778,38 +819,16 @@ struct ConnectionResult {
     simd::uint4 classification = {0u, 0u, 0u, 0u};
 };
 
-struct RestirDIReservoirState {
-    simd::float4 positionPdf = {0.0f, 0.0f, 0.0f, 0.0f};          // xyz = selected light/sample position, w = pdf
-    simd::float4 normalTargetPdf = {0.0f, 1.0f, 0.0f, 0.0f};      // xyz = selected normal, w = target pdf
-    simd::float4 emissionWeight = {0.0f, 0.0f, 0.0f, 0.0f};       // xyz = emission, w = reservoir W
-    simd::uint4 sampleMeta = {0u, 0u, 0u, 0u};                    // primitive/light id, kind, flags, frame tag
-    simd::uint4 surfaceMeta = {0u, 0u, 0u, 0u};                   // surface primitive, material, packed normal, depth bits
-    uint32_t candidateCount = 0;
-    uint32_t temporalAccepted = 0;
-    uint32_t spatialAccepted = 0;
-    uint32_t reserved0 = 0;
-};
-
-struct RestirDIVisibilityState {
-    simd::float4 contributionVisibility = {0.0f, 0.0f, 0.0f, 0.0f}; // xyz = contribution, w = visibility
-    simd::uint4 sampleMeta = {0u, 0u, 0u, 0u};
-};
-
-struct RestirDIInitUniforms {
-    uint32_t pixelCount = 0;
-    uint32_t frameIndex = 0;
-    uint32_t reserved0 = 0;
-    uint32_t reserved1 = 0;
-};
-
 struct WavefrontHitRecord {
     simd::float4 pointT = {0.0f, 0.0f, 0.0f, 0.0f};
     simd::float4 normalFrontFace = {0.0f, 1.0f, 0.0f, 1.0f};
     simd::float4 shadingNormalPrimitiveType = {0.0f, 1.0f, 0.0f, 0.0f};
-    simd::uint4 ids = {0u, 0u, 0u, 0u};  // material, primitive index, mesh index, path index
+    simd::uint4 ids = {0u, 0u, 0u, 0u};  // material, primitive index, mesh index, hardware distance bits
     simd::float2 barycentric = {0.0f, 0.0f};
+    // 0: miss. Bit 0 is set for every hit, bit 1 when the hit is two-sided; bits 2 and 3 hold the intersect loop's
+    // flags (kWavefrontHitFlagBlendDecided, kWavefrontHitFlagHoleLimit in shaders/common.metal).
     uint32_t hit = 0;
-    uint32_t padding = 0;  // two-sided hit flag
+    float resumeMinT = 0.0f;  // tMin of the next trace on the same ray past this hit (a counted alpha hole)
 };
 
 struct WavefrontResolvedSurface {
@@ -855,6 +874,7 @@ enum class WavefrontQueueType : uint32_t {
     CacheQuery = 10,
     CacheTraining = 11,
     GuidingTraining = 12,
+    ShadowPath = 13,
 };
 
 struct WavefrontQueueHeader {

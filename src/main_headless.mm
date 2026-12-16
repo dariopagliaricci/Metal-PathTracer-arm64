@@ -211,6 +211,8 @@ struct CliOptions {
     bool wavefrontShadeBsdfProbeEnabledSet = false;
     bool wavefrontShadowIndirectEnabled = false;
     bool wavefrontShadowIndirectEnabledSet = false;
+    bool megakernelSampleLoop = true;
+    bool megakernelSampleLoopSet = false;
     PathTracer::RenderSettings::DirectLightMode directLightMode =
         PathTracer::RenderSettings::DirectLightMode::LegacyRect;
     bool directLightModeSet = false;
@@ -351,6 +353,9 @@ struct CliOptions {
     bool resumeCheckpointJsonProvided = false;
     // Sample checkpoints: export the accumulation every N samples (Metal); a partial manifest resumes from it.
     uint32_t checkpointEverySamples = 0;
+    // --repeatCheck=N (PT_DEBUG_TOOLS): render the frame N times in this process and compare renders 2..N with render
+    // 1 bit for bit (0: off).
+    uint32_t repeatCheckRenders = 0;
     std::string resumeAccumulationStatePath;
     bool resumeFromAccumulationState = false;
     std::string tileManifestJsonPath;
@@ -393,8 +398,6 @@ struct CliOptions {
     uint32_t expectedEmissiveCount = 0;
     bool expectedEmissiveCountSet = false;
     PathTracer::TextureBudgetPolicy budgetPolicy = PathTracer::TextureBudgetPolicy::Strict;
-    uint32_t textureMaxDim = 0;
-    bool textureMaxDimSet = false;
     uint64_t maxTextureBytes = 0;
     bool maxTextureBytesSet = false;
     PathTracer::PilotMode pilotMode = PathTracer::PilotMode::FullClamped;
@@ -402,6 +405,7 @@ struct CliOptions {
     bool forceHardwareRayTracingSet = false;
     bool forceSoftwareRayTracing = false;
     bool forceSoftwareRayTracingSet = false;
+    bool gpuTiming = false;
     bool validateSoftwareBvh = false;
     bool validateSoftwareBvhSet = false;
     PathTracer::SoftwareBvhBuildQuality softwareBvhQuality = PathTracer::SoftwareBvhBuildQuality::Standard;
@@ -473,14 +477,19 @@ void PrintUsage(const char* exe) {
               << "                                (1.19x there); images round differently from off.\n"
               << "  --seed=<int>                  RNG seed base (including 0)\n"
               << "  --enableSoftwareRayTracing[=0|1]  Force software tracing kernels\n"
+              << "  --megakernelSampleLoop=<0|1>  Megakernel: run the frame's samples in one dispatch when no live gate\n"
+              << "                                shares state between pixels (default 1; 0 = one dispatch per sample)\n"
+              << "  --gpuTiming[=0|1]             Metal: time every encoder for [Perf] gpuBuckets (default 0;\n"
+              << "                                 the timestamps add about 4.5% to [Perf] gpu= on\n"
+              << "                                 sponza 1920x1080 with both wavefront indirect flags)\n"
               << "  --force-hwrt[=0|1]             Require Metal hardware ray tracing\n"
               << "  --force-swrt[=0|1]             Require Metal software BVH tracing\n"
               << "  --validateSoftwareBvh[=0|1]    Check every software BVH tree after it is built; stop on a bad tree\n"
               << "                                 (default: on in debug builds or with PT_VALIDATE_SOFTWARE_BVH=1)\n"
               << "  --softwareBvhQuality=<standard|hq|hq_optimized>  Software BVH build for software tracing:\n"
-              << "                                 standard (reference builder, default), hq (spatial splits),\n"
-              << "                                 hq_optimized (hq + Optimize). Env PT_SOFTWARE_BVH_QUALITY. The BVH\n"
-              << "                                 built next to hardware tracing is always standard\n"
+              << "                                 standard (reference builder), hq (spatial splits),\n"
+              << "                                 hq_optimized (hq + Optimize, default). Env PT_SOFTWARE_BVH_QUALITY.\n"
+              << "                                 The BVH built next to hardware tracing is always standard\n"
               << "  --executionMode=<megakernel|wavefront>  Select Metal execution path (default megakernel)\n"
               << "  --wavefront-policy=<preview|final|offline|research>  Wavefront scheduling policy\n"
               << "  --wavefront-compaction=<0|1>   Enable explicit wavefront queue compaction pass\n"
@@ -547,7 +556,6 @@ void PrintUsage(const char* exe) {
               << "Large-scene pilot controls:\n"
               << "  --pilot-mode=<geo_only|albedo_only|full_clamped>\n"
               << "                                 Bistro pilot material policy (default full_clamped)\n"
-              << "  --texture-max-dim=<int>        Clamp textures via lower mips before render/upload\n"
               << "  --max-texture-bytes=<bytes>    Texture budget cap used with --budget-policy\n\n"
               << "Environment overrides:\n"
               << "  --envRotation=<deg>           Environment rotation in degrees\n"
@@ -562,13 +570,18 @@ void PrintUsage(const char* exe) {
               << "  --exposure=<float>            Exposure in stops\n\n"
               << "Offline beauty controls:\n"
               << "  --firefly-clamp-mode=<off|luminance|maxcomponent>\n"
-              << "                                 Overrides the per-sample firefly clamp. Without it, the scene's\n"
-              << "                                 fireflyClamp* tokens apply; a scene without them gets the default:\n"
-              << "                                 on, luminance, factor 32, floor 4, max contribution 1000, and\n"
-              << "                                 throughput clamp 32. The clamp darkens bright, noisy samples\n"
+              << "                                 Overrides the scene's firefly clamp. Without it, the scene's\n"
+              << "                                 fireflyClamp* and throughputClamp tokens apply; a scene without\n"
+              << "                                 them gets the default: on, luminance, factor 32, floor 4, max\n"
+              << "                                 contribution 1000, and throughput clamp 32. off turns off the\n"
+              << "                                 contribution clamp and the throughput clamp. luminance and\n"
+              << "                                 maxcomponent replace the contribution threshold and keep the\n"
+              << "                                 throughput clamp. The clamp darkens bright, noisy samples\n"
               << "                                 (a bias). The [Beauty] lines give the settings and clamp count.\n"
-              << "  --firefly-clamp-value=<float> Required (> 0) with luminance or maxcomponent: the largest\n"
-              << "                                 contribution one sample keeps (factor and floor are set to 0)\n\n"
+              << "  --firefly-clamp-value=<float> Required (> 0) with luminance or maxcomponent, refused without\n"
+              << "                                 one of them: the largest contribution one light sample or\n"
+              << "                                 emitter hit keeps (factor and floor are set to 0). A path adds\n"
+              << "                                 one at each vertex, so one sample can keep more than this.\n\n"
               << "Output controls:\n"
               << "  --output=<path>               Output filename\n"
               << "  --out=<path>                  Alias for --output\n"
@@ -626,6 +639,9 @@ void PrintUsage(const char* exe) {
               << "  --dumpMaterialTexturesDir=<path>\n"
               << "                               Dump runtime material texture bindings and mip data for diagnostics\n"
 #if PT_DEBUG_TOOLS
+              << "  --repeatCheck=<int>           Metal: render the frame N (2-64) times in this process and compare\n"
+              << "                                renders 2..N with render 1 bit for bit, by 16x2 tile; exit 3 on any\n"
+              << "                                difference. Refused with settings that keep state between frames\n"
               << "  --debugPath[=0|1]             Enable single-pixel path debug capture\n"
               << "  --debugPixel=<x,y>            Pixel to capture when debugPath is enabled\n"
               << "  --debugMaxEntries=<int>       Max debug events to record (default 128)\n"
@@ -1289,9 +1305,13 @@ bool ApplyRenderQueueDictionary(NSDictionary* root, CliOptions& options, std::st
                     return false;
                 }
             }
-            if (auto textureMaxDim = JsonUInt32(resource, @"texture_max_dim")) {
-                options.textureMaxDim = *textureMaxDim;
-                options.textureMaxDimSet = *textureMaxDim > 0u;
+            // A manifest written before --texture-max-dim was removed records texture_max_dim 0 (no limit); any other value,
+            // a number or not, is refused.
+            if (id textureMaxDim = [resource objectForKey:@"texture_max_dim"];
+                textureMaxDim &&
+                (![textureMaxDim isKindOfClass:[NSNumber class]] || [(NSNumber*)textureMaxDim doubleValue] != 0.0)) {
+                error = "resource_policy.texture_max_dim is no longer supported: it shrank only textures that bring their own mip chain (DDS), and it turned off the generated mip chains of decoded images (PNG, JPEG, TGA). Remove it from a render queue file. A checkpoint written with a texture limit cannot be resumed without one, because its accumulated samples were rendered with the limit: start that render again.";
+                return false;
             }
             if (auto maxTextureBytes = JsonUInt64(resource, @"max_texture_bytes")) {
                 options.maxTextureBytes = *maxTextureBytes;
@@ -1487,21 +1507,8 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
                 return false;
             }
         } else if (arg == "--texture-max-dim") {
-            if (!requireValue("--texture-max-dim")) {
-                return false;
-            }
-            try {
-                int parsed = std::stoi(value);
-                if (parsed < 1) {
-                    error = "--texture-max-dim must be >= 1";
-                    return false;
-                }
-                options.textureMaxDim = static_cast<uint32_t>(parsed);
-                options.textureMaxDimSet = true;
-            } catch (...) {
-                error = "Invalid integer for --texture-max-dim";
-                return false;
-            }
+            error = "--texture-max-dim is no longer supported: it shrank only textures that bring their own mip chain (DDS), and it turned off the generated mip chains of decoded images (PNG, JPEG, TGA). Remove it.";
+            return false;
         } else if (arg == "--max-texture-bytes") {
             if (!requireValue("--max-texture-bytes")) {
                 return false;
@@ -1889,6 +1896,17 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
                 error = "Invalid float for --firefly-clamp-value";
                 return false;
             }
+        } else if (arg == "--gpuTiming") {
+            std::string boolValue = value;
+            if (!hasInlineValue) {
+                boolValue.clear();
+            }
+            bool flag = true;
+            if (!ParseBoolFlag(boolValue, true, flag)) {
+                error = "Invalid value for --gpuTiming";
+                return false;
+            }
+            options.gpuTiming = flag;
         } else if (arg == "--enableSoftwareRayTracing") {
             std::string boolValue = value;
             if (!hasInlineValue) {
@@ -1955,6 +1973,9 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
             }
             options.enableMnee = flag;
             options.enableMneeSet = true;
+        } else if (arg == "--enableMneeSecondary") {
+            error = "enableMneeSecondary was removed by O72: the secondary environment delta chain double counted the environment. Remove the option.";
+            return false;
         } else if (arg == "--enableSpecularNee") {
             std::string boolValue = value;
             if (!hasInlineValue) {
@@ -2098,6 +2119,15 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
             }
             options.wavefrontShadowIndirectEnabled = flag;
             options.wavefrontShadowIndirectEnabledSet = true;
+        } else if (arg == "--megakernelSampleLoop") {
+            std::string boolValue = hasInlineValue ? value : std::string();
+            bool flag = true;
+            if (!ParseBoolFlag(boolValue, true, flag)) {
+                error = "Invalid value for --megakernelSampleLoop (expected 0/1/true/false)";
+                return false;
+            }
+            options.megakernelSampleLoop = flag;
+            options.megakernelSampleLoopSet = true;
         } else if (arg == "--directLightMode") {
             if (!requireValue("--directLightMode")) {
                 return false;
@@ -2569,36 +2599,30 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
             if (!requireValue(arg.c_str())) {
                 return false;
             }
-            try {
-                options.spectralMinWavelengthNm = std::stof(value);
-                options.spectralMinWavelengthSet = true;
-            } catch (...) {
-                error = "Invalid float for --spectralMinNm";
+            if (!SpectralSensor::ParseFlagFloat(value, options.spectralMinWavelengthNm)) {
+                error = "Invalid float for --spectralMinNm (expected one finite number)";
                 return false;
             }
+            options.spectralMinWavelengthSet = true;
         } else if (arg == "--spectralMaxNm" || arg == "--spectral-max-nm") {
             if (!requireValue(arg.c_str())) {
                 return false;
             }
-            try {
-                options.spectralMaxWavelengthNm = std::stof(value);
-                options.spectralMaxWavelengthSet = true;
-            } catch (...) {
-                error = "Invalid float for --spectralMaxNm";
+            if (!SpectralSensor::ParseFlagFloat(value, options.spectralMaxWavelengthNm)) {
+                error = "Invalid float for --spectralMaxNm (expected one finite number)";
                 return false;
             }
+            options.spectralMaxWavelengthSet = true;
         } else if (arg == "--spectralDispersionStrength" ||
                    arg == "--spectral-dispersion-strength") {
             if (!requireValue(arg.c_str())) {
                 return false;
             }
-            try {
-                options.spectralDispersionStrength = std::stof(value);
-                options.spectralDispersionStrengthSet = true;
-            } catch (...) {
-                error = "Invalid float for --spectralDispersionStrength";
+            if (!SpectralSensor::ParseFlagFloat(value, options.spectralDispersionStrength)) {
+                error = "Invalid float for --spectralDispersionStrength (expected one finite number)";
                 return false;
             }
+            options.spectralDispersionStrengthSet = true;
         } else if (arg == "--spectralDebug" || arg == "--spectral-debug") {
             std::string boolValue = value;
             if (!hasInlineValue) {
@@ -2835,6 +2859,22 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
             options.dumpMaterialTexturesDir = value;
             options.dumpMaterialTexturesDirProvided = true;
 #if PT_DEBUG_TOOLS
+        } else if (arg == "--repeatCheck" || arg == "--repeat-check") {
+            if (!requireValue(arg.c_str())) {
+                return false;
+            }
+            unsigned long renders = 0ul;
+            try {
+                renders = std::stoul(value);
+            } catch (...) {
+                error = "Invalid integer for --repeatCheck";
+                return false;
+            }
+            if (renders < 2ul || renders > 64ul) {
+                error = "--repeatCheck must be between 2 and 64 renders";
+                return false;
+            }
+            options.repeatCheckRenders = static_cast<uint32_t>(renders);
         } else if (arg == "--debugPath") {
             std::string boolValue = value;
             if (!hasInlineValue) {
@@ -3295,6 +3335,10 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
         error = "--embreeInstancing is supported only with --backend=embree";
         return false;
     }
+    if (options.gpuTiming && options.backend != HeadlessBackend::Metal) {
+        error = "--gpuTiming is supported only with --backend=metal";
+        return false;
+    }
     if (options.backend == HeadlessBackend::Embree && (explicitSwrt || explicitHwrt)) {
         error = "Metal ray-tracing override flags are not valid with --backend=embree";
         return false;
@@ -3302,6 +3346,12 @@ bool ParseOptions(int argc, const char** argv, CliOptions& options, std::string&
     if (options.fireflyClampMode != CliOptions::FireflyClampMode::Off &&
         !(options.fireflyClampValue > 0.0f)) {
         error = "--firefly-clamp-value must be > 0 when --firefly-clamp-mode is enabled";
+        return false;
+    }
+    // ApplyCliOverrides applies the value only with luminance or maxcomponent; without one it would be ignored.
+    if (options.fireflyClampValueSet &&
+        (!options.fireflyClampModeSet || options.fireflyClampMode == CliOptions::FireflyClampMode::Off)) {
+        error = "--firefly-clamp-value needs --firefly-clamp-mode=luminance or --firefly-clamp-mode=maxcomponent";
         return false;
     }
     return true;
@@ -4088,7 +4138,6 @@ void EnsureSceneDirectiveAssetPipelineReport(const CliOptions& options,
         pilotModeLabel(texturePolicy.pilotMode);
     report.texturePolicy.determinismPolicy =
         "texture identity is derived from manifest output hashes, file paths, embedded data hashes, or declared scene references";
-    report.texturePolicy.maxDimension = texturePolicy.maxDimension;
     report.texturePolicy.maxTextureBytes = texturePolicy.maxTextureBytes;
 
     auto addDiagnostic = [&](std::string severity,
@@ -4456,6 +4505,7 @@ void ApplyCliOverrides(const CliOptions& options, PathTracer::RenderSettings& se
     if (options.enableSoftwareRayTracingSet) {
         settings.enableSoftwareRayTracing = options.enableSoftwareRayTracing;
     }
+    settings.gpuTimingEnabled = options.gpuTiming;
     if (options.forceSoftwareRayTracingSet && options.forceSoftwareRayTracing) {
         settings.enableSoftwareRayTracing = true;
     }
@@ -4500,6 +4550,9 @@ void ApplyCliOverrides(const CliOptions& options, PathTracer::RenderSettings& se
     }
     if (options.wavefrontShadowIndirectEnabledSet) {
         settings.wavefrontShadowIndirectEnabled = options.wavefrontShadowIndirectEnabled;
+    }
+    if (options.megakernelSampleLoopSet) {
+        settings.megakernelSampleLoop = options.megakernelSampleLoop;
     }
     if (options.directLightModeSet) {
         settings.directLightMode = options.directLightMode;
@@ -4603,14 +4656,13 @@ void ApplyCliOverrides(const CliOptions& options, PathTracer::RenderSettings& se
     if (options.spectralMaxWavelengthSet) {
         settings.spectralMaxWavelengthNm = options.spectralMaxWavelengthNm;
     }
-    if (settings.spectralMaxWavelengthNm <= settings.spectralMinWavelengthNm) {
-        settings.spectralMaxWavelengthNm = settings.spectralMinWavelengthNm + 1.0f;
+    {
+        // The rule the window's flags follow too (SpectralSensor::NormalizeRequestedRange).
+        const SpectralSensor::WavelengthRange range =
+            SpectralSensor::NormalizeRequestedRange(settings.spectralMinWavelengthNm, settings.spectralMaxWavelengthNm);
+        settings.spectralMinWavelengthNm = range.minNm;
+        settings.spectralMaxWavelengthNm = range.maxNm;
     }
-    settings.spectralMinWavelengthNm = std::clamp(settings.spectralMinWavelengthNm, 300.0f, 829.0f);
-    settings.spectralMaxWavelengthNm =
-        std::clamp(settings.spectralMaxWavelengthNm,
-                   settings.spectralMinWavelengthNm + 1.0f,
-                   830.0f);
     if (options.spectralDispersionStrengthSet) {
         settings.spectralDispersionStrength =
             std::max(options.spectralDispersionStrength, 0.0f);
@@ -4899,7 +4951,12 @@ bool RunHeadlessDenoise(const PathTracer::RenderSettings& settings,
         }
     }
     if (settings.denoiseUseNormal) {
-        if (output.normalLinearRGB.size() == expectedValues) {
+        if (request.albedo == nullptr) {
+            // OIDN refuses a normal guide without an albedo guide, and the whole denoise would fail.
+            std::cout << "[Denoise] Normal guide requested without an albedo guide; OIDN takes a normal guide only "
+                         "with an albedo guide, so the denoise proceeds without the normal guide."
+                      << std::endl;
+        } else if (output.normalLinearRGB.size() == expectedValues) {
             request.normal = output.normalLinearRGB.data();
         } else {
             std::cout << "[Denoise] Normal guide requested but unavailable; proceeding without it." << std::endl;
@@ -4913,6 +4970,8 @@ bool RunHeadlessDenoise(const PathTracer::RenderSettings& settings,
         return false;
     }
     output.linearRGB = std::move(denoised);
+    output.denoiseAppliedAlbedo = request.albedo != nullptr;
+    output.denoiseAppliedNormal = request.normal != nullptr;
 
     std::cout << "[Denoise] OIDN completed in "
               << std::fixed << std::setprecision(2)
@@ -5104,15 +5163,12 @@ void PrintLargeSceneReport(const PathTracer::SceneResources& resources,
     } else {
         std::cout << "[LargeScene] recommendedMaxWorkingSetSize=unavailable" << std::endl;
     }
-    if (options.textureMaxDimSet || options.maxTextureBytesSet) {
-        std::cout << "[LargeScene] textureMaxDim="
-                  << (options.textureMaxDimSet ? std::to_string(options.textureMaxDim) : std::string("off"))
-                  << " maxTextureBytes="
-                  << (options.maxTextureBytesSet ? std::to_string(options.maxTextureBytes) : std::string("off"))
-                  << std::endl;
+    if (options.maxTextureBytesSet) {
+        std::cout << "[LargeScene] maxTextureBytes=" << options.maxTextureBytes << std::endl;
     }
     if (textureBudgetExceeded) {
         std::cout << "[LargeScene] textureBudgetOutcome=" << resources.textureBudgetMessage() << std::endl;
+        std::cout << "[LargeScene] textureBudgetSkips " << resources.textureBudgetSkipSummary() << std::endl;
     } else if (overDeviceBudget) {
         std::cout << "[LargeScene] budgetOutcome=prebuild working set already exceeds device recommendation"
                   << std::endl;
@@ -5131,9 +5187,6 @@ void PrintLargeSceneReport(const PathTracer::SceneResources& resources,
                   << " bytes=" << FormatMemoryMiB(entry.estimatedBytes);
         if (entry.allocatedBytes > 0u) {
             std::cout << " alloc=" << FormatMemoryMiB(entry.allocatedBytes);
-        }
-        if (entry.clampedByDimension) {
-            std::cout << " " << entry.decision;
         }
         std::cout << std::endl;
     }
@@ -5267,6 +5320,14 @@ void PrintEmbreeCpuSceneReport(const PathTracer::SceneResources& resources) {
 void PrintSubsurfaceMaterialReport(const PathTracer::SceneResources& resources,
                                    const PathTracer::RenderSettings& settings) {
     for (const std::string& line : PathTracer::SubsurfaceNotScatteringDiagnostics(resources, settings)) {
+        std::cout << "[SSS] " << line << std::endl;
+    }
+}
+
+// Metal and Embree both run the walk roulette. The Embree renderer prints these lines itself before its run, so
+// headless prints them here for the Metal backend only, and every run prints them once.
+void PrintSubsurfaceWalkRouletteReport(const PathTracer::RenderSettings& settings) {
+    for (const std::string& line : PathTracer::SubsurfaceWalkRouletteDiagnostics(settings)) {
         std::cout << "[SSS] " << line << std::endl;
     }
 }
@@ -5828,8 +5889,7 @@ void WriteAssetPipelineReportJson(std::ostream& outFile,
             << "\",\"compression_policy\":\"" << JsonEscape(report.texturePolicy.compressionPolicy)
             << "\",\"budget_policy\":\"" << JsonEscape(report.texturePolicy.budgetPolicy)
             << "\",\"determinism_policy\":\"" << JsonEscape(report.texturePolicy.determinismPolicy)
-            << "\",\"max_dimension\":" << report.texturePolicy.maxDimension
-            << ",\"max_texture_bytes\":" << report.texturePolicy.maxTextureBytes
+            << "\",\"max_texture_bytes\":" << report.texturePolicy.maxTextureBytes
             << "},\n";
     outFile << "    \"material_overrides\": [";
     for (size_t i = 0; i < report.materialOverrides.size(); ++i) {
@@ -5878,7 +5938,8 @@ void WriteRenderSettingsObjectJson(std::ostream& out,
                                    const CliOptions& options,
                                    const PathTracer::RenderSettings& settings,
                                    uint32_t sppTotal,
-                                   const fs::path& outputPath) {
+                                   const fs::path& outputPath,
+                                   const HeadlessRenderOutput* output = nullptr) {
     out << "  \"render_mode\": \"" << RenderModeLabel(options.renderMode) << "\",\n";
     out << "  \"render_mode_maturity\": \"" << RenderModeMaturityLabel(options.renderMode) << "\",\n";
     out << "  \"render_mode_context\": \"" << RenderModeContextLabel(options.renderMode) << "\",\n";
@@ -6028,6 +6089,12 @@ void WriteRenderSettingsObjectJson(std::ostream& out,
     out << "      \"denoise_hdr\": " << (settings.denoiseHdr ? "true" : "false") << ",\n";
     out << "      \"denoise_use_albedo\": " << (settings.denoiseUseAlbedo ? "true" : "false") << ",\n";
     out << "      \"denoise_use_normal\": " << (settings.denoiseUseNormal ? "true" : "false") << ",\n";
+    if (output) {
+        out << "      \"denoise_applied_albedo\": "
+            << (settings.denoiseEnabled && output->denoiseAppliedAlbedo ? "true" : "false") << ",\n";
+        out << "      \"denoise_applied_normal\": "
+            << (settings.denoiseEnabled && output->denoiseAppliedNormal ? "true" : "false") << ",\n";
+    }
     out << "      \"svgf_denoise_enabled\": " << (settings.svgfDenoiseEnabled ? "true" : "false") << ",\n";
     out << "      \"svgf_denoise_direct\": " << (settings.svgfDenoiseDirect ? "true" : "false") << ",\n";
     out << "      \"svgf_denoise_indirect\": " << (settings.svgfDenoiseIndirect ? "true" : "false") << "\n";
@@ -6035,7 +6102,6 @@ void WriteRenderSettingsObjectJson(std::ostream& out,
     out << "    \"resource_policy\": {\n";
     out << "      \"budget_policy\": \"" << BudgetPolicyLabel(options.budgetPolicy) << "\",\n";
     out << "      \"pilot_mode\": \"" << PilotModeLabel(options.pilotMode) << "\",\n";
-    out << "      \"texture_max_dim\": " << (options.textureMaxDimSet ? options.textureMaxDim : 0u) << ",\n";
     out << "      \"max_texture_bytes\": " << (options.maxTextureBytesSet ? options.maxTextureBytes : 0u) << "\n";
     out << "    }\n";
     out << "  }\n";
@@ -6184,18 +6250,65 @@ void WriteSssWalkJson(std::ostream& out, const HeadlessRenderOutput& output) {
     out << "    \"sss_walk\": {\"walks\": " << v[st::kSssWalkStatWalks] << ", \"exits\": " << v[st::kSssWalkStatExits]
         << ", \"open_mesh\": " << v[st::kSssWalkStatOpenMesh] << ", \"absorbed\": " << v[st::kSssWalkStatAbsorbed]
         << ", \"step_limit\": " << v[st::kSssWalkStatStepLimit]
+        << ", \"roulette\": " << v[st::kSssWalkStatRoulette]
         << ", \"open_mesh_percent\": " << percent(v[st::kSssWalkStatOpenMesh], v[st::kSssWalkStatWalks])
         << ", \"step_limit_percent\": " << percent(v[st::kSssWalkStatStepLimit], v[st::kSssWalkStatWalks])
-        << ", \"sss_max_steps\": " << perf.sssMaxSteps << ", \"materials\": [";
+        << ", \"roulette_percent\": " << percent(v[st::kSssWalkStatRoulette], v[st::kSssWalkStatWalks])
+        << ", \"sss_max_steps\": " << perf.sssMaxSteps
+        << ", \"walk_roulette\": " << (perf.sssWalkRoulette ? "true" : "false")
+        << ", \"walk_roulette_cap\": " << perf.sssWalkRouletteCap
+        << ", \"materials\": [";
     for (size_t i = 0; i < perf.sssWalkMaterials.size(); ++i) {
         const auto& m = perf.sssWalkMaterials[i];
         out << (i > 0 ? ", " : "") << "{\"name\": \"" << JsonEscape(m.material)
             << "\", \"walks\": " << m.stats[st::kSssWalkStatWalks] << ", \"exits\": " << m.stats[st::kSssWalkStatExits]
             << ", \"open_mesh\": " << m.stats[st::kSssWalkStatOpenMesh]
             << ", \"absorbed\": " << m.stats[st::kSssWalkStatAbsorbed]
-            << ", \"step_limit\": " << m.stats[st::kSssWalkStatStepLimit] << "}";
+            << ", \"step_limit\": " << m.stats[st::kSssWalkStatStepLimit]
+            << ", \"roulette\": " << m.stats[st::kSssWalkStatRoulette] << "}";
     }
     out << "]},\n";
+}
+
+// Path-ray alpha holes use no depth up to kPathAlphaHoleTraceLimit (64) per trace on every backend; the next hole of
+// that trace uses a depth. Such a path loses that bounce and can end at the depth limit with no light: a bias, so the
+// count is always in the log and the metadata.
+void WriteAlphaHoleLimitJson(std::ostream& out, const HeadlessRenderOutput& output) {
+    out << "    \"alpha_hole_limit_count\": ";
+    if (output.pbrMetrics.available) {
+        out << output.pbrMetrics.alphaHoleLimitCount;
+    } else {
+        out << "null";
+    }
+    out << ",\n";
+}
+
+void PrintAlphaHoleLimitLine(const HeadlessRenderOutput& output) {
+    if (!output.pbrMetrics.available) {
+        std::cout << "[AlphaHole] limit count unavailable for this backend" << std::endl;
+        return;
+    }
+    std::cout << "[AlphaHole] holes past the limit of 64 per trace (each used a depth, a bias): "
+              << output.pbrMetrics.alphaHoleLimitCount << std::endl;
+}
+
+// The software alpha-aware shadow loop (O71): the wavefront software shadow kernels and the PT_DEBUG_TOOLS software
+// sites. Running out of origin attempts counts the step as no hit (light may leak past the receiver), and running out
+// of kMaxAlphaShadowSkips counts the ray as occluded, so both are always in the log. The software megakernel's own
+// loop does not count here.
+void PrintSoftwareShadowLoopLine(const CliOptions& options, const HeadlessRenderOutput& output) {
+    if (options.backend != HeadlessBackend::Metal) {
+        return;
+    }
+    if (!output.pbrMetrics.available) {
+        std::cout << "[ShadowLoop] software shadow loop counts unavailable for this run" << std::endl;
+        return;
+    }
+    std::cout << "[ShadowLoop] wavefront software shadows retraced after the probe hit the receiver="
+              << output.pbrMetrics.wavefrontShadowOriginRetraceCount
+              << " originAttemptsUsedUp(counted unoccluded)=" << output.pbrMetrics.shadowOriginAttemptsUsedUpCount
+              << " alphaSkipLimitUsedUp(counted occluded)=" << output.pbrMetrics.shadowAlphaSkipsUsedUpCount
+              << " (software megakernel loop not counted)" << std::endl;
 }
 
 void PrintSssWalkLine(const HeadlessRenderOutput& output) {
@@ -6207,22 +6320,43 @@ void PrintSssWalkLine(const HeadlessRenderOutput& output) {
     }
     std::cout << "[SSS] random walks=" << v[st::kSssWalkStatWalks] << " exits=" << v[st::kSssWalkStatExits]
               << " openMesh=" << v[st::kSssWalkStatOpenMesh] << " absorbed=" << v[st::kSssWalkStatAbsorbed]
-              << " stepLimit=" << v[st::kSssWalkStatStepLimit] << " (sssMaxSteps=" << perf.sssMaxSteps
-              << "; openMesh and stepLimit walks end their path with no light)" << std::endl;
+              << " stepLimit=" << v[st::kSssWalkStatStepLimit];
+    if (perf.sssWalkRoulette && perf.sssWalkRouletteCap > perf.sssMaxSteps) {
+        // A roulette ending is paid for by the weight n / K of the walks that exit on a segment n past the soft
+        // limit K. The firefly clamps act on that weight, and SubsurfaceWalkRouletteDiagnostics names them and the
+        // cap's rule before the run.
+        std::cout << " roulette=" << v[st::kSssWalkStatRoulette] << " (sssWalkRoulette=1: soft limit sssMaxSteps="
+                  << perf.sssMaxSteps << ", cap " << perf.sssWalkRouletteCap
+                  << " segments; a walk that exits on segment n past the soft limit carries the weight n / "
+                  << perf.sssMaxSteps
+                  << " for the walks the roulette ended, and the firefly clamps can cut that weight; a walk still "
+                     "inside its mesh at the cap is counted in stepLimit; openMesh and stepLimit walks end their "
+                     "path with no light)"
+                  << std::endl;
+    } else if (perf.sssWalkRoulette) {
+        std::cout << " roulette=" << v[st::kSssWalkStatRoulette]
+                  << " (sssWalkRoulette=1 has no effect: the roulette's cap is not above sssMaxSteps="
+                  << perf.sssMaxSteps << "; openMesh and stepLimit walks end their path with no light)" << std::endl;
+    } else {
+        std::cout << " (sssMaxSteps=" << perf.sssMaxSteps
+                  << "; openMesh and stepLimit walks end their path with no light)" << std::endl;
+    }
     for (const auto& m : perf.sssWalkMaterials) {
         const std::string line = PathTracer::SubsurfaceWalkLossDiagnostic(
             m.material, m.stats[st::kSssWalkStatWalks], m.stats[st::kSssWalkStatOpenMesh],
-            m.stats[st::kSssWalkStatStepLimit], perf.sssMaxSteps);
+            m.stats[st::kSssWalkStatStepLimit], perf.sssMaxSteps, perf.sssWalkRouletteCap);
         if (!line.empty()) {
             std::cout << "[SSS] " << line << std::endl;
         }
     }
 }
 
-// Why a requested hq or hq_optimized software BVH build did not reach this run's tracing; empty when it did, or when
-// standard is requested. Read after the acceleration structures are built.
+// Why a requested hq or hq_optimized software BVH build did not reach this run's tracing; empty when it did, when
+// standard is requested, or when nothing was requested (the default applies to software tracing only). Read after
+// the acceleration structures are built.
 std::string SoftwareBvhQualityNotAppliedReason(const CliOptions& options) {
-    if (PathTracer::SoftwareBvhBuildQualitySetting() == PathTracer::SoftwareBvhBuildQuality::Standard) {
+    if (!PathTracer::SoftwareBvhBuildQualityRequested() ||
+        PathTracer::SoftwareBvhBuildQualitySetting() == PathTracer::SoftwareBvhBuildQuality::Standard) {
         return {};
     }
     if (options.backend == HeadlessBackend::Embree) {
@@ -6249,7 +6383,7 @@ std::string BuildOutputMetadataJson(const CliOptions& options,
     json << "  \"schema_version\": \"pathtracer.output_metadata.v1\",\n";
     json << "  \"milestone\": \"T_renderer_productization\",\n";
     json << "  \"sidecar_write_policy\": \"atomic_temp_rename\",\n";
-    WriteRenderSettingsObjectJson(json, options, settings, output.samples, outputPath);
+    WriteRenderSettingsObjectJson(json, options, settings, output.samples, outputPath, &output);
     json << ",\n";
     const uint32_t exactPointCount = resources.zeroRadiusReferencePointLightCount();
     const uint32_t stochasticAnalyticCount = resources.analyticLightCount(true);
@@ -6272,6 +6406,10 @@ std::string BuildOutputMetadataJson(const CliOptions& options,
          << output.pbrMetrics.spectralWavelengthChannelSampleCount
          << ", \"spectral_collapse_count\": " << output.pbrMetrics.spectralCollapseCount
          << ", \"dispersion_event_count\": " << output.pbrMetrics.spectralDispersionEventCount << "},\n";
+    // The O52 band counters are whole-render totals, written in every run (also without --pbrMetrics).
+    json << "  \"hardware_band_rejection_count\": " << output.pbrMetrics.hardwareBandRejectionCount << ",\n";
+    json << "  \"hardware_band_budget_spent_count\": " << output.pbrMetrics.hardwareBandBudgetSpentCount << ",\n";
+    json << "  \"hardware_band_segment_clamp_count\": " << output.pbrMetrics.hardwareBandSegmentClampCount << ",\n";
     json << "  \"timing\": {\"total_seconds\": " << output.totalSeconds
          << ", \"avg_ms_per_sample\": " << output.avgMsPerSample << "},\n";
     json << "  \"device_capabilities\": {\n";
@@ -6294,6 +6432,7 @@ std::string BuildOutputMetadataJson(const CliOptions& options,
     json << "    \"shader_directory\": \""
          << JsonEscape(PathTracer::ResolvedShaderDirectory()) << "\",\n";
     WriteSssWalkJson(json, output);
+    WriteAlphaHoleLimitJson(json, output);
     json << "    \"wavefront_direct_light_fallback\": \""
          << JsonEscape(output.performance.wavefrontDirectLightFallback) << "\",\n";
     json << "    \"volume_direct_light_fallback\": \""
@@ -6347,6 +6486,32 @@ std::string BuildOutputMetadataJson(const CliOptions& options,
         json << "    \"requested_build_quality\": \""
              << PathTracer::SoftwareBvhBuildQualityName(PathTracer::SoftwareBvhBuildQualitySetting()) << "\",\n";
         json << "    \"not_applied\": \"" << JsonEscape(reason) << "\"\n";
+        json << "  },\n";
+    }
+    if (output.repeatCheck.ran) {
+        // --repeatCheck: renders 2..N of this frame in the same process against render 1, bit for bit.
+        const auto& report = output.repeatCheck;
+        json << "  \"repeat_check\": {\n";
+        json << "    \"renders\": " << report.renders << ",\n";
+        json << "    \"differing_repeats\": " << report.differingRepeats << ",\n";
+        json << "    \"tile_size\": {\"width\": " << HeadlessRenderOutput::RepeatCheckReport::kTileWidth
+             << ", \"height\": " << HeadlessRenderOutput::RepeatCheckReport::kTileHeight << "},\n";
+        json << "    \"live_feature_gates\": \"" << JsonEscape(report.liveFeatureGates) << "\",\n";
+        json << "    \"repeats\": [";
+        for (size_t i = 0; i < report.repeats.size(); ++i) {
+            const auto& repeat = report.repeats[i];
+            json << (i == 0 ? "\n" : ",\n");
+            json << "      {\"render\": " << repeat.render << ", \"differing_floats\": " << repeat.differingFloats
+                 << ", \"non_finite_floats\": " << repeat.nonFiniteFloats
+                 << ", \"differing_pixels\": " << repeat.differingPixels
+                 << ", \"differing_tiles\": " << repeat.differingTiles
+                 << ", \"max_relative_difference\": " << repeat.maxRelativeDifference << ", \"tiles\": [";
+            for (size_t t = 0; t < repeat.tiles.size(); ++t) {
+                json << (t == 0 ? "" : ", ") << "[" << repeat.tiles[t].first << ", " << repeat.tiles[t].second << "]";
+            }
+            json << "]}";
+        }
+        json << (report.repeats.empty() ? "]\n" : "\n    ]\n");
         json << "  },\n";
     }
     WriteAssetPipelineReportJson(json, resources);
@@ -6444,11 +6609,10 @@ std::string BuildPartialCheckpointManifestJson(const CliOptions& options,
 
 // Sample checkpoints continue one accumulation, so every sample must depend only on its own counters and pixel.
 // Features that carry state from earlier frames (reservoirs, caches, guiding, SVGF history) are refused by name.
-std::optional<std::string> SampleCheckpointRefusal(const CliOptions& options, const PathTracer::RenderSettings& s) {
+// The settings that keep state between frames, which a frame rendered again from a reset accumulation would not see
+// as render 1 did (sample checkpoints and --repeatCheck).
+std::optional<std::string> StatefulFrameRefusal(const PathTracer::RenderSettings& s) {
     using DL = PathTracer::RenderSettings::DirectLightMode;
-    if (options.backend != HeadlessBackend::Metal) return std::string("the Embree backend");
-    if (options.outputPath.empty()) return std::string("no --output path");
-    if (options.validateRis) return std::string("--validate-ris");
     if (s.directLightMode != DL::LegacyRect && s.directLightMode != DL::BaselineEmissive && s.directLightMode != DL::Ris) {
         return std::string("directLightMode ") + DirectLightModeLabel(s.directLightMode) +
                " (only legacy, baseline_emissive and ris keep no state between frames)";
@@ -6461,6 +6625,43 @@ std::optional<std::string> SampleCheckpointRefusal(const CliOptions& options, co
     if (s.causticTransportMode != PathTracer::RenderSettings::CausticTransportMode::Off) return std::string("caustic transport");
     if (s.mlBackendMode != PathTracer::RenderSettings::MlBackendMode::Off) return std::string("the ML backend");
     return std::nullopt;
+}
+
+std::optional<std::string> SampleCheckpointRefusal(const CliOptions& options, const PathTracer::RenderSettings& s) {
+    if (options.backend != HeadlessBackend::Metal) return std::string("the Embree backend");
+    if (options.outputPath.empty()) return std::string("no --output path");
+    if (options.validateRis) return std::string("--validate-ris");
+    return StatefulFrameRefusal(s);
+}
+
+std::optional<std::string> RepeatCheckRefusal(const CliOptions& options, const PathTracer::RenderSettings& s) {
+    if (options.backend != HeadlessBackend::Metal) return std::string("the Embree backend");
+    if (options.validateRis) return std::string("--validate-ris");
+    if (options.biasCheck) return std::string("--bias-check");
+    if (options.checkpointEverySamples > 0u || options.resumeFromAccumulationState ||
+        options.resumeCheckpointJsonProvided) {
+        return std::string("sample checkpoints or resume");
+    }
+    // The ReSTIR, ReSTIR PT and radiance cache debug outputs are refused too: no audit shows that they keep no state
+    // between frames when their parent mode is off. Sample checkpoints do not refuse them. Each message names the
+    // setting and every headless source that turns it on: --renderProfile=debug and a render queue item turn on the
+    // ReSTIR debug output without its flags, so a message that named only the flags could name one the user did not
+    // pass.
+    if (s.restirDebugEnabled) {
+        return std::string("the ReSTIR debug output (the restirDebugEnabled setting, which --restirDebug, "
+                           "--restirDebugView other than beauty, --restirDebugMetricsJson, --renderProfile=debug, "
+                           "or a render queue item's restir_debug_enabled, restir_debug_view other than beauty or "
+                           "render_profile debug turns on)");
+    }
+    if (s.restirPtDebug) {
+        return std::string("the ReSTIR PT debug output (the restirPtDebug setting, which only --restirPtDebug "
+                           "turns on)");
+    }
+    if (s.radianceCacheDebug) {
+        return std::string("the radiance cache debug output (the radianceCacheDebug setting, which only "
+                           "--radianceCacheDebug turns on)");
+    }
+    return StatefulFrameRefusal(s);
 }
 
 std::string BuildTileManifestJson(const CliOptions& options,
@@ -6671,9 +6872,11 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
         return false;
     }
 
+    // RenderLoop shades the direct surface when volume transport is on (WavefrontResolvedShadeActive).
     const bool guardedShadeIndirect =
         settings.executionMode == PathTracer::RenderSettings::ExecutionMode::Wavefront &&
-        (settings.wavefrontShadeIndirectEnabled || WavefrontShadeIndirectEnabled());
+        (settings.wavefrontShadeIndirectEnabled || WavefrontShadeIndirectEnabled()) &&
+        settings.volumeTransportMode == PathTracer::RenderSettings::VolumeTransportMode::Off;
     const bool guardedShadeIndirectProbe =
         settings.executionMode == PathTracer::RenderSettings::ExecutionMode::Wavefront &&
         (settings.wavefrontShadeIndirectProbeEnabled || WavefrontShadeIndirectProbeEnabled());
@@ -6972,6 +7175,10 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
     outFile << "    \"denoise_hdr\": " << (settings.denoiseHdr ? "true" : "false") << ",\n";
     outFile << "    \"denoise_use_albedo\": " << (settings.denoiseUseAlbedo ? "true" : "false") << ",\n";
     outFile << "    \"denoise_use_normal\": " << (settings.denoiseUseNormal ? "true" : "false") << ",\n";
+    outFile << "    \"denoise_applied_albedo\": "
+            << (settings.denoiseEnabled && output.denoiseAppliedAlbedo ? "true" : "false") << ",\n";
+    outFile << "    \"denoise_applied_normal\": "
+            << (settings.denoiseEnabled && output.denoiseAppliedNormal ? "true" : "false") << ",\n";
     outFile << "    \"svgf_denoise_enabled\": " << (settings.svgfDenoiseEnabled ? "true" : "false") << ",\n";
     outFile << "    \"svgf_denoise_direct\": " << (settings.svgfDenoiseDirect ? "true" : "false") << ",\n";
     outFile << "    \"svgf_denoise_indirect\": " << (settings.svgfDenoiseIndirect ? "true" : "false") << ",\n";
@@ -7115,6 +7322,7 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
     outFile << "    \"shader_directory\": \""
             << JsonEscape(PathTracer::ResolvedShaderDirectory()) << "\",\n";
     WriteSssWalkJson(outFile, output);
+    WriteAlphaHoleLimitJson(outFile, output);
     outFile << "    \"wavefront_direct_light_fallback\": \""
             << JsonEscape(output.performance.wavefrontDirectLightFallback) << "\",\n";
     outFile << "    \"volume_direct_light_fallback\": \""
@@ -7250,16 +7458,7 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
             : 0u;
     outFile << "    \"disabled_feature_cost\": {"
             << "\"policy\":\"runtime preheats the shared pipeline set at startup and reports compile records; disabled feature per-frame allocations and dispatches are expected to stay zero or metadata-only\","
-            << "\"restir_di_disabled_dispatches\":"
-            << (!directRestirRequested
-                    ? (output.performance.restirDiInitializeDispatchCount +
-                       output.performance.restirDiInitialCandidateDispatchCount +
-                       output.performance.restirDiTemporalReuseDispatchCount +
-                       output.performance.restirDiSpatialReuseDispatchCount +
-                       output.performance.restirDiVisibilityDispatchCount +
-                       output.performance.restirDiApplyLightingDispatchCount)
-                    : 0u)
-            << ",\"path_guiding_disabled_bytes\":"
+            << "\"path_guiding_disabled_bytes\":"
             << disabledPathGuidingBytes
             << ",\"radiance_cache_disabled_bytes\":"
             << disabledRadianceCacheBytes
@@ -7297,7 +7496,6 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
             << ",\"peak_allocated_bytes\":" << output.performance.peakAllocatedBytes
             << ",\"recommended_max_working_set_bytes\":"
             << output.performance.deviceRecommendedMaxWorkingSetBytes
-            << ",\"restir_di_bytes\":" << output.performance.restirDiResourceBytesTotal
             << ",\"transport_memory_bytes\":"
             << output.performance.transportMemoryBytesTotal
             << ",\"transport_memory_private_bytes\":"
@@ -7316,9 +7514,7 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
             sceneMemory.geometryMemoryBytes +
             sceneMemory.textureAllocatedMemoryBytes +
             accelerationBytes +
-            output.performance.transportMemoryBytesTotal +
-            output.performance.wavefrontQueueBytesTotal +
-            output.performance.restirDiResourceBytesTotal;
+            output.performance.transportMemoryBytesTotal;  // Includes wavefront queues.
         const uint64_t residualBytes =
             output.performance.currentAllocatedBytes > attributedBytes
                 ? output.performance.currentAllocatedBytes - attributedBytes
@@ -7331,8 +7527,6 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
                 << ",\"acceleration_structure_bytes\":" << accelerationBytes
                 << ",\"transport_memory_bytes\":"
                 << output.performance.transportMemoryBytesTotal
-                << ",\"restir_di_graph_bytes\":"
-                << output.performance.restirDiResourceBytesTotal
                 << ",\"wavefront_queue_bytes\":"
                 << output.performance.wavefrontQueueBytesTotal
                 << ",\"unattributed_current_allocated_bytes\":"
@@ -7390,20 +7584,6 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
             << output.performance.accelerationBlasCount << ",\n";
     outFile << "    \"frame_count\": " << output.performance.frameCount << ",\n";
     outFile << "    \"total_compute_dispatch_count\": " << output.performance.totalComputeDispatchCount << ",\n";
-    outFile << "    \"restir_di_initialize_dispatch_count\": "
-            << output.performance.restirDiInitializeDispatchCount << ",\n";
-    outFile << "    \"restir_di_initial_candidate_dispatch_count\": "
-            << output.performance.restirDiInitialCandidateDispatchCount << ",\n";
-    outFile << "    \"restir_di_temporal_reuse_dispatch_count\": "
-            << output.performance.restirDiTemporalReuseDispatchCount << ",\n";
-    outFile << "    \"restir_di_spatial_reuse_dispatch_count\": "
-            << output.performance.restirDiSpatialReuseDispatchCount << ",\n";
-    outFile << "    \"restir_di_visibility_dispatch_count\": "
-            << output.performance.restirDiVisibilityDispatchCount << ",\n";
-    outFile << "    \"restir_di_apply_lighting_dispatch_count\": "
-            << output.performance.restirDiApplyLightingDispatchCount << ",\n";
-    outFile << "    \"restir_di_debug_aov_dispatch_count\": "
-            << output.performance.restirDiDebugAovDispatchCount << ",\n";
     outFile << "    \"integration_dispatch_count\": " << output.performance.integrationDispatchCount << ",\n";
     outFile << "    \"presentation_dispatch_count\": " << output.performance.presentationDispatchCount << ",\n";
     outFile << "    \"wavefront_reset_dispatch_count\": " << output.performance.wavefrontResetDispatchCount << ",\n";
@@ -7418,10 +7598,6 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
     outFile << "    \"wavefront_shadow_dispatch_count\": " << output.performance.wavefrontShadowDispatchCount << ",\n";
     outFile << "    \"wavefront_swap_dispatch_count\": " << output.performance.wavefrontSwapDispatchCount << ",\n";
     outFile << "    \"wavefront_accumulate_dispatch_count\": " << output.performance.wavefrontAccumulateDispatchCount << ",\n";
-    outFile << "    \"restir_di_resource_bytes_total\": " << output.performance.restirDiResourceBytesTotal << ",\n";
-    outFile << "    \"restir_di_reservoir_bytes_each\": " << output.performance.restirDiReservoirBytesEach << ",\n";
-    outFile << "    \"restir_di_visibility_bytes\": " << output.performance.restirDiVisibilityBytes << ",\n";
-    outFile << "    \"restir_di_debug_bytes\": " << output.performance.restirDiDebugBytes << ",\n";
     outFile << "    \"transport_memory_bytes_total\": " << output.performance.transportMemoryBytesTotal << ",\n";
     outFile << "    \"transport_memory_bytes_private\": " << output.performance.transportMemoryBytesPrivate << ",\n";
     outFile << "    \"transport_memory_bytes_shared\": " << output.performance.transportMemoryBytesShared << ",\n";
@@ -7435,13 +7611,19 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
             << output.performance.transportMemoryOwnershipGapRecordCount << ",\n";
     outFile << "    \"transport_memory_invalidated_record_count\": "
             << output.performance.transportMemoryInvalidatedRecordCount << ",\n";
-    outFile << "    \"wavefront_queue_compaction_cost_ms\": "
-            << output.performance.wavefrontQueueCompactionCostMs << ",\n";
-    outFile << "    \"wavefront_stage_gpu_time_ms\": {"
-            << "\"intersect\":" << output.performance.gpuBucketIntersectSeconds * 1000.0
-            << ",\"shade\":" << output.performance.gpuBucketShadeSeconds * 1000.0
-            << ",\"shadow\":" << output.performance.gpuBucketShadowQueueSeconds * 1000.0
-            << "},\n";
+    // null, not 0, when no encoder was timed: --gpuTiming is off by default, and timing can be unsupported or fail.
+    if (output.performance.gpuBucketTimingAvailable) {
+        outFile << "    \"wavefront_queue_compaction_cost_ms\": "
+                << output.performance.wavefrontQueueCompactionCostMs << ",\n";
+        outFile << "    \"wavefront_stage_gpu_time_ms\": {"
+                << "\"intersect\":" << output.performance.gpuBucketIntersectSeconds * 1000.0
+                << ",\"shade\":" << output.performance.gpuBucketShadeSeconds * 1000.0
+                << ",\"shadow\":" << output.performance.gpuBucketShadowQueueSeconds * 1000.0
+                << "},\n";
+    } else {
+        outFile << "    \"wavefront_queue_compaction_cost_ms\": null,\n";
+        outFile << "    \"wavefront_stage_gpu_time_ms\": null,\n";
+    }
     outFile << "    \"wavefront_stage_active_work_count\": {"
             << "\"intersect\":" << output.performance.wavefrontIntersectProcessedCount
             << ",\"shade\":" << output.performance.wavefrontShadeProcessedCount
@@ -7901,27 +8083,17 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
                 << "\",\"behavior_changed\":"
                 << (behaviorChanged ? "true" : "false") << "}";
     };
-    const uint64_t explicitRestirDiDispatches =
-        output.performance.restirDiInitializeDispatchCount +
-        output.performance.restirDiInitialCandidateDispatchCount +
-        output.performance.restirDiTemporalReuseDispatchCount +
-        output.performance.restirDiSpatialReuseDispatchCount +
-        output.performance.restirDiVisibilityDispatchCount +
-        output.performance.restirDiApplyLightingDispatchCount;
     const bool integratedExplicitRestirDi =
         output.performance.restirDiPathStatus == "explicit_megakernel_integrated" ||
         output.performance.restirDiPathStatus == "explicit_wavefront";
-    const uint64_t explicitRestirDiActivity =
-        explicitRestirDiDispatches +
-        (integratedExplicitRestirDi ? 1u : 0u);
+    const uint64_t explicitRestirDiActivity = (integratedExplicitRestirDi ? 1u : 0u);
     const std::string restirDiSelectedPath = !directRestirRequested
         ? std::string("disabled")
         : (integratedExplicitRestirDi
                ? std::string("explicit_integrated")
                : (!output.performance.restirDiPathStatus.empty()
                ? output.performance.restirDiPathStatus
-               : (explicitRestirDiDispatches > 0u ? std::string("explicit_d_graph")
-                                                  : std::string("fused_reference_path"))));
+               : std::string("fused_reference_path")));
     // Homogeneous volumes run ReSTIR DI as baseline_emissive on Metal (RestirDiDemotedByVolume); the path status is
     // then volume_baseline_emissive.
     const bool volumeRestirDiDisabled = volumeModesDemoted && PathTracer::RestirDiDemotedByVolume(settings);
@@ -7931,13 +8103,15 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
         ? std::string("ReSTIR DI does not run with homogeneous volume transport (its reservoirs carry no medium "
                       "state); baseline_emissive renders instead")
         : (integratedExplicitRestirDi
-               ? std::string("explicit integrated direct-light stage selected")
-               : (explicitRestirDiDispatches > 0u
-                      ? std::string("explicit D graph dispatched")
-                      : (output.performance.restirDiPathStatus == "fused_megakernel_wavefront_fallback"
-                             ? std::string("the wavefront fell back to the megakernel, which has no wavefront "
-                                           "explicit stage; the megakernel's fused direct light selected")
-                             : std::string("explicit D graph did not dispatch; fused/reference path selected"))));
+               ? (output.performance.restirDiPathStatus == "explicit_megakernel_integrated"
+                      ? std::string("explicit request on the megakernel: the hybrid's integrated stage selected, "
+                                    "the same stage the megakernel runs without the request")
+                      : std::string("explicit integrated direct-light stage selected"))
+               : (output.performance.restirDiPathStatus == "fused_megakernel_wavefront_fallback"
+                      ? std::string("the wavefront fell back to the megakernel, which has no wavefront "
+                                    "explicit stage; the megakernel's fused direct light selected")
+                      : std::string("the wavefront's explicit stage did not run (the hybrid on the megakernel "
+                                    "runs its integrated stage either way); fused/reference path selected")));
     writeFallbackReport("traversal",
                         "configured_intersection_provider",
                         output.performance.hardwareRaytracingActive
@@ -8107,6 +8281,20 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
                         wavefrontMegakernelFallback ? 1u : 0u,
                         "wavefront",
                         wavefrontMegakernelFallback);
+    const bool wavefrontMneeInert =
+        options.backend == HeadlessBackend::Metal &&
+        settings.executionMode == PathTracer::RenderSettings::ExecutionMode::Wavefront &&
+        !wavefrontMegakernelFallback &&
+        settings.enableMnee;
+    writeFallbackReport("wavefront_mnee",
+                        settings.enableMnee ? "enabled" : "disabled",
+                        wavefrontMneeInert ? "ignored_on_wavefront" : "unchanged",
+                        wavefrontMneeInert
+                            ? "enableMnee has no effect on the wavefront: bounce MNEE runs on the megakernel and on Embree only"
+                            : "no wavefront MNEE fallback required",
+                        wavefrontMneeInert ? 1u : 0u,
+                        "wavefront",
+                        wavefrontMneeInert);
     outFile << "],\n";
     outFile << "  \"renderer\": {\n";
     outFile << "    \"available\": " << (output.pbrMetrics.available ? "true" : "false") << ",\n";
@@ -8120,6 +8308,12 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
                        static_cast<double>(totalSamples))
                     : 0.0)
             << ",\n";
+    outFile << "    \"hardware_band_rejection_count\": "
+            << output.pbrMetrics.hardwareBandRejectionCount << ",\n";
+    outFile << "    \"hardware_band_budget_spent_count\": "
+            << output.pbrMetrics.hardwareBandBudgetSpentCount << ",\n";
+    outFile << "    \"hardware_band_segment_clamp_count\": "
+            << output.pbrMetrics.hardwareBandSegmentClampCount << ",\n";
     outFile << "    \"spec_nee_env_added_count\": "
             << output.pbrMetrics.specNeeEnvAddedCount << ",\n";
     outFile << "    \"spec_nee_rect_added_count\": "
@@ -8130,16 +8324,17 @@ bool WritePbrMetricsJson(const fs::path& jsonPath,
             << output.pbrMetrics.mneeEnvAttemptCount << ",\n";
     outFile << "    \"mnee_env_added_count\": "
             << output.pbrMetrics.mneeEnvAddedCount << ",\n";
-    outFile << "    \"mnee_env_chain_unsupported_count\": "
-            << output.pbrMetrics.mneeEnvChainUnsupportedCount << ",\n";
-    outFile << "    \"mnee_env_chain_non_delta_block_count\": "
-            << output.pbrMetrics.mneeEnvChainNonDeltaBlockCount << ",\n";
-    outFile << "    \"mnee_env_chain_sample_reject_count\": "
-            << output.pbrMetrics.mneeEnvChainSampleRejectCount << ",\n";
-    outFile << "    \"mnee_env_chain_weight_reject_count\": "
-            << output.pbrMetrics.mneeEnvChainWeightRejectCount << ",\n";
-    outFile << "    \"mnee_env_chain_max_bounce_count\": "
-            << output.pbrMetrics.mneeEnvChainMaxBounceCount << ",\n";
+    // The software alpha-aware shadow loop (O71). Embree does not fill these; its [EmbreeO58] line has its own.
+    const bool metalShadowLoopStats = options.backend == HeadlessBackend::Metal && output.pbrMetrics.available;
+    const auto shadowLoopCount = [&](uint64_t value) {
+        return metalShadowLoopStats ? std::to_string(value) : std::string("null");
+    };
+    outFile << "    \"wavefront_shadow_origin_retrace_count\": "
+            << shadowLoopCount(output.pbrMetrics.wavefrontShadowOriginRetraceCount) << ",\n";
+    outFile << "    \"shadow_origin_attempts_used_up_count\": "
+            << shadowLoopCount(output.pbrMetrics.shadowOriginAttemptsUsedUpCount) << ",\n";
+    outFile << "    \"shadow_alpha_skips_used_up_count\": "
+            << shadowLoopCount(output.pbrMetrics.shadowAlphaSkipsUsedUpCount) << ",\n";
     outFile << "    \"mnee_rect_added_count\": "
             << output.pbrMetrics.mneeRectAddedCount << ",\n";
     outFile << "    \"mnee_contribution_count\": "
@@ -8629,7 +8824,13 @@ bool WriteDirectLightAuditJson(const fs::path& jsonPath,
     outFile << "  \"uv0\": [" << auditDump.uv0.x << ", " << auditDump.uv0.y << "],\n";
     writeFloat3("base_color", auditDump.baseColor, true);
     outFile << "  \"roughness\": " << auditDump.roughness << ",\n";
-    outFile << "  \"base_color_lod\": " << auditDump.baseColorLod << ",\n";
+    outFile << "  \"base_color_lod_available\": "
+            << (auditDump.baseColorLodAvailable ? "true" : "false") << ",\n";
+    if (auditDump.baseColorLodAvailable) {
+        outFile << "  \"base_color_lod\": " << auditDump.baseColorLod << ",\n";
+    } else {
+        outFile << "  \"base_color_lod\": null,\n";
+    }
     outFile << "  \"base_color_texture_index\": " << auditDump.baseColorTextureIndex << ",\n";
     outFile << "  \"diffuse_occlusion\": " << auditDump.diffuseOcclusion << ",\n";
     outFile << "  \"pbr_params\": [" << auditDump.pbrParams.x << ", "
@@ -8951,17 +9152,14 @@ void PrintPbrMetricsSummary(const ImagePbrMetrics& imageMetrics,
                   << " radianceNaNInf=" << output.pbrMetrics.radianceNanInfCount
                   << " clampEvents=" << output.pbrMetrics.clampEventCount
                   << " clampRatio=" << clampRatio
+                  << " hwAlphaHoleBand(rejections=" << output.pbrMetrics.hardwareBandRejectionCount
+                  << ",budgetSpent=" << output.pbrMetrics.hardwareBandBudgetSpentCount
+                  << ",segmentClamps=" << output.pbrMetrics.hardwareBandSegmentClampCount << ")"
                   << " specNee(env=" << output.pbrMetrics.specNeeEnvAddedCount
                   << ",rect=" << output.pbrMetrics.specNeeRectAddedCount << ")"
                   << " mnee(eligible=" << output.pbrMetrics.mneeEligibleCount
                   << ",envAttempt=" << output.pbrMetrics.mneeEnvAttemptCount
                   << ",envAdded=" << output.pbrMetrics.mneeEnvAddedCount
-                  << ",envChain[unsupported=" << output.pbrMetrics.mneeEnvChainUnsupportedCount
-                  << ",nonDelta=" << output.pbrMetrics.mneeEnvChainNonDeltaBlockCount
-                  << ",sampleReject=" << output.pbrMetrics.mneeEnvChainSampleRejectCount
-                  << ",weightReject=" << output.pbrMetrics.mneeEnvChainWeightRejectCount
-                  << ",maxBounce=" << output.pbrMetrics.mneeEnvChainMaxBounceCount
-                  << "]"
                   << ",rect=" << output.pbrMetrics.mneeRectAddedCount
                   << ",contrib=" << output.pbrMetrics.mneeContributionCount << ")"
                   << " restirDiRegir(candidates="
@@ -9575,9 +9773,12 @@ int main(int argc, const char** argv) {
         PathTracer::TextureLoadPolicy textureLoadPolicy{};
         textureLoadPolicy.policy = options.budgetPolicy;
         textureLoadPolicy.pilotMode = options.pilotMode;
-        textureLoadPolicy.maxDimension = options.textureMaxDimSet ? options.textureMaxDim : 0u;
         textureLoadPolicy.maxTextureBytes = options.maxTextureBytesSet ? options.maxTextureBytes : 0u;
         sceneResources.setTextureLoadPolicy(textureLoadPolicy);
+        if (!useMetalSceneContext && textureLoadPolicy.maxTextureBytes > 0u) {
+            std::cerr << "[LargeScene] --max-texture-bytes applies to Metal texture loads only: the Embree backend "
+                         "reads every texture on the CPU and ignores the byte budget" << std::endl;
+        }
         PathTracer::RenderSettings settings{};
 
         bool sceneLoaded = false;
@@ -9621,9 +9822,10 @@ int main(int argc, const char** argv) {
                       << PathTracer::RadianceCacheRefusalMessage(refusal) << ". The cache is off for this render."
                       << std::endl;
         }
-        // restir_di's explicit passes on the megakernel are screen passes that read no material textures, normal
-        // maps or occlusion and give wrong light (0.0625 of the exact value on an analytic case): refused, not run.
-        // The wavefront's explicit stage, the hybrid's on the megakernel and the fused restir_di are exact. The test
+        // restir_di has no explicit stage on the megakernel: the screen passes that ran there read no material
+        // textures, normal maps or occlusion, gave wrong light (0.0625 of the exact value on an analytic case) and
+        // are deleted. The request is refused, not run. The wavefront's explicit stage, the hybrid's on the
+        // megakernel and the fused restir_di are exact. The test
         // mirrors RenderLoop's (PT_RESTIR_DI_VALIDATE_FUSED_REFERENCE keeps the fused path, homogeneous volumes render
         // baseline_emissive instead of restir_di, --validate-ris and --bias-check render their own modes) and runs
         // before the acceleration structures build.
@@ -9632,8 +9834,8 @@ int main(int argc, const char** argv) {
             settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RestirDi &&
             settings.volumeTransportMode != PathTracer::RenderSettings::VolumeTransportMode::Homogeneous &&
             settings.restirDebugEnabled && !EnvFlagEnabled("PT_RESTIR_DI_VALIDATE_FUSED_REFERENCE")) {
-            std::cerr << "[ReSTIR DI] the explicit passes are not supported on the megakernel: its screen passes "
-                         "ignore material textures, normal maps and occlusion. They are on through --restirDebug=1, "
+            std::cerr << "[ReSTIR DI] the explicit passes are not supported on the megakernel: restir_di has no "
+                         "explicit stage there. They are on through --restirDebug=1, "
                          "a --restirDebugView other than beauty, --restirDebugMetricsJson or --profile=debug. Use "
                          "--executionMode=wavefront for the explicit passes, or restir_di without them; refusing to "
                          "render." << std::endl;
@@ -9909,6 +10111,9 @@ int main(int argc, const char** argv) {
         EnsureSceneDirectiveAssetPipelineReport(options, sceneManager, sceneResources);
         PrintEmissiveInventoryReport(sceneResources);
         PrintSubsurfaceMaterialReport(sceneResources, settings);
+        if (options.backend == HeadlessBackend::Metal) {
+            PrintSubsurfaceWalkRouletteReport(settings);
+        }
 
         const bool explicitSwrt =
             (options.enableSoftwareRayTracingSet && options.enableSoftwareRayTracing) ||
@@ -10102,7 +10307,10 @@ int main(int argc, const char** argv) {
         }
         // Both backends refuse the same spectral combinations (Embree runs spectral transport since EP11).
         {
-            const std::string spectralRefusal = PathTracer::SpectralUnsupportedCombination(settings);
+            std::string spectralRefusal = PathTracer::SpectralUnsupportedCombination(settings);
+            if (spectralRefusal == "enableSpecularNee=1") {
+                spectralRefusal += " (pass --enableSpecularNee=0)";  // the text and metadata headless always wrote
+            }
             if (!spectralRefusal.empty()) {
                 std::cerr << "spectral mode does not support " << spectralRefusal
                           << "; refusing to render instead of substituting it." << std::endl;
@@ -10162,6 +10370,20 @@ int main(int argc, const char** argv) {
                                     renderOutput,
                                     renderError);
         };
+
+        if (options.repeatCheckRenders > 0u) {
+            if (auto refusal = RepeatCheckRefusal(options, settings)) {
+                std::cerr << "[RepeatCheck] --repeatCheck is refused with " << *refusal << "." << std::endl;
+                return 2;
+            }
+            HeadlessRepeatCheckOptions repeatOptions;
+            repeatOptions.renders = options.repeatCheckRenders;
+            std::string repeatError;
+            if (!renderer->setRepeatCheckOptions(repeatOptions, repeatError)) {
+                std::cerr << "[RepeatCheck] " << repeatError << std::endl;
+                return 2;
+            }
+        }
 
         if (options.validateRis) {
             if (options.backend != HeadlessBackend::Metal) {
@@ -10248,6 +10470,7 @@ int main(int argc, const char** argv) {
                 return outputDir / filename.str();
             };
 
+            bool keptRenderer = false;
             auto renderModeSeries = [&](PathTracer::RenderSettings::DirectLightMode mode,
                                         uint32_t risM,
                                         std::vector<float>& accum,
@@ -10255,7 +10478,12 @@ int main(int argc, const char** argv) {
                                         std::vector<double>& sumSqLuma,
                                         double& totalSeconds,
                                         const char* label) -> bool {
-                for (uint32_t frame = 0u; frame < frames; ++frame) {
+                // The first call of each mode pays that mode's one-time costs (the renderer build, and pipelines
+                // built on first use): one discarded warm-up frame keeps them out of the mode's average frame time.
+                const uint32_t warmUpFrames = keptRenderer ? 1u : 0u;
+                for (uint32_t call = 0u; call < warmUpFrames + frames; ++call) {
+                    const bool warmUp = call < warmUpFrames;
+                    const uint32_t frame = warmUp ? 0u : call - warmUpFrames;
                     PathTracer::RenderSettings frameSettings = settings;
                     frameSettings.directLightMode = mode;
                     frameSettings.risCandidateCount = risM;
@@ -10263,9 +10491,12 @@ int main(int argc, const char** argv) {
                     HeadlessRenderOutput frameOutput;
                     std::string frameError;
                     if (!runHeadlessRender(frameSettings, 1u, frameOutput, frameError)) {
-                        std::cerr << "--validate-ris " << label << " frame " << frame
+                        std::cerr << "--validate-ris " << label << (warmUp ? " warm-up" : "") << " frame " << frame
                                   << " failed: " << frameError << std::endl;
                         return false;
+                    }
+                    if (warmUp) {
+                        continue;
                     }
                     totalSeconds += frameOutput.totalSeconds;
                     if (!accumulateFrame(frameOutput.linearRGB, accum, sumLuma, sumSqLuma, label)) {
@@ -10275,6 +10506,18 @@ int main(int argc, const char** argv) {
                 return true;
             };
 
+            // One renderer for every frame of both modes: a renderer per frame compiled the shaders 2 x frames times
+            // and, with O88's releases, still grew the process by about 40 MB per renderer (about 9 MB with O78's
+            // autorelease pool). Each frame still sets its own mode and seed and clears the accumulation, so the
+            // frames are the same as from new renderers.
+            keptRenderer = renderer->setRendererReuse(true);
+            if (keptRenderer) {
+                std::cout << "[validate-ris] Renderer: one kept for all frames of both modes, after one discarded "
+                             "warm-up frame per mode"
+                          << std::endl;
+            } else {
+                std::cout << "[validate-ris] Renderer: a new one per frame (the backend keeps none)" << std::endl;
+            }
             if (!renderModeSeries(PathTracer::RenderSettings::DirectLightMode::BaselineEmissive,
                                   1u,
                                   baselineAccum,
@@ -10293,6 +10536,7 @@ int main(int argc, const char** argv) {
                                   "ris")) {
                 return 1;
             }
+            renderer->setRendererReuse(false);
 
             for (float& v : baselineAccum) {
                 v /= static_cast<float>(frames);
@@ -10587,6 +10831,8 @@ int main(int argc, const char** argv) {
                       << " hdr=" << (settings.denoiseHdr ? "1" : "0")
                       << " useAlbedo=" << (settings.denoiseUseAlbedo ? "1" : "0")
                       << " useNormal=" << (settings.denoiseUseNormal ? "1" : "0")
+                      << " appliedAlbedo=" << (output.denoiseAppliedAlbedo ? "1" : "0")
+                      << " appliedNormal=" << (output.denoiseAppliedNormal ? "1" : "0")
                       << " fireflyClampStage=per_sample_contribution"
                       << " fireflyClampMode=" << (!settings.fireflyClampEnabled ? "off" :
                           settings.fireflyClampMode == PathTracer::RenderSettings::FireflyClampMode::MaxComponent
@@ -10598,7 +10844,9 @@ int main(int argc, const char** argv) {
                       << std::endl;
         }
         // The clamp is a bias: name how often it cut a contribution or a path throughput, summed over every frame of
-        // this run (both backends count the same clamp calls).
+        // the render, also across a checkpoint resume (the state file carries the count). Every executor and backend
+        // counts the clamp calls of the contributions it adds: a light sample counts only if its shadow ray is
+        // unoccluded.
         if (settings.fireflyClampEnabled && output.pbrMetrics.available) {
             const uint64_t paths = static_cast<uint64_t>(output.width) * static_cast<uint64_t>(output.height) *
                                    static_cast<uint64_t>(output.samples);
@@ -10912,6 +11160,8 @@ int main(int argc, const char** argv) {
                   << " in " << std::fixed << std::setprecision(2) << output.totalSeconds << " s"
                   << " (~" << std::setprecision(3) << output.avgMsPerSample << " ms/sample)." << std::endl;
         PrintSssWalkLine(output);
+        PrintAlphaHoleLimitLine(output);
+        PrintSoftwareShadowLoopLine(options, output);
         if (output.performance.available) {
             std::cout << "[Perf] gpu=" << std::fixed << std::setprecision(2)
                       << output.performance.totalGpuSeconds << " s"
@@ -10932,13 +11182,6 @@ int main(int argc, const char** argv) {
                           << std::endl;
             }
             std::cout << "[Perf] dispatches total=" << output.performance.totalComputeDispatchCount
-                      << " restirDiInit=" << output.performance.restirDiInitializeDispatchCount
-                      << " restirDiInitial=" << output.performance.restirDiInitialCandidateDispatchCount
-                      << " restirDiTemporal=" << output.performance.restirDiTemporalReuseDispatchCount
-                      << " restirDiSpatial=" << output.performance.restirDiSpatialReuseDispatchCount
-                      << " restirDiVisibility=" << output.performance.restirDiVisibilityDispatchCount
-                      << " restirDiApply=" << output.performance.restirDiApplyLightingDispatchCount
-                      << " restirDiDebugAov=" << output.performance.restirDiDebugAovDispatchCount
                       << " integration=" << output.performance.integrationDispatchCount
                       << " present=" << output.performance.presentationDispatchCount
                       << " wf(reset=" << output.performance.wavefrontResetDispatchCount
@@ -10996,6 +11239,12 @@ int main(int argc, const char** argv) {
             std::cout << "Output written to: " << outputFsPath << std::endl;
         }
 
+        if (output.repeatCheck.ran && output.repeatCheck.differingRepeats > 0u) {
+            std::cerr << "[RepeatCheck] ERROR: " << output.repeatCheck.differingRepeats << " of "
+                      << (output.repeatCheck.renders - 1u)
+                      << " repeat render(s) differ from render 1 in this process (exit 3)." << std::endl;
+            return 3;
+        }
         return 0;
     }
 }

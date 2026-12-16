@@ -37,6 +37,7 @@
 #include "renderer/Accumulation.h"
 #include "renderer/BvhBuilder.h"
 #include "renderer/DenoiserContext.h"
+#include "renderer/FrameGapEvents.h"
 #include "renderer/ImageWriter.h"
 #include "renderer/MetalContext.h"
 #include "renderer/Pipelines.h"
@@ -48,8 +49,12 @@
 #include "renderer/RenderLoop.h"
 #include "renderer/RenderSettings.h"
 #include "renderer/SettingsUtils.h"
+#include "renderer/SpectralSensor.h"
 #include "renderer/TraversalService.h"
 #include "renderer/UIOverlay.h"
+#include "renderer/UniformBuilder.h"
+#include "shared/cpp_prelude.h"      // shaders/shared, compiled as C++ (EP8)
+#include "shared/source_features.h"
 
 #ifndef PATH_TRACER_ENABLE_OIDN
 #define PATH_TRACER_ENABLE_OIDN 0
@@ -81,11 +86,12 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 2.0f * kPi;
 constexpr float kCameraPitchLimitRadians = 89.9f * (kPi / 180.0f);
 constexpr float kCameraSmoothingCutoffHz = 12.0f;
-constexpr uint32_t kInteractiveTextureMaxDimension = 1024u;
+// The window's texture byte budget (O85, Dario 14 Dec 2026): 15 % of the device's recommended working set, at
+// least 512 MiB and at most 8 GiB. The panel shows the maps it skips.
 constexpr uint64_t kInteractiveTextureBudgetMinBytes = 512ull * 1024ull * 1024ull;
 constexpr uint64_t kInteractiveTextureBudgetFallbackBytes = 1024ull * 1024ull * 1024ull;
-constexpr uint64_t kInteractiveTextureBudgetMaxBytes = 2ull * 1024ull * 1024ull * 1024ull;
-constexpr double kInteractiveTextureBudgetFraction = 0.08;
+constexpr uint64_t kInteractiveTextureBudgetMaxBytes = 8ull * 1024ull * 1024ull * 1024ull;
+constexpr double kInteractiveTextureBudgetFraction = 0.15;
 constexpr double kInteractiveSceneWorkingSetFraction = 0.80;
 constexpr uint64_t kExclusiveActiveSceneBytes = 768ull * 1024ull * 1024ull;
 constexpr uint64_t kExclusiveActiveGeometryBytes = 384ull * 1024ull * 1024ull;
@@ -308,7 +314,6 @@ inline PathTracer::TextureLoadPolicy MakeInteractiveTextureLoadPolicy(id<MTLDevi
     PathTracer::TextureLoadPolicy policy{};
     policy.policy = PathTracer::TextureBudgetPolicy::Warn;
     policy.pilotMode = PathTracer::PilotMode::FullClamped;
-    policy.maxDimension = kInteractiveTextureMaxDimension;
 
     const uint64_t recommendedBytes = DeviceRecommendedWorkingSetBytes(device);
     if (recommendedBytes > 0u) {
@@ -367,6 +372,15 @@ inline bool InteractiveStatsEnabled() {
 inline bool WavefrontShadeIndirectEnabled() {
     static const bool enabled = EnvFlagEnabled("PT_ENABLE_WAVEFRONT_SHADE_INDIRECT");
     return enabled;
+}
+
+// RenderLoop's rule for the resolved-surface shade (WavefrontResolvedShadeActive in RenderLoop.mm): the setting or
+// PT_ENABLE_WAVEFRONT_SHADE_INDIRECT, with volume transport off. The window's shade wait must predict the same
+// pipeline; with the setting alone, the environment flag made the first frame compile the resolved shade on the
+// window's thread.
+inline bool WavefrontResolvedShadeRequested(const PathTracer::RenderSettings& settings) {
+    return (settings.wavefrontShadeIndirectEnabled || WavefrontShadeIndirectEnabled()) &&
+           settings.volumeTransportMode == PathTracer::RenderSettings::VolumeTransportMode::Off;
 }
 
 inline bool WavefrontShadeIndirectProbeEnabled() {
@@ -509,13 +523,27 @@ inline bool InteractiveTransportHeavySceneSwitch(const PathTracer::RenderSetting
            settings.svgfDenoiseEnabled;
 }
 
+// The window's [Viewport] max depth line (O86). It is printed once the scene's settings are active: at the activation
+// of a staged load, after the startup scene's load, and when the procedural scene becomes active. A staged load that
+// fails or is cancelled prints none (O86b).
+inline void LogViewportMaxDepth(const PathTracer::RenderSettings& settings, const std::string& sceneId) {
+    NSLog(@"[Viewport] max depth %u from %s (viewport depth %u, preset %s), scene '%s'",
+          settings.maxDepth,
+          settings.maxDepthFromScene ? "the scene's maxDepth token" : "the viewport; the scene sets no maxDepth",
+          settings.viewportMaxDepth,
+          ViewportQualityPresetName(settings.viewportQualityPreset),
+          sceneId.c_str());
+}
+
 inline void PreserveViewportQualityAfterInteractiveSceneLoad(
     PathTracer::RenderSettings& loadedSettings,
     const PathTracer::RenderSettings& viewportSettings) {
     loadedSettings.viewportQualityPreset = viewportSettings.viewportQualityPreset;
     loadedSettings.viewportQualityPresetOverridden = viewportSettings.viewportQualityPresetOverridden;
     loadedSettings.samplesPerFrame = viewportSettings.samplesPerFrame;
-    loadedSettings.maxDepth = viewportSettings.maxDepth;
+    // A scene's maxDepth token wins, so the window traces the depth headless does (O86). The [Viewport] line is
+    // printed where the settings become active (LogViewportMaxDepth), not here.
+    PathTracer::ApplyWindowSceneLoadDepth(loadedSettings, viewportSettings);
     loadedSettings.renderScale = viewportSettings.renderScale;
     // Wavefront forced by the previous scene's source features is not the viewport's own execution mode.
     loadedSettings.executionMode = viewportSettings.sourceForcedWavefront
@@ -1151,7 +1179,13 @@ using PathTracer::HistoryResetReason;
 class MetalRenderer::Impl : public std::enable_shared_from_this<Impl> {
 public:
     bool initialize(NSWindow* window, const MetalRendererOptions& options);
-    void drawFrame();
+    void drawFrame(std::string* budgetError);
+    void logFrameGap(CFAbsoluteTime now, double gapMs, bool pathTraceInFlight);
+    void logFrameGapSummary(const PathTracer::FrameGapCollapse::Decision& decision, const char* flushedBy);
+    void flushFrameGapSummary(const char* flushedBy);
+    void updateBackgroundBuildPriority();
+    void endIntegrateWait(const char* nextNeed);
+    void endWavefrontShadeWait(const char* nextNeed);
     void resize(int width, int height);
     void resetAccumulation();
     void setTonemapMode(uint32_t mode);
@@ -1169,7 +1203,24 @@ public:
     void setSamplesPerFrame(uint32_t samples) { m_settings.samplesPerFrame = std::max<uint32_t>(1u, samples); }
     uint32_t sampleCount() const { return m_accumulation.sampleCount(); }
     bool exportAccumulationState(PathTracer::AccumulationState& state, std::string& error) {
-        return m_accumulation.exportState(m_context.commandQueue(), state, error);
+        if (!m_accumulation.exportState(m_context.commandQueue(), state, error)) {
+            return false;
+        }
+        state.fireflyClampEvents = m_clampEventTotal;
+        state.fireflyClampEventsKnown = true;
+        return true;
+    }
+    // A resumed render continues the clamp count of the state's samples (exportAccumulationState saves it), so the
+    // count stays the render's total. An older state file has no count: the count then covers only this run.
+    void restoreClampEventTotal(const PathTracer::AccumulationState& state) {
+        m_clampEventTotal = state.fireflyClampEventsKnown ? state.fireflyClampEvents : 0;
+        m_pbrMetricsSnapshot.clampEventCount = m_clampEventTotal;
+        if (!state.fireflyClampEventsKnown) {
+            NSLog(@"[Checkpoint] The state has no firefly clamp count (written before the count was saved): "
+                  @"fireflyClampEvents counts only the samples rendered after the resume");
+        }
+        NSLog(@"[Checkpoint] PBR metric counters other than fireflyClampEvents are not saved in the state: they "
+              @"count only the samples rendered after the resume");
     }
     void setPendingAccumulationImport(PathTracer::AccumulationState state) {
         m_pendingAccumulationImport = std::move(state);
@@ -1188,7 +1239,11 @@ public:
                                              false,
                                              true);
         m_accumulation.ensureTextures(renderSize, allocationGraph);
-        return m_accumulation.importState(m_context.commandQueue(), state, error);
+        if (!m_accumulation.importState(m_context.commandQueue(), state, error)) {
+            return false;
+        }
+        restoreClampEventTotal(state);
+        return true;
     }
     PathTracer::AccumulationState m_pendingAccumulationImport;
     bool m_hasPendingAccumulationImport = false;
@@ -1196,7 +1251,8 @@ public:
     bool captureCpuDenoisedImage(std::vector<float>& outLinearRGB,
                                  uint32_t& width,
                                  uint32_t& height,
-                                 std::vector<float>* outSampleCounts);
+                                 std::vector<float>* outSampleCounts,
+                                 bool windowShowsDenoisedImage);
     bool captureAverageImage(std::vector<float>& outLinearRGB,
                              uint32_t& width,
                              uint32_t& height,
@@ -1213,6 +1269,11 @@ public:
     PbrMetricsSnapshot pbrMetricsSnapshot() const { return m_pbrMetricsSnapshot; }
     bool captureMaterialMrDebugDump(HeadlessRenderOutput::MaterialMrDebugDump& outDump) const;
     bool captureDirectLightAuditDump(HeadlessRenderOutput::DirectLightAuditDump& outDump) const;
+    std::string liveFeatureGates() {
+        const auto probe = PathTracer::UniformBuilder::buildPathtraceUniforms(
+            m_settings, m_accumulation, activeSceneResources(), m_accumulation.currentSize());
+        return PathTracer::UniformBuilder::liveFeatureGates(probe);
+    }
     ~Impl();
 
 private:
@@ -1229,7 +1290,9 @@ private:
                                 MTLBufferHandle debugBuffer,
                                 CGSize renderSize,
                                 uint32_t finalSampleCount,
-                                const FrameResult& frameResult);
+                                const FrameResult& frameResult,
+                                bool startsAccumulation);
+    void refreshTextureBudgetStats();
     void recordInteractiveStatsSample(CFAbsoluteTime now);
     void logInteractiveStatsIfNeeded(CFAbsoluteTime now);
     void resetInteractiveStatsWindow(CFAbsoluteTime now);
@@ -1260,6 +1323,13 @@ private:
     void resetFirstPersonMotion();
     void setupDefaultScene();
     void buildProceduralScene();
+    // The window's switch to the procedural scene: waits for the frames in flight, resets the settings that
+    // ResetPerSceneRenderSettings covers as a scene load does, then builds the procedural scene in place of the active
+    // scene.
+    void switchToProceduralScene();
+    // Waits until the GPU has run every command buffer committed so far and the path trace frame's completed handler
+    // has read its stats, which reads the active scene. Call it before the active scene is destroyed or rebuilt.
+    void waitForFramesInFlightBeforeSceneRelease(const char* reason);
     uint32_t addMaterial(const simd::float3& baseColor,
                          float roughness,
                          MaterialType type,
@@ -1313,10 +1383,30 @@ private:
     std::unique_ptr<PathTracer::Pipelines> m_sourcePipelines;
     MTLPixelFormat m_pipelineDisplayFormat = MTLPixelFormatBGRA8Unorm;
     bool m_sourcePipelinesBuilding = false;  // the window's background build of m_sourcePipelines is running
+    // The window's last background build of m_sourcePipelines failed. No new build starts until the next scene
+    // activation (resolveSourceFeaturesForActivatedScene): a failure that repeats (a shader that does not compile, a
+    // compiler crash) restarted the whole build every frame.
+    bool m_sourcePipelinesFailed = false;
     bool m_wavefrontShadeWaiting = false;     // a wavefront frame waits for a shade pipeline built in the background
     CFAbsoluteTime m_wavefrontShadeWaitStart = 0.0;
+    bool m_wavefrontShadeWaitSource = false;         // the shade wait is on the source-feature library
+    bool m_wavefrontShadeWaitResolved = false;       // the wait needs the resolved-surface shade pipeline too
+    bool m_wavefrontShadeWaitDefaultServes = false;  // the default-features shade pipeline serves the waiting frame
+    bool m_integrateWaiting = false;  // a megakernel frame waits for an integrate pipeline built in the background
+    CFAbsoluteTime m_integrateWaitStart = 0.0;
+    std::string m_integrateWaitLabel;
+    bool m_integrateWaitSource = false;  // the integrate wait is on the source-feature library
+    int m_integrateWaitVariant = 0;      // the variant (RenderLoop's number) the wait is for
     // Headless: builds them here. Window: starts a background build and returns false until it has installed them.
     bool ensureSourcePipelines();
+    // Window: sets m_settings.sourceFeatures from the scene that has just become active, and clears a failed
+    // source-feature build so that the next frame tries it again only when this scene uses the library.
+    void resolveSourceFeaturesForActivatedScene(const char* sceneLabel);
+    bool wavefrontFrameNeedsOnlyDefaultShade() {
+        return wavefrontFrameNeedsOnlyDefaultShade(m_settings, activePipelines());
+    }
+    bool wavefrontFrameNeedsOnlyDefaultShade(const RenderSettings& settings, const PathTracer::Pipelines& library);
+    bool wavefrontFrameDefaultShadeMissing();
     const PathTracer::Pipelines& activePipelines() const {
         return (m_settings.sourceFeatures && m_sourcePipelines) ? *m_sourcePipelines : m_pipelines;
     }
@@ -1362,6 +1452,34 @@ private:
 
     CFAbsoluteTime m_lastFrameTimestamp = 0.0;
     double m_lastFrameTimeMs = 0.0;
+    // The window's [FrameGap] line (logFrameGap).
+    std::atomic<double> m_lastPathFrameGpuMs{0.0};  // written by the path-trace command buffer's completed handler
+    std::atomic<uint64_t> m_completedPathFrames{0u};
+    uint64_t m_frameGapLastCompletedPathFrames = 0u;
+    CFAbsoluteTime m_frameGapFirstFrameTime = 0.0;
+    CFAbsoluteTime m_frameGapResetTime = 0.0;
+    CFAbsoluteTime m_frameGapSceneLoadTime = 0.0;
+    PathTracer::FrameGapCollapse m_frameGapCollapse{};
+    // What the window thread and the GPU did between two accepted frames, for the [FrameGap] line. Draw calls that
+    // return before the frame timestamp (both frames in flight, the overlay frame of a refused wavefront frame in
+    // flight, or no pipelines yet) are counted here. m_gapSkippedInFlight counts the draws that returned with a path
+    // frame and a UI frame in flight, m_gapSkippedRefused those that returned after a refused wavefront frame (O94).
+    uint32_t m_gapDrawCalls = 0u;
+    uint32_t m_gapSkippedInFlight = 0u;
+    uint32_t m_gapSkippedRefused = 0u;
+    CFTimeInterval m_gapLastDrawEntry = 0.0;
+    double m_gapMaxBetweenDrawsMs = 0.0;
+    double m_gapInsideDrawMs = 0.0;
+    // Command-buffer times on the CACurrentMediaTime clock (the clock of GPUStartTime / GPUEndTime). Written by the
+    // window thread (commit) and the completed handlers.
+    struct GapCommandBufferTimes {
+        std::atomic<double> commit{0.0};
+        std::atomic<double> gpuStart{0.0};
+        std::atomic<double> gpuEnd{0.0};
+        std::atomic<double> handler{0.0};
+    };
+    GapCommandBufferTimes m_gapPathTimes;
+    GapCommandBufferTimes m_gapUiTimes;
     uint32_t m_previousSampleCount = 0;
     uint32_t m_activeSamplesPerFrame = 0;
     double m_lastDrawableWaitMs = 0.0;
@@ -1395,6 +1513,11 @@ private:
     bool m_renderClampWarningLogged = false;
     bool m_renderPixelClampLogged = false;
     std::string m_lastRenderSizeLog;
+    // The last [Spectral] line (logSpectralStateIfChanged); empty until spectral mode is first turned on.
+    std::string m_lastSpectralLog;
+    void logSpectralStateIfChanged();
+    void applyWindowSpectralFlags(RenderSettings& settings) const;
+    bool refuseUnsupportedSpectral(const char* cause);
     bool m_verboseTiming = false;
     bool m_firstDispatchTimingLogged = false;
     bool m_firstStatsTimingLogged = false;
@@ -1405,6 +1528,8 @@ private:
     // Random-walk losses are logged once per accumulation; the counters are cleared with the history.
     uint64_t m_sssWalkLossLastWalks = 0;
     bool m_sssWalkLossLogged = false;
+    // The [AlphaHole] line was logged for this accumulation (holes past the per-trace limit).
+    bool m_alphaHoleLimitLogged = false;
     CFAbsoluteTime m_lastCommandBufferFailureLogTime = 0.0;
     struct InteractiveStatsAggregate {
         std::string scene;
@@ -1462,6 +1587,9 @@ private:
     bool m_interactiveStatsJsonWritten = false;
     std::atomic_bool m_pathTraceFrameInFlight{false};
     std::atomic_bool m_interactiveUiFrameInFlight{false};
+    // True after the window logged a path trace frame skipped for a nil command buffer; false again after a buffer.
+    bool m_pathFrameNilCommandBufferLogged = false;
+    bool m_wavefrontFrameRefused = false;
     struct CameraCollisionMesh {
         const PathTracer::SceneResources::Mesh* mesh = nullptr;
         simd::float3 localBoundsMin = {0.0f, 0.0f, 0.0f};
@@ -1513,6 +1641,23 @@ bool MetalRenderer::Impl::initialize(NSWindow* window, const MetalRendererOption
     m_options = options;
     if (!options.headless) {
         m_settings.applyViewportQualityPreset(RenderSettings::ViewportQualityPreset::Interactive);
+        // Test only: the window's samples per frame without the UI, for checks of the megakernel sample loop at the
+        // window's batch sizes (the preset combo and the slider are the only other way). Scene loads keep it
+        // (PreserveViewportQualityAfterInteractiveSceneLoad). Unset: nothing changes and nothing is logged. A value
+        // that does not parse or lies outside 1-16 is logged and ignored, never clamped.
+        if (const char* value = std::getenv("PT_TEST_WINDOW_SAMPLES_PER_FRAME")) {
+            char* end = nullptr;
+            const bool digitsOnly = value[0] >= '0' && value[0] <= '9';
+            const unsigned long samples = digitsOnly ? std::strtoul(value, &end, 10) : 0ul;
+            if (!digitsOnly || end == value || *end != '\0') {
+                NSLog(@"[Test] PT_TEST_WINDOW_SAMPLES_PER_FRAME=%s ignored: not an unsigned integer", value);
+            } else if (samples < 1ul || samples > 16ul) {
+                NSLog(@"[Test] PT_TEST_WINDOW_SAMPLES_PER_FRAME=%s ignored: outside 1-16", value);
+            } else {
+                m_settings.samplesPerFrame = static_cast<uint32_t>(samples);
+                NSLog(@"[Test] window samples per frame: %lu (PT_TEST_WINDOW_SAMPLES_PER_FRAME)", samples);
+            }
+        }
     }
     m_settings.fixedRngSeed = options.fixedRngSeed;
     m_settings.enableSoftwareRayTracing = options.enableSoftwareRayTracing;
@@ -2023,7 +2168,344 @@ bool MetalRenderer::Impl::isMouseInsideRenderView() const {
     return NSPointInRect(screenLocation, viewRectOnScreen);
 }
 
-void MetalRenderer::Impl::drawFrame() {
+// The window's [FrameGap] line: a frame that starts more than kGapLogMs (100 ms) past the GPU time of a path frame
+// that completed in the gap (or more than 100 ms when no path frame completed) is logged with the samples so far, the
+// time since the last reset and scene load, the last frame's timings, the background pipeline builds still running,
+// and what ended in the gap (FrameGapEvents: pipeline builds and waits, denoises, scene activations, saves). Logging
+// only. Steady GPU-bound frames do not exceed that threshold. When a run of gaps does exceed it, the first 10 are
+// logged one by one, then one summary line per 10 s (keeping the count and the longest gap) while nothing notable
+// ended in them (routine worker denoises do not break the collapse), until 2 s pass with no gap
+// (FrameGapCollapse::kRunEndSeconds) or a notable event ends in a gap. A pending summary is flushed when, for 2 s, the
+// window accepts no frame and sees no path frame in flight; when a scene load or a switch to the procedural scene
+// starts; and at shutdown (flushFrameGapSummary).
+void MetalRenderer::Impl::logFrameGapSummary(const PathTracer::FrameGapCollapse::Decision& decision,
+                                              const char* flushedBy) {
+    if (!decision.hasSummary) {
+        return;
+    }
+    const char* endedText = decision.summary.hadRoutineEvents ? "only routine denoises" : "nothing";
+    if (decision.summary.count == 1u) {
+        NSLog(@"[FrameGap] 1 more frame gap (over %.0f ms plus the GPU time of a path frame that finished in it, if "
+              @"any) of %.0f ms; %s ended in it%s%s",
+              PathTracer::FrameGapCollapse::kGapLogMs, decision.summary.longestGapMs, endedText,
+              flushedBy ? "; flushed: " : "", flushedBy ? flushedBy : "");
+        return;
+    }
+    NSLog(@"[FrameGap] %u more frame gaps (each over %.0f ms plus the GPU time of a path frame that finished in it, "
+          @"if any) in %.1f s, longest gap %.0f ms; %s ended in their gaps%s%s",
+          decision.summary.count, PathTracer::FrameGapCollapse::kGapLogMs, decision.summary.elapsedSeconds,
+          decision.summary.longestGapMs, endedText, flushedBy ? "; flushed: " : "", flushedBy ? flushedBy : "");
+}
+
+// Ends the [FrameGap] run and logs its pending summary now, so no collapsed gap goes unreported while the process runs
+// to its normal end: a scene load or a switch to the procedural scene starts, or the renderer shuts down (a process
+// killed by a signal skips shutdown). drawFrame's idle flush logs through logFrameGapSummary directly.
+void MetalRenderer::Impl::flushFrameGapSummary(const char* flushedBy) {
+    if (m_options.headless) {
+        return;
+    }
+    logFrameGapSummary(m_frameGapCollapse.flush(), flushedBy);
+}
+
+void MetalRenderer::Impl::logFrameGap(CFAbsoluteTime now, double gapMs, bool pathTraceInFlight) {
+    if (m_frameGapFirstFrameTime == 0.0) {
+        m_frameGapFirstFrameTime = now;
+    }
+    const std::vector<PathTracer::FrameGapEvents::Event> ended = PathTracer::FrameGapEvents::takeAll();
+    // What the window thread did since the previous accepted frame; this drawFrame call is counted in it.
+    const uint32_t drawCalls = m_gapDrawCalls;
+    const uint32_t skippedInFlight = m_gapSkippedInFlight;
+    const uint32_t skippedRefused = m_gapSkippedRefused;
+    const double maxBetweenDrawsMs = m_gapMaxBetweenDrawsMs;
+    const double insideDrawMs = m_gapInsideDrawMs;
+    m_gapDrawCalls = 0u;
+    m_gapSkippedInFlight = 0u;
+    m_gapSkippedRefused = 0u;
+    m_gapMaxBetweenDrawsMs = 0.0;
+    m_gapInsideDrawMs = 0.0;
+    // Synchronize with updatePerformanceStats's release on m_completedPathFrames after storing m_lastPathFrameGpuMs.
+    const uint64_t completedPathFrames = m_completedPathFrames.load(std::memory_order_acquire);
+    const bool pathFrameCompletedInGap = (completedPathFrames != m_frameGapLastCompletedPathFrames);
+    m_frameGapLastCompletedPathFrames = completedPathFrames;
+    const double lastPathFrameGpuMs = m_lastPathFrameGpuMs.load(std::memory_order_relaxed);
+    const double completedPathFrameGpuMs = pathFrameCompletedInGap ? lastPathFrameGpuMs : 0.0;
+    const PathTracer::FrameGapCollapse::Decision decision =
+        m_frameGapCollapse.observe(now, gapMs, completedPathFrameGpuMs, pathTraceInFlight, ended);
+    logFrameGapSummary(decision, nullptr);
+    if (decision.action != PathTracer::FrameGapCollapse::Action::LogGap) {
+        return;
+    }
+    std::string endedText;
+    for (const PathTracer::FrameGapEvents::Event& event : ended) {
+        endedText += endedText.empty() ? "" : "; ";
+        endedText += event.text;
+    }
+    if (endedText.empty()) {
+        endedText = "nothing";
+    }
+    const bool hadReset = m_frameGapResetTime > 0.0;
+    const bool hadLoad = m_frameGapSceneLoadTime > 0.0;
+    NSLog(@"[FrameGap] %.0f ms since the previous frame, at %u spp; %.1f s after %s, %.1f s after %s; previous frame: "
+          @"encode %.0f ms, drawable wait %.0f ms; last path frame GPU %.0f ms; background pipeline builds running: "
+          @"%d; ended in the gap: %s",
+          gapMs, m_accumulation.sampleCount(),
+          now - (hadReset ? m_frameGapResetTime : m_frameGapFirstFrameTime),
+          hadReset ? "the last reset" : "the first frame",
+          now - (hadLoad ? m_frameGapSceneLoadTime : m_frameGapFirstFrameTime),
+          hadLoad ? "the last scene load" : "the first frame",
+          m_lastCpuEncodeMs, m_lastDrawableWaitMs, lastPathFrameGpuMs,
+          PathTracer::FrameGapEvents::backgroundBuildsRunning(), endedText.c_str());
+    // The window thread and the GPU in the same gap: how often drawFrame was called and why it returned early, and
+    // where the last path-trace and UI command buffers spent their time (commit -> GPU start -> GPU end -> handler).
+    const CFTimeInterval mediaNow = CACurrentMediaTime();
+    auto describe = [mediaNow](const GapCommandBufferTimes& t) -> std::string {
+        const double commit = t.commit.load(std::memory_order_relaxed);
+        const double gpuStart = t.gpuStart.load(std::memory_order_relaxed);
+        const double gpuEnd = t.gpuEnd.load(std::memory_order_relaxed);
+        const double handler = t.handler.load(std::memory_order_relaxed);
+        char text[192];
+        if (commit <= 0.0) {
+            return "none yet";
+        }
+        if (handler < commit) {
+            std::snprintf(text, sizeof(text), "in flight, committed %.0f ms ago", (mediaNow - commit) * 1000.0);
+        } else {
+            std::snprintf(text, sizeof(text),
+                          "committed %.0f ms ago, commit to GPU start %.0f ms, GPU %.0f ms, GPU end to handler %.0f ms",
+                          (mediaNow - commit) * 1000.0, (gpuStart - commit) * 1000.0, (gpuEnd - gpuStart) * 1000.0,
+                          (handler - gpuEnd) * 1000.0);
+        }
+        return text;
+    };
+    NSLog(@"[FrameGap]   draw calls in the gap: %u (%u returned with a path frame and a UI frame in flight, %u with "
+          @"the overlay frame of a refused wavefront frame in flight), longest time between draw calls %.0f ms, inside "
+          @"drawFrame %.0f ms; last path frame: %s; last UI frame: %s",
+          drawCalls, skippedInFlight, skippedRefused, maxBetweenDrawsMs, insideDrawMs,
+          describe(m_gapPathTimes).c_str(), describe(m_gapUiTimes).c_str());
+}
+
+// The window has two Pipelines objects, each with its own background build: the base one, and the source-feature one
+// for scenes with source features. Run at the same time, the two builds share the compiler, and the build the scene
+// does not use slowed the one it waits for (a cold Bitterli switch: the base build went on for 72 s next to it). So
+// the object the scene does not use pauses between two variants while the other one still has variants to build,
+// or while the source-feature library itself builds; it resumes once that work is done.
+void MetalRenderer::Impl::updateBackgroundBuildPriority() {
+    if (m_options.headless) {
+        return;
+    }
+    const bool sourceScene = m_settings.sourceFeatures;
+    PathTracer::Pipelines* active = sourceScene ? m_sourcePipelines.get() : &m_pipelines;
+    PathTracer::Pipelines* inactive = sourceScene ? &m_pipelines : m_sourcePipelines.get();
+    const bool activeHasWork =
+        sourceScene ? (m_sourcePipelinesBuilding || (m_sourcePipelines && !m_sourcePipelines->backgroundBuildComplete()))
+                    : !m_pipelines.backgroundBuildComplete();
+    if (active) {
+        active->setBackgroundBuildPaused(false);
+    }
+    if (inactive) {
+        // No frame of the window uses this library now, so a request an earlier frame stored on it is stale: when
+        // the loop resumes, it must not compile that variant first at the user-initiated QoS.
+        inactive->clearPreferredIntegrate();
+        inactive->setBackgroundBuildPaused(activeHasWork);
+    }
+}
+
+// Ends the window's integrate wait and logs how it ended. nextNeed is null when the frame waits on nothing, or names
+// what the frame waits for now (a switch during the wait that needs another pipeline).
+void MetalRenderer::Impl::endIntegrateWait(const char* nextNeed) {
+    if (!m_integrateWaiting) {
+        return;
+    }
+    m_integrateWaiting = false;
+    const double waitedSeconds = CFAbsoluteTimeGetCurrent() - m_integrateWaitStart;
+    const PathTracer::Pipelines* waitedLibrary = m_integrateWaitSource ? m_sourcePipelines.get() : &m_pipelines;
+    if (waitedLibrary && waitedLibrary->integrateVariantFailed(m_integrateWaitVariant)) {
+        NSLog(@"[Pipelines] Stopped waiting for %s after %.1f s: its background build failed (its error is logged)",
+              m_integrateWaitLabel.c_str(), waitedSeconds);
+        PathTracer::FrameGapEvents::record("stopped waiting for %s after %.1f s: its build failed",
+                                           m_integrateWaitLabel.c_str(), waitedSeconds);
+    } else if (waitedLibrary && !waitedLibrary->integrateVariantPending(m_integrateWaitVariant)) {
+        NSLog(@"[Pipelines] Waited %.1f s for %s (the window showed the UI)", waitedSeconds,
+              m_integrateWaitLabel.c_str());
+        PathTracer::FrameGapEvents::record("waited %.1f s for %s, showing the UI", waitedSeconds,
+                                           m_integrateWaitLabel.c_str());
+    } else {
+        // A switch ended the wait before the variant was built: the frame no longer needs it, or needs the other
+        // library. Only a built variant was waited for.
+        NSLog(@"[Pipelines] Stopped waiting for %s after %.1f s: the window's frame no longer needs it%s%s; it builds "
+              @"on in the background",
+              m_integrateWaitLabel.c_str(), waitedSeconds, nextNeed ? ", it waits for " : "", nextNeed ? nextNeed : "");
+        PathTracer::FrameGapEvents::record("stopped waiting for %s after %.1f s", m_integrateWaitLabel.c_str(),
+                                           waitedSeconds);
+    }
+}
+
+// Ends the window's wavefront shade wait and logs how it ended; nextNeed as for endIntegrateWait.
+void MetalRenderer::Impl::endWavefrontShadeWait(const char* nextNeed) {
+    if (!m_wavefrontShadeWaiting) {
+        return;
+    }
+    m_wavefrontShadeWaiting = false;
+    const double waitedSeconds = CFAbsoluteTimeGetCurrent() - m_wavefrontShadeWaitStart;
+    // A switch can end the wait before its shade pipeline is built (to a scene of the other library, or to the
+    // megakernel); the wait is then not "waited for", and the pipeline builds on in the background (the shade wait
+    // of a caustics frame was logged as waited 4.2 s before that shade was built).
+    const PathTracer::Pipelines* waitedLibrary = m_wavefrontShadeWaitSource ? m_sourcePipelines.get() : &m_pipelines;
+    // A failed build ends the wait too. A failure is stored apart from "ready" (wavefrontShadeDefaultFeaturesReady
+    // stays false), so it is read here as shadeFailed: the frame then needs the general pipeline, or fetches the
+    // failed one and stops the run.
+    const bool shadeFailed =
+        waitedLibrary && (m_wavefrontShadeWaitDefaultServes
+                              ? waitedLibrary->wavefrontShadeDefaultFeaturesFailed()
+                              : waitedLibrary->wavefrontShadeFailed(m_wavefrontShadeWaitResolved));
+    const bool shadeBuilt =
+        waitedLibrary && (waitedLibrary->wavefrontShadeReady(m_wavefrontShadeWaitResolved) ||
+                          (m_wavefrontShadeWaitDefaultServes && waitedLibrary->wavefrontShadeDefaultFeaturesReady()));
+    if (shadeFailed) {
+        NSLog(@"[Pipelines] Stopped waiting for a wavefront shade pipeline%s after %.1f s: its background build failed "
+              @"(its error is logged)%s%s",
+              m_wavefrontShadeWaitDefaultServes ? " (default features)" : "", waitedSeconds,
+              nextNeed ? "; the frame waits for " : "", nextNeed ? nextNeed : "");
+    } else if (shadeBuilt) {
+        NSLog(@"[Pipelines] Waited %.1f s for a wavefront shade pipeline", waitedSeconds);
+    } else {
+        NSLog(@"[Pipelines] Stopped waiting for a wavefront shade pipeline after %.1f s: the window's frame no longer "
+              @"needs it%s%s; it builds on in the background",
+              waitedSeconds, nextNeed ? ", it waits for " : "", nextNeed ? nextNeed : "");
+    }
+}
+
+// The window's spectral flags (src/main.mm parses them, the same as PathTracerHeadless's). As in headless, they apply
+// after the scene's spectral tokens: after every scene load, which resets the spectral mode, dispersion strength and
+// wavelengths per path to the scene's (ResetPerSceneRenderSettings), and on the procedural scene. Not before the
+// first scene is active, so the window never logs spectral mode on for a scene that then refuses it. The nm range and
+// the debug view are not scene settings and keep the last value the flags or the Spectral panel set.
+void MetalRenderer::Impl::applyWindowSpectralFlags(RenderSettings& settings) const {
+    if (m_options.spectralHeroWavelength) {
+        settings.spectralRenderingMode = *m_options.spectralHeroWavelength
+                                             ? RenderSettings::SpectralRenderingMode::HeroWavelength
+                                             : RenderSettings::SpectralRenderingMode::Off;
+    }
+    if (m_options.spectralMinWavelengthNm) {
+        settings.spectralMinWavelengthNm = *m_options.spectralMinWavelengthNm;
+    }
+    if (m_options.spectralMaxWavelengthNm) {
+        settings.spectralMaxWavelengthNm = *m_options.spectralMaxWavelengthNm;
+    }
+    // Headless's range rule, applied as headless applies it: after the tokens and the flags, whether or not a flag is
+    // set. A range the Spectral panel set is already in that form and stays the same.
+    {
+        const SpectralSensor::WavelengthRange range =
+            SpectralSensor::NormalizeRequestedRange(settings.spectralMinWavelengthNm, settings.spectralMaxWavelengthNm);
+        settings.spectralMinWavelengthNm = range.minNm;
+        settings.spectralMaxWavelengthNm = range.maxNm;
+    }
+    if (m_options.spectralDispersionStrength) {
+        settings.spectralDispersionStrength = std::max(*m_options.spectralDispersionStrength, 0.0f);
+    }
+    if (m_options.spectralWavelengthsPerPath) {
+        settings.spectralWavelengthsPerPath = *m_options.spectralWavelengthsPerPath;
+    }
+    if (m_options.spectralDebug) {
+        settings.spectralDebug = *m_options.spectralDebug;
+    }
+}
+
+// Spectral mode stays off when the settings are a combination it does not support (SpectralUnsupportedCombination,
+// the check PathTracerHeadless refuses a run with). The window turns no other setting off by itself: the [Spectral]
+// line and the Spectral panel name the setting to turn off, and the user turns Spectral on again after that. cause
+// says what asked for spectral mode (the flags or the scene's tokens at a load) or what turned a refused setting on.
+// Call it once the scene is active: it reads the active scene's materials. It returns true when it turned spectral
+// mode off.
+bool MetalRenderer::Impl::refuseUnsupportedSpectral(const char* cause) {
+    if (m_settings.spectralRenderingMode == RenderSettings::SpectralRenderingMode::Off) {
+        return false;
+    }
+    // The check reads sourceFeatures, which a scene load carries over from the previous scene and drawFrame resolves
+    // only after this call. It tests a copy resolved from the active scene, as headless refuses after
+    // ResolveSourceCapabilities.
+    RenderSettings resolved = m_settings;
+    std::string sourceDiagnostic;
+    PathTracer::ResolveSourceCapabilities(activeSceneResources(), resolved, false, false, sourceDiagnostic);
+    const std::string refusal = PathTracer::SpectralUnsupportedCombination(resolved);
+    if (refusal.empty()) {
+        return false;
+    }
+    // UniformBuilder folds spectral mode off as soon as a refused setting is on, so turning the mode off here changes
+    // no uniform. The switch from spectral to RGB samples happened when the setting turned on, which does not always
+    // reset accumulation (a Live Debug AOV does not): drawFrame resets it after a refusal.
+    m_settings.spectralRenderingMode = RenderSettings::SpectralRenderingMode::Off;
+    NSLog(@"[Spectral] hero_wavelength refused (%s): spectral mode does not support %s; spectral mode is off. "
+          @"Turn that setting off, then turn Spectral (hero wavelength) on in the Spectral panel.",
+          cause,
+          refusal.c_str());
+    return true;
+}
+
+// The window's [Spectral] line, written when spectral mode turns on or off and when one of its settings changes.
+// refuseUnsupportedSpectral runs first, so spectral mode is on here only with a combination it supports.
+void MetalRenderer::Impl::logSpectralStateIfChanged() {
+    std::string line;
+    if (m_settings.spectralRenderingMode != RenderSettings::SpectralRenderingMode::Off) {
+        const SpectralSensor::WavelengthRange range =
+            SpectralSensor::ClampRange(m_settings.spectralMinWavelengthNm, m_settings.spectralMaxWavelengthNm);
+        char text[256];
+        std::snprintf(text,
+                      sizeof(text),
+                      "[Spectral] hero_wavelength on: %u wavelength%s per path, %.0f-%.0f nm, dispersion strength "
+                      "%.4f%s",
+                      m_settings.spectralWavelengthsPerPath == 1u ? 1u : 3u,
+                      m_settings.spectralWavelengthsPerPath == 1u ? "" : "s",
+                      static_cast<double>(range.minNm),
+                      static_cast<double>(range.maxNm),
+                      static_cast<double>(std::max(m_settings.spectralDispersionStrength, 0.0f)),
+                      m_settings.spectralDebug ? ", debug on" : "");
+        line = text;
+    } else if (!m_lastSpectralLog.empty()) {
+        line = "[Spectral] off: the window renders RGB";
+    }
+    if (line != m_lastSpectralLog) {
+        // A Spectral panel slider changes the line every frame while it is dragged: the line waits for the drag to
+        // end. Spectral mode turning on or off is logged at once.
+        const char* const onPrefix = "[Spectral] hero_wavelength on";
+        const bool onOffChanged = (line.rfind(onPrefix, 0) == 0) != (m_lastSpectralLog.rfind(onPrefix, 0) == 0);
+#if HAS_IMGUI
+        if (!onOffChanged && ImGui::GetCurrentContext() != nullptr && ImGui::IsAnyItemActive()) {
+            return;
+        }
+#endif
+        m_lastSpectralLog = line;
+        if (!line.empty()) {
+            NSLog(@"%s", line.c_str());
+        }
+    }
+}
+
+void MetalRenderer::Impl::drawFrame(std::string* budgetError) {
+    const CFTimeInterval drawEntry = CACurrentMediaTime();
+    if (!m_options.headless) {
+        ++m_gapDrawCalls;
+        if (m_gapLastDrawEntry > 0.0) {
+            m_gapMaxBetweenDrawsMs = std::max(m_gapMaxBetweenDrawsMs, (drawEntry - m_gapLastDrawEntry) * 1000.0);
+        }
+        m_gapLastDrawEntry = drawEntry;
+        // drawFrame runs about 120 times a second from the window loop but may return early before it accepts a
+        // frame; after kRunEndSeconds in which it accepted no frame and saw no path frame in flight, a pending
+        // [FrameGap] summary is logged now (FrameGapCollapse::flushIfIdle).
+        const PathTracer::FrameGapCollapse::Decision idle = m_frameGapCollapse.flushIfIdle(
+            CFAbsoluteTimeGetCurrent(), m_pathTraceFrameInFlight.load(std::memory_order_acquire));
+        if (idle.hasSummary) {
+            char flushedBy[96];
+            std::snprintf(flushedBy, sizeof(flushedBy), "the window accepted no frame for %.0f s",
+                          PathTracer::FrameGapCollapse::kRunEndSeconds);
+            logFrameGapSummary(idle, flushedBy);
+        }
+    }
+    struct InsideDrawTimer {
+        double& total;
+        CFTimeInterval start;
+        ~InsideDrawTimer() { total += (CACurrentMediaTime() - start) * 1000.0; }
+    } insideDrawTimer{m_gapInsideDrawMs, drawEntry};
     serviceSceneLoadState(false);
 
     id<MTLCommandQueue> commandQueue = m_context.commandQueue();
@@ -2043,33 +2525,77 @@ void MetalRenderer::Impl::drawFrame() {
         }
     }
 
-    if (!m_options.headless &&
-        m_pathTraceFrameInFlight.load(std::memory_order_acquire) &&
-        m_interactiveUiFrameInFlight.load(std::memory_order_acquire)) {
+    const bool pathTraceInFlightAtEntry =
+        !m_options.headless && m_pathTraceFrameInFlight.load(std::memory_order_acquire);
+    // Skip while a path frame is in flight and the last wavefront frame was refused or a UI frame is in flight: a
+    // refused frame already shows the overlay, and a display-only draw would present stale pixels. The [FrameGap]
+    // detail line counts the two reasons apart; a draw that meets both counts as a refusal skip (O94).
+    if (pathTraceInFlightAtEntry && m_wavefrontFrameRefused) {
+        ++m_gapSkippedRefused;
+        return;
+    }
+    if (pathTraceInFlightAtEntry && m_interactiveUiFrameInFlight.load(std::memory_order_acquire)) {
+        ++m_gapSkippedInFlight;
         return;
     }
 
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    const CFAbsoluteTime previousFrameTimestamp = m_lastFrameTimestamp;
     if (m_lastFrameTimestamp > 0.0) {
         m_lastFrameTimeMs = (now - m_lastFrameTimestamp) * 1000.0;
     }
     m_lastFrameTimestamp = now;
+    if (!m_options.headless) {
+        logFrameGap(now,
+                    previousFrameTimestamp > 0.0 ? (now - previousFrameTimestamp) * 1000.0 : 0.0,
+                    pathTraceInFlightAtEntry);
+    }
 
     MTLRenderPassDescriptor* renderPassDescriptor = nil;
     id<CAMetalDrawable> drawable = nil;
     CGSize renderSize = CGSizeZero;
     std::string pendingSavePath;
 
-    // The window's UI-only frame: the overlay alone (with its compiling or loading panel), presented, while a scene
-    // loads or a pipeline the frame needs builds in the background. A save requested meanwhile is still handled, and
-    // the scene-load state is serviced as at the end of a path-trace frame. The ImGui frame begun above is rendered.
-    auto presentUiOnlyFrame = [&](NSString* label) {
-        id<MTLCommandBuffer> uiOnlyCommandBuffer = [commandQueue commandBuffer];
-        if (!uiOnlyCommandBuffer) {
+#if HAS_IMGUI
+    // The loading panel (scene load, source-feature, shade or integrate compile) is drawn by the frame that is about to
+    // render the overlay, not where the ImGui frame is built. Before, it was drawn before the wait flags were set
+    // (m_wavefrontShadeWaiting, m_integrateWaiting) and cleared: the first wait frame had no panel, and the first path
+    // frame after the wait still had it. Each rendering path below calls it right before it renders the overlay.
+    auto drawLoadingPanel = [&]() {
+        if (m_options.headless || !m_overlayInitialized) {
             return;
         }
-        uiOnlyCommandBuffer.label = label;
+        const bool sourcePipelinesWait = m_settings.sourceFeatures && m_sourcePipelinesBuilding;
+        const bool sourcePipelinesFailed =
+            m_settings.sourceFeatures && m_sourcePipelinesFailed && !m_sourcePipelinesBuilding;
+        if (m_sceneLoadStage == SceneLoadStage::LoadScene ||
+            m_sceneLoadStage == SceneLoadStage::Activate || sourcePipelinesWait || sourcePipelinesFailed ||
+            m_wavefrontShadeWaiting || m_integrateWaiting) {
+            static const char* const kSourceFailedLabel =
+                "Source-feature shaders failed to build (see the log). Load a scene to try again.";
+            const char* phaseLabel = (m_sceneLoadStage == SceneLoadStage::Activate)
+                ? "Activating scene"
+                : (m_sceneLoadStage == SceneLoadStage::LoadScene
+                       ? (m_sceneLoadExclusiveActive ? "Preparing scene (exclusive)" : "Preparing scene")
+                       : (sourcePipelinesWait      ? "Compiling source-feature shaders"
+                          : sourcePipelinesFailed   ? kSourceFailedLabel
+                          : m_wavefrontShadeWaiting ? "Compiling wavefront shade shaders"
+                                                    : "Compiling integrate shaders"));
+            const float progress = (m_sceneLoadStage == SceneLoadStage::Activate) ? 0.95f : 0.55f;
+            ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+            ImGui::Begin("Loading",
+                         nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
+            ImGui::Text("%s", phaseLabel);
+            if (phaseLabel != kSourceFailedLabel) {
+                ImGui::ProgressBar(progress, ImVec2(240.0f, 0.0f));
+            }
+            ImGui::End();
+        }
+    };
+#endif
 
+    auto encodeOverlayOnly = [&](id<MTLCommandBuffer> uiOnlyCommandBuffer) {
         if (renderPassDescriptor && drawable) {
             id<MTLRenderCommandEncoder> renderEncoder =
                 [uiOnlyCommandBuffer renderCommandEncoderWithDescriptor:renderPassDescriptor];
@@ -2081,6 +2607,24 @@ void MetalRenderer::Impl::drawFrame() {
 #endif
                 [renderEncoder endEncoding];
             }
+        }
+    };
+
+    // The window's UI-only frame: the overlay alone (with its compiling or loading panel), presented, while a scene
+    // loads or a pipeline the frame needs builds in the background. A save requested meanwhile is still handled, and
+    // the scene-load state is serviced as at the end of a path-trace frame. The ImGui frame begun above is rendered.
+    auto presentUiOnlyFrame = [&](NSString* label) {
+        id<MTLCommandBuffer> uiOnlyCommandBuffer = [commandQueue commandBuffer];
+        if (!uiOnlyCommandBuffer) {
+            return;
+        }
+        uiOnlyCommandBuffer.label = label;
+
+#if HAS_IMGUI
+        drawLoadingPanel();
+#endif
+        encodeOverlayOnly(uiOnlyCommandBuffer);
+        if (renderPassDescriptor && drawable) {
             [uiOnlyCommandBuffer presentDrawable:drawable];
         }
 
@@ -2235,6 +2779,7 @@ void MetalRenderer::Impl::drawFrame() {
             bool previousSoftwareOverride = m_settings.enableSoftwareRayTracing;
             const RenderSettings::CameraControlMode previousCameraControlMode =
                 m_settings.cameraControlMode;
+            refreshTextureBudgetStats();
             m_overlay.buildUI(m_performanceStats,
                               m_settings,
                               uiRequestedReset,
@@ -2250,46 +2795,10 @@ void MetalRenderer::Impl::drawFrame() {
                 noteWindowInteraction();
             }
 
-            const bool sourcePipelinesWait = m_settings.sourceFeatures && m_sourcePipelinesBuilding;
-            if (m_sceneLoadStage == SceneLoadStage::LoadScene ||
-                m_sceneLoadStage == SceneLoadStage::Activate || sourcePipelinesWait || m_wavefrontShadeWaiting) {
-                const char* phaseLabel = (m_sceneLoadStage == SceneLoadStage::Activate)
-                    ? "Activating scene"
-                    : (m_sceneLoadStage == SceneLoadStage::LoadScene
-                           ? (m_sceneLoadExclusiveActive ? "Preparing scene (exclusive)" : "Preparing scene")
-                           : (sourcePipelinesWait ? "Compiling source-feature shaders"
-                                                  : "Compiling wavefront shade shaders"));
-                const float progress = (m_sceneLoadStage == SceneLoadStage::Activate) ? 0.95f : 0.55f;
-                ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
-                ImGui::Begin("Loading",
-                             nullptr,
-                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
-                ImGui::Text("%s", phaseLabel);
-                ImGui::ProgressBar(progress, ImVec2(240.0f, 0.0f));
-                ImGui::End();
-            }
-
             if (selectedSceneIndex != currentSceneIndex) {
                 if (selectedSceneIndex <= 0 ||
                     selectedSceneIndex >= static_cast<int>(m_sceneIdentifiers.size())) {
-                    // Procedural scene should always start from the canonical camera pose.
-                    cancelPendingSceneLoad();
-                    m_loadedSceneResources.reset();
-                    m_externalSceneResources = nullptr;
-                    const RenderSettings cameraDefaults{};
-                    m_settings.cameraControlMode = cameraDefaults.cameraControlMode;
-                    m_settings.cameraTarget = cameraDefaults.cameraTarget;
-                    m_settings.cameraDistance = cameraDefaults.cameraDistance;
-                    m_settings.cameraYaw = cameraDefaults.cameraYaw;
-                    m_settings.cameraPitch = cameraDefaults.cameraPitch;
-                    m_settings.firstPersonCameraPosition = cameraDefaults.firstPersonCameraPosition;
-                    m_settings.firstPersonMoveSpeed = cameraDefaults.firstPersonMoveSpeed;
-                    m_settings.cameraVerticalFov = cameraDefaults.cameraVerticalFov;
-                    m_settings.cameraDefocusAngle = cameraDefaults.cameraDefocusAngle;
-                    m_settings.cameraFocusDistance = cameraDefaults.cameraFocusDistance;
-                    resetFirstPersonMotion();
-                    buildProceduralScene();
-                    resetAccumulation();
+                    switchToProceduralScene();
                 } else {
                     const size_t sceneIdx = static_cast<size_t>(selectedSceneIndex);
                     const std::string& chosenId = m_sceneIdentifiers[sceneIdx];
@@ -2318,6 +2827,15 @@ void MetalRenderer::Impl::drawFrame() {
         // A scene with source features waits for its pipelines with the UI-only frame (ensureSourcePipelines).
         const bool sourcePipelinesPending = m_settings.sourceFeatures && !ensureSourcePipelines();
         if (sceneLoadUiOnlyInProgress() || sourcePipelinesPending) {
+            if (sourcePipelinesPending) {
+                // This exit comes before the priority guard below, so it pauses the base loop itself while the
+                // source-feature library builds (#243). No frame request is stored on this exit and the source library
+                // has no background loop yet, so the order against a request does not matter here.
+                updateBackgroundBuildPriority();
+                // The frame now waits for the source-feature library, not for a pipeline of the base library.
+                endIntegrateWait("the source-feature pipelines");
+                endWavefrontShadeWait("the source-feature pipelines");
+            }
             presentUiOnlyFrame(@"Scene Loading UI");
             return;
         }
@@ -2346,8 +2864,17 @@ void MetalRenderer::Impl::drawFrame() {
         resetAccumulation();
     }
 
+    // A refusal resets accumulation before this frame renders, so its RGB samples never land on spectral ones.
+    if (!m_options.headless && refuseUnsupportedSpectral("a setting spectral mode does not support was turned on") &&
+        !m_accumDirty) {
+        m_accumDirty = true;
+        m_accumDirtyReason = "SPECTRAL_REFUSED";
+    }
     evaluateAccumulationState();
     serviceAccumulationReset();
+    if (!m_options.headless) {
+        logSpectralStateIfChanged();
+    }
 
     renderSize = targetRenderSize();
     {
@@ -2365,6 +2892,8 @@ void MetalRenderer::Impl::drawFrame() {
         if (!m_accumulation.importState(m_context.commandQueue(), m_pendingAccumulationImport, importError)) {
             m_accumulationImportError = importError.empty() ? "accumulation state import failed" : importError;
             NSLog(@"[Checkpoint] %s", m_accumulationImportError.c_str());
+        } else {
+            restoreClampEventTotal(m_pendingAccumulationImport);
         }
         m_pendingAccumulationImport = PathTracer::AccumulationState{};
     }
@@ -2389,6 +2918,9 @@ void MetalRenderer::Impl::drawFrame() {
         }
         uiCommandBuffer.label = @"Interactive UI Frame (Path Trace In Flight)";
 
+#if HAS_IMGUI
+        drawLoadingPanel();
+#endif
         m_renderLoop.encodeDisplayOnlyFrame(uiCommandBuffer,
                                             renderPassDescriptor,
                                             drawable,
@@ -2402,11 +2934,15 @@ void MetalRenderer::Impl::drawFrame() {
         m_lastCpuEncodeMs = (CFAbsoluteTimeGetCurrent() - encodeCpuStart) * 1000.0;
         std::weak_ptr<Impl> weakSelf = shared_from_this();
         m_interactiveUiFrameInFlight.store(true, std::memory_order_release);
-        [uiCommandBuffer addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
+        [uiCommandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             if (auto strongSelf = weakSelf.lock()) {
+                strongSelf->m_gapUiTimes.gpuStart.store(cb.GPUStartTime, std::memory_order_relaxed);
+                strongSelf->m_gapUiTimes.gpuEnd.store(cb.GPUEndTime, std::memory_order_relaxed);
+                strongSelf->m_gapUiTimes.handler.store(CACurrentMediaTime(), std::memory_order_relaxed);
                 strongSelf->m_interactiveUiFrameInFlight.store(false, std::memory_order_release);
             }
         }];
+        m_gapUiTimes.commit.store(CACurrentMediaTime(), std::memory_order_relaxed);
         [uiCommandBuffer commit];
 
         if (!pendingSavePath.empty()) {
@@ -2422,6 +2958,20 @@ void MetalRenderer::Impl::drawFrame() {
     std::string sourceDiagnostic;
     PathTracer::ResolveSourceCapabilities(activeSceneResources(), m_settings, false, false, sourceDiagnostic);
     if (!sourceDiagnostic.empty()) std::cerr << "[Source capabilities] " << sourceDiagnostic << std::endl;
+    // The background builds' pause is decided here, on every exit of the frame from this point on, and not at the top
+    // of drawFrame. At the top, m_settings.sourceFeatures is the value the scene's activation set
+    // (resolveSourceFeaturesForActivatedScene); ResolveSourceCapabilities settles it and the rest of the source
+    // capabilities just above. And resuming the loop earlier in this frame is not enough: the
+    // loop re-picks its next variant after its pause (PR #247), and it must find the request this frame stores
+    // (preferredIntegrate for an integrate wait, the shade order for a shade wait) or it takes the stale variant. The
+    // guard runs after the source-pipeline return, the shade-wait return, the integrate-wait return and the end of a
+    // path frame, so the request is always stored before the active library's loop resumes (the log of a Bitterli
+    // switch showed it working only because of a one-frame lag: the wait was logged in one frame and "Background build
+    // resumed" in the next).
+    struct BackgroundBuildPriorityGuard {
+        Impl& impl;
+        ~BackgroundBuildPriorityGuard() { impl.updateBackgroundBuildPriority(); }
+    } backgroundBuildPriorityGuard{*this};
     // Legacy scenes keep the pipelines that compile no source code; a scene with source features switches to the
     // source pipelines (built on first use) and back when a legacy scene is loaded again.
     if (m_settings.sourceFeatures && !ensureSourcePipelines()) {
@@ -2435,12 +2985,21 @@ void MetalRenderer::Impl::drawFrame() {
     // wavefront frame shows the UI-only frame (as during the source-feature build) while the background build takes
     // the shade pipelines first. The general pipeline serves any frame, research gates on or off. Headless builds them
     // in the frame that needs them.
-    const bool shadeResolvedSurface = m_settings.wavefrontShadeIndirectEnabled;
+    // A direct-surface frame with every research and debug gate off shades with the default-features pipeline only, so
+    // it waits for that one, which the background build then takes first; the general one follows in the background
+    // (on bitterli_living_room_3 the first frame waited 12.6 s for the general shade, then the default-features one
+    // was taken 8.6 s later). A frame that needs the general pipeline, or whose default-features build failed, waits
+    // for the general one as before.
+    // RenderLoop shades the direct surface when volume transport is on (WavefrontResolvedShadeActive).
+    const bool shadeResolvedSurface = WavefrontResolvedShadeRequested(m_settings);
     if (!m_options.headless &&
         m_settings.executionMode == RenderSettings::ExecutionMode::Wavefront &&
         activePipelines().wavefrontShadeAvailable() &&
-        !activePipelines().wavefrontShadeReady(shadeResolvedSurface)) {
-        if (activePipelines().wavefrontShadeFailed(shadeResolvedSurface)) {
+        !activePipelines().wavefrontShadeReady(shadeResolvedSurface) &&
+        !(wavefrontFrameNeedsOnlyDefaultShade() && activePipelines().wavefrontShadeDefaultFeaturesReady())) {
+        const bool defaultShadeServes = wavefrontFrameNeedsOnlyDefaultShade();
+        activePipelines().preferDefaultFeaturesShade(defaultShadeServes);
+        if (!defaultShadeServes && activePipelines().wavefrontShadeFailed(shadeResolvedSurface)) {
             // The background build failed (its error is logged): as for a failed integrate variant, the foreground
             // fetch of the failed one logs the failure and stops the run, instead of waiting for a pipeline that will
             // never be built. Only the failed one is fetched, so the other is not compiled on this thread first.
@@ -2450,21 +3009,90 @@ void MetalRenderer::Impl::drawFrame() {
                 (void)activePipelines().wavefrontShadeResolved();
             }
         }
+        // This frame waits on a shade pipeline, not on an integrate variant: an earlier frame's request for one (a
+        // megakernel frame before a switch to the wavefront executor) must not keep the loop picking it first.
+        activePipelines().clearPreferredIntegrate();
+        endIntegrateWait("a wavefront shade pipeline");
         activePipelines().buildIntegrateVariantsInBackground(/*wavefrontFirst=*/true);
+        if (m_wavefrontShadeWaiting && (m_wavefrontShadeWaitSource != m_settings.sourceFeatures ||
+                                        m_wavefrontShadeWaitResolved != shadeResolvedSurface ||
+                                        m_wavefrontShadeWaitDefaultServes != defaultShadeServes)) {
+            // The frame needs another shade pipeline than the one the wait started for (a switch, or the resolved
+            // surface turned on): its "Waited" or "Stopped waiting" line must name the pipeline it needed then.
+            endWavefrontShadeWait("another wavefront shade pipeline");
+        }
         if (!m_wavefrontShadeWaiting) {
             m_wavefrontShadeWaiting = true;
             m_wavefrontShadeWaitStart = CFAbsoluteTimeGetCurrent();
+            m_wavefrontShadeWaitSource = m_settings.sourceFeatures;
+            m_wavefrontShadeWaitResolved = shadeResolvedSurface;
+            m_wavefrontShadeWaitDefaultServes = defaultShadeServes;
             NSLog(@"[Pipelines] Waiting for a wavefront shade pipeline, compiling in the background; the window shows "
                   @"the UI until it is ready");
         }
         presentUiOnlyFrame(@"Wavefront Shade Wait UI");
         return;
     }
-    if (m_wavefrontShadeWaiting) {
-        m_wavefrontShadeWaiting = false;
-        NSLog(@"[Pipelines] Waited %.1f s for a wavefront shade pipeline",
-              CFAbsoluteTimeGetCurrent() - m_wavefrontShadeWaitStart);
+    endWavefrontShadeWait(nullptr);
+    // A frame with every research and debug gate off does not wait above when the general shade pipelines it needs are
+    // ready and the default-features one it fetches is not (the archive holds the general pipelines only: a headless
+    // gates-on run wrote them, or a session quit between the builds). The background build starts only after the first
+    // frame is on screen, so RenderLoop's fetch of the default-features shade (lazyVariantWithoutWaiting) compiled it
+    // on the window's thread: 8-28 s with no panel. Starting the background build here makes the fetch return nil: the
+    // frame shades with the general pipelines, and the default-features ones come from the background (the
+    // direct-surface one first). wavefrontFrameDefaultShadeMissing says whether the default-features variant the frame
+    // fetches (resolved surface or direct surface) is neither built nor failed.
+    if (!m_options.headless && m_settings.executionMode == RenderSettings::ExecutionMode::Wavefront &&
+        activePipelines().wavefrontShadeAvailable() && !activePipelines().backgroundBuildStarted() &&
+        wavefrontFrameDefaultShadeMissing()) {
+        NSLog(@"[Pipelines] The general wavefront shade is ready and the default-features %@ shade this frame fetches "
+              @"is not: the frame shades with the general one while the background build takes the default-features "
+              @"ones first",
+              WavefrontResolvedShadeRequested(m_settings) ? @"resolved-surface" : @"direct-surface");
+        activePipelines().preferDefaultFeaturesShade(true);
+        activePipelines().buildIntegrateVariantsInBackground(/*wavefrontFirst=*/true);
     }
+    // Nor does a megakernel frame wait on the window's thread for its integrate pipeline. When the variant it
+    // dispatches is not built yet, the background build takes that variant next (after the one compiling now), and
+    // the window shows the UI-only frame until it is ready. Before, the frame took the lazy-build mutex and waited on
+    // it while the background build compiled, with no frame drawn: 4.0 to 4.5 s after each cold switch to the Miura,
+    // and the whole software variant's compile (15 s) at a cold launch. A variant that failed to build is still
+    // fetched by the frame, which logs the error and stops the run. A wavefront frame that falls back to the
+    // megakernel (logged as wavefront_megakernel_fallback) still fetches its variant and waits for it.
+    // With every integrate variant built (or failed, or not applicable to the device) there is nothing to wait for, and
+    // the variant is not selected: selecting it builds the frame's uniforms once more (megakernelIntegrateVariant),
+    // which every megakernel frame paid for long after the last variant was built.
+    if (!m_options.headless && m_settings.executionMode == RenderSettings::ExecutionMode::Megakernel &&
+        activePipelines().integrateAvailable() && activePipelines().integrateVariantsPending()) {
+        const int integrateVariant = m_renderLoop.megakernelIntegrateVariant(
+            activePipelines(), activeSceneResources(), m_accumulation, m_settings);
+        if (activePipelines().integrateVariantPending(integrateVariant)) {
+            activePipelines().buildIntegrateVariantFirst(integrateVariant);
+            std::string label = activePipelines().integrateVariantLabel(integrateVariant);
+            if (m_integrateWaiting && label != m_integrateWaitLabel) {
+                // A switch during the wait that needs another variant (the label names the library too): the old wait
+                // ends with its own line.
+                endIntegrateWait(label.c_str());
+            }
+            if (!m_integrateWaiting) {
+                // A new wait: it counts from here.
+                m_integrateWaiting = true;
+                m_integrateWaitStart = CFAbsoluteTimeGetCurrent();
+                m_integrateWaitLabel = std::move(label);
+                m_integrateWaitSource = m_settings.sourceFeatures;
+                m_integrateWaitVariant = integrateVariant;
+                NSLog(@"[Pipelines] Waiting for %s, compiling in the background; the window shows the UI until it is "
+                      @"ready",
+                      m_integrateWaitLabel.c_str());
+            }
+            presentUiOnlyFrame(@"Integrate Wait UI");
+            return;
+        }
+    }
+    // This frame waits on no integrate variant (a megakernel frame that waited on one has returned above): withdraw
+    // the request of an earlier frame, so the background loop goes on in its default order.
+    activePipelines().clearPreferredIntegrate();
+    endIntegrateWait(nullptr);
     RenderSettings frameSettings = m_settings;
     frameSettings.cameraYaw = m_smoothYaw;
     frameSettings.cameraPitch = m_smoothPitch;
@@ -2484,8 +3112,25 @@ void MetalRenderer::Impl::drawFrame() {
 
     CFAbsoluteTime encodeCpuStart = CFAbsoluteTimeGetCurrent();
     id<MTLCommandBuffer> commandBuffer = [commandQueue commandBuffer];
+    if (!commandBuffer && !m_options.headless) {
+        // Without a command buffer no completed handler runs, so this frame must not set m_pathTraceFrameInFlight:
+        // the flag would stay true, the window would show UI-only frames, and a scene switch would wait for ever.
+        if (!m_pathFrameNilCommandBufferLogged) {
+            m_pathFrameNilCommandBufferLogged = true;
+            NSLog(@"[Frame] Metal returned no command buffer for the path trace frame; the frame is skipped (logged "
+                  @"once until a buffer is returned again)");
+        }
+        return;
+    }
+    m_pathFrameNilCommandBufferLogged = false;
     commandBuffer.label = @"Pathtracer Frame";
+    // Only ensureTextures, reset and release set the sample count to 0, and none of them runs inside encodeFrame,
+    // so a count of 0 here means this frame starts an accumulation (a reset, a new render size or the first frame).
+    const bool startsAccumulation = m_accumulation.sampleCount() == 0;
 
+#if HAS_IMGUI
+    drawLoadingPanel();
+#endif
     FrameResult frameResult = m_renderLoop.encodeFrame(
         commandBuffer,
         renderPassDescriptor,
@@ -2496,6 +3141,37 @@ void MetalRenderer::Impl::drawFrame() {
         activeSceneResources(),
         m_overlay,
         frameSettings);
+
+    if (!frameResult.wavefrontBudgetError.empty()) {
+        if (budgetError) {
+            *budgetError = frameResult.wavefrontBudgetError;
+        }
+        if (!m_wavefrontFrameRefused) {
+            NSLog(@"[Wavefront] %s", frameResult.wavefrontBudgetError.c_str());
+            m_wavefrontFrameRefused = true;
+        }
+        // Commit any earlier clears as usual. Keep the controls usable without showing or saving stale pixels.
+        if (!pendingSavePath.empty()) {
+            NSLog(@"[Wavefront] EXR save skipped because the frame was refused");
+            pendingSavePath.clear();
+        }
+        if (!m_options.headless) {
+#if HAS_IMGUI
+            if (m_overlayInitialized) {
+                ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+                ImGui::Begin("Render refused", nullptr,
+                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize);
+                ImGui::PushTextWrapPos(std::min(420.0f, ImGui::GetIO().DisplaySize.x - 40.0f));
+                ImGui::TextUnformatted(frameResult.wavefrontBudgetError.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::End();
+            }
+#endif
+            encodeOverlayOnly(commandBuffer);
+        }
+    } else {
+        m_wavefrontFrameRefused = false;
+    }
 
     m_lastCpuEncodeMs = (CFAbsoluteTimeGetCurrent() - encodeCpuStart) * 1000.0;
     if (m_verboseTiming && !m_firstDispatchTimingLogged) {
@@ -2524,7 +3200,9 @@ void MetalRenderer::Impl::drawFrame() {
         }
         if (auto strongSelf = weakSelf.lock()) {
             if (!strongSelf->m_options.headless) {
-                strongSelf->m_pathTraceFrameInFlight.store(false, std::memory_order_release);
+                strongSelf->m_gapPathTimes.gpuStart.store(cb.GPUStartTime, std::memory_order_relaxed);
+                strongSelf->m_gapPathTimes.gpuEnd.store(cb.GPUEndTime, std::memory_order_relaxed);
+                strongSelf->m_gapPathTimes.handler.store(CACurrentMediaTime(), std::memory_order_relaxed);
             }
             strongSelf->updatePerformanceStats(cb,
                                                statsBuffer,
@@ -2532,7 +3210,13 @@ void MetalRenderer::Impl::drawFrame() {
                                                debugBuffer,
                                                renderSize,
                                                finalSampleCount,
-                                               frameResult);
+                                               frameResult,
+                                               startsAccumulation);
+            // The frame stays in flight until its stats are read: while it is, resetAccumulation defers and the next
+            // path trace frame is not encoded, so neither can clear the sums or the stats buffer under this readback.
+            if (!strongSelf->m_options.headless) {
+                strongSelf->m_pathTraceFrameInFlight.store(false, std::memory_order_release);
+            }
         }
     }];
 
@@ -2559,6 +3243,7 @@ void MetalRenderer::Impl::drawFrame() {
     CFAbsoluteTime commitStart = CFAbsoluteTimeGetCurrent();
     if (!m_options.headless) {
         m_pathTraceFrameInFlight.store(true, std::memory_order_release);
+        m_gapPathTimes.commit.store(CACurrentMediaTime(), std::memory_order_relaxed);
     }
     [commandBuffer commit];
     CFAbsoluteTime commitEnd = CFAbsoluteTimeGetCurrent();
@@ -2763,7 +3448,18 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
                                                  MTLBufferHandle debugBuffer,
                                                  CGSize renderSize,
                                                  uint32_t finalSampleCount,
-                                                 const FrameResult& frameResult) {
+                                                 const FrameResult& frameResult,
+                                                 bool startsAccumulation) {
+    if (!frameResult.wavefrontBudgetError.empty()) {
+        return;
+    }
+    if (startsAccumulation) {
+        // This frame is the first of an accumulation, so the PBR counter sums start again here. resetAccumulation
+        // clears them too, but a new render size restarts the accumulation inside ensureTextures without it.
+        m_clampEventTotal = 0;
+        m_pbrMetricsSnapshot = PbrMetricsSnapshot{};
+        m_alphaHoleLimitLogged = false;
+    }
     if (!commandBuffer) {
         return;
     }
@@ -2805,6 +3501,8 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
     if (commandBuffer.GPUStartTime != 0 && commandBuffer.GPUEndTime != 0 &&
         commandBuffer.GPUEndTime > commandBuffer.GPUStartTime) {
         m_performanceStats.gpuTimeMs = (commandBuffer.GPUEndTime - commandBuffer.GPUStartTime) * 1000.0;
+        m_lastPathFrameGpuMs.store(m_performanceStats.gpuTimeMs, std::memory_order_relaxed);
+        m_completedPathFrames.fetch_add(1u, std::memory_order_release);
     } else {
         m_performanceStats.gpuTimeMs = 0.0;
     }
@@ -2821,22 +3519,6 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
         m_performanceStats.recommendedMaxWorkingSetBytes = 0u;
     }
     m_performanceStats.totalComputeDispatchCount = frameResult.totalComputeDispatchCount;
-    m_performanceStats.restirDiInitializeDispatchCount =
-        frameResult.restirDiInitializeDispatchCount;
-    m_performanceStats.restirDiInitialCandidateDispatchCount =
-        frameResult.restirDiInitialCandidateDispatchCount;
-    m_performanceStats.restirDiTemporalReuseDispatchCount =
-        frameResult.restirDiTemporalReuseDispatchCount;
-    m_performanceStats.restirDiSpatialReuseDispatchCount =
-        frameResult.restirDiSpatialReuseDispatchCount;
-    m_performanceStats.restirDiVisibilityDispatchCount =
-        frameResult.restirDiVisibilityDispatchCount;
-    m_performanceStats.restirDiApplyLightingDispatchCount =
-        frameResult.restirDiApplyLightingDispatchCount;
-    m_performanceStats.restirDiDebugAovDispatchCount =
-        frameResult.restirDiDebugAovDispatchCount;
-    m_performanceStats.restirDiHardwareTraceActive =
-        m_renderLoop.restirDiHardwareTraceActive();
     m_performanceStats.restirDiPathStatus = m_renderLoop.restirDiPathStatus();
     m_performanceStats.integrationDispatchCount = frameResult.integrationDispatchCount;
     m_performanceStats.presentationDispatchCount = frameResult.presentationDispatchCount;
@@ -2967,8 +3649,6 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
                 (static_cast<uint64_t>(stats->mneeContributionLumaSumHi) << 32) |
                 static_cast<uint64_t>(stats->mneeContributionLumaSumLo);
             m_performanceStats.mneeContributionLumaSumFixed = mneeLumaSumFixed;
-            m_performanceStats.hardwareSelfHitRejectedCount =
-                static_cast<uint64_t>(stats->hardwareSelfHitRejectedCount);
             if (stats->defaultFeatureGateViolationCount != 0u) {
                 NSLog(@"[Megakernel] ERROR: the default-features pipeline ran %u dispatch(es) with a "
                       "research or debug gate on. UniformBuilder::usesOnlyDefaultFeatures and "
@@ -2983,22 +3663,21 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
                 m_performanceStats.hardwareExcludeRetryHistogram[i] =
                     static_cast<uint64_t>(stats->hardwareExcludeRetryHistogram[i]);
             }
+            m_performanceStats.hardwareBandRejectionCount =
+                static_cast<uint64_t>(stats->hardwareBandRejectionCount);
+            m_performanceStats.hardwareBandBudgetSpentCount =
+                static_cast<uint64_t>(stats->hardwareBandBudgetSpentCount);
+            m_performanceStats.hardwareBandSegmentClampCount =
+                static_cast<uint64_t>(stats->hardwareBandSegmentClampCount);
             float missDist = 0.0f;
             std::memcpy(&missDist, &stats->hardwareMissLastDistanceBits, sizeof(float));
             m_performanceStats.hardwareMissLastDistance = missDist;
-            float selfHitDist = 0.0f;
-            std::memcpy(&selfHitDist, &stats->hardwareSelfHitLastDistanceBits, sizeof(float));
-            m_performanceStats.hardwareSelfHitLastDistance = selfHitDist;
             m_performanceStats.hardwareMissLastInstanceId = stats->hardwareMissLastInstanceId;
             m_performanceStats.hardwareMissLastPrimitiveId = stats->hardwareMissLastPrimitiveId;
             m_performanceStats.hardwareFallbackHitCount =
                 static_cast<uint64_t>(stats->hardwareFallbackHitCount);
             m_performanceStats.hardwareFirstHitFallbackCount =
                 static_cast<uint64_t>(stats->hardwareFirstHitFallbackCount);
-            m_performanceStats.hardwareShadowTMinRetryCount =
-                static_cast<uint64_t>(stats->hardwareShadowTMinRetryCount);
-            m_performanceStats.hardwareShadowNearForeignHitCount =
-                static_cast<uint64_t>(stats->hardwareShadowNearForeignHitCount);
             m_performanceStats.throughputNanInfCount =
                 static_cast<uint64_t>(stats->throughputNanInfCount);
             m_performanceStats.radianceNanInfCount =
@@ -3201,17 +3880,6 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
                         (capacity > 0u) ? static_cast<double>(peakActive) / static_cast<double>(capacity) : 0.0;
                 }
             }
-            if (stats->hardwareShadowNearForeignHitCount > 0u) {
-                static uint32_t s_lastNearForeignLogCount = 0u;
-                if (stats->hardwareShadowNearForeignHitCount != s_lastNearForeignLogCount) {
-                    s_lastNearForeignLogCount = stats->hardwareShadowNearForeignHitCount;
-                    NSLog(@"[ShadowRetry] tMinRetry=%u nearForeignHit=%u "
-                          "(HWRT shadow rays hitting t<kEpsilon foreign mesh — "
-                          "kParityReasonBelowTMin=0x20 in parity log)",
-                          stats->hardwareShadowTMinRetryCount,
-                          stats->hardwareShadowNearForeignHitCount);
-                }
-            }
             {
                 // Random walks that ended with no light (step limit or a mesh that is not closed), per material.
                 namespace st = PathTracerShaderTypes;
@@ -3237,7 +3905,7 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
                         const std::string line = PathTracer::SubsurfaceWalkLossDiagnostic(
                             sssScene.materialName(m), count(m, st::kSssWalkStatWalks),
                             count(m, st::kSssWalkStatOpenMesh), count(m, st::kSssWalkStatStepLimit),
-                            m_settings.sssMaxSteps);
+                            m_settings.sssMaxSteps, PathTracer::SubsurfaceWalkRouletteCap(m_settings));
                         if (!line.empty()) {
                             NSLog(@"[SSS] %s", line.c_str());
                         }
@@ -3245,135 +3913,149 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
                 }
             }
             m_pbrMetricsSnapshot.available = true;
-            m_pbrMetricsSnapshot.throughputNanInfCount =
+            m_pbrMetricsSnapshot.throughputNanInfCount +=
                 static_cast<uint64_t>(stats->throughputNanInfCount);
-            m_pbrMetricsSnapshot.radianceNanInfCount =
+            m_pbrMetricsSnapshot.radianceNanInfCount +=
                 static_cast<uint64_t>(stats->radianceNanInfCount);
-            // Every other counter here is the last frame's. The clamp count is the render's total, as Embree's is,
-            // so the headless clamp line and the PBR clamp ratio (events over every sample) count every frame.
+            // The stats buffer is cleared before every frame, so each counter here adds this frame's count: the
+            // snapshot holds the render's totals, as Embree's counters do (a 64 spp run is several frames). The
+            // radianceCacheStats[] array is already whole-render on the GPU and is copied, not added. The clamp
+            // count keeps its own total, because a resumed render restores it (restoreClampEventTotal).
             m_clampEventTotal += static_cast<uint64_t>(stats->clampEventCount);
             m_pbrMetricsSnapshot.clampEventCount = m_clampEventTotal;
-            m_pbrMetricsSnapshot.specNeeEnvAddedCount =
+            m_pbrMetricsSnapshot.hardwareBandRejectionCount +=
+                static_cast<uint64_t>(stats->hardwareBandRejectionCount);
+            const uint64_t bandBudgetSpentBefore = m_pbrMetricsSnapshot.hardwareBandBudgetSpentCount;
+            m_pbrMetricsSnapshot.hardwareBandBudgetSpentCount +=
+                static_cast<uint64_t>(stats->hardwareBandBudgetSpentCount);
+            if (bandBudgetSpentBefore == 0u && m_pbrMetricsSnapshot.hardwareBandBudgetSpentCount > 0u) {
+                // Logged once per accumulation, also without --pbrMetrics: the snapshot restarts with every
+                // accumulation, so the window logs the first frame that spends the budget, not every frame.
+                NSLog(@"[HWRT] Alpha-hole band budget spent in this accumulation: %llu hardware queries in this "
+                      @"frame used the band's last rejection and moved to tMin, which can skip a triangle between "
+                      @"the rejected hit and tMin. The render total is hardware_band_budget_spent_count in the "
+                      @"output metadata and the PBR metrics.",
+                      static_cast<unsigned long long>(m_pbrMetricsSnapshot.hardwareBandBudgetSpentCount));
+            }
+            m_pbrMetricsSnapshot.hardwareBandSegmentClampCount +=
+                static_cast<uint64_t>(stats->hardwareBandSegmentClampCount);
+            m_pbrMetricsSnapshot.specNeeEnvAddedCount +=
                 static_cast<uint64_t>(stats->specNeeEnvAddedCount);
-            m_pbrMetricsSnapshot.specNeeRectAddedCount =
+            m_pbrMetricsSnapshot.specNeeRectAddedCount +=
                 static_cast<uint64_t>(stats->specNeeRectAddedCount);
-            m_pbrMetricsSnapshot.mneeEligibleCount =
+            m_pbrMetricsSnapshot.mneeEligibleCount +=
                 static_cast<uint64_t>(stats->mneeEligibleCount);
-            m_pbrMetricsSnapshot.mneeEnvAttemptCount =
+            m_pbrMetricsSnapshot.mneeEnvAttemptCount +=
                 static_cast<uint64_t>(stats->mneeEnvAttemptCount);
-            m_pbrMetricsSnapshot.mneeEnvAddedCount =
+            m_pbrMetricsSnapshot.mneeEnvAddedCount +=
                 static_cast<uint64_t>(stats->mneeEnvAddedCount);
-            m_pbrMetricsSnapshot.mneeEnvChainUnsupportedCount =
-                static_cast<uint64_t>(stats->mneeEnvChainUnsupportedCount);
-            m_pbrMetricsSnapshot.mneeEnvChainNonDeltaBlockCount =
-                static_cast<uint64_t>(stats->mneeEnvChainNonDeltaBlockCount);
-            m_pbrMetricsSnapshot.mneeEnvChainSampleRejectCount =
-                static_cast<uint64_t>(stats->mneeEnvChainSampleRejectCount);
-            m_pbrMetricsSnapshot.mneeEnvChainWeightRejectCount =
-                static_cast<uint64_t>(stats->mneeEnvChainWeightRejectCount);
-            m_pbrMetricsSnapshot.mneeEnvChainMaxBounceCount =
-                static_cast<uint64_t>(stats->mneeEnvChainMaxBounceCount);
-            m_pbrMetricsSnapshot.mneeRectAddedCount =
+            m_pbrMetricsSnapshot.wavefrontShadowOriginRetraceCount +=
+                static_cast<uint64_t>(stats->wavefrontShadowOriginRetraceCount);
+            m_pbrMetricsSnapshot.shadowOriginAttemptsUsedUpCount +=
+                static_cast<uint64_t>(stats->shadowOriginAttemptsUsedUpCount);
+            m_pbrMetricsSnapshot.shadowAlphaSkipsUsedUpCount +=
+                static_cast<uint64_t>(stats->shadowAlphaSkipsUsedUpCount);
+            m_pbrMetricsSnapshot.mneeRectAddedCount +=
                 static_cast<uint64_t>(stats->mneeRectAddedCount);
-            m_pbrMetricsSnapshot.mneeContributionCount =
+            m_pbrMetricsSnapshot.mneeContributionCount +=
                 static_cast<uint64_t>(stats->mneeContributionCount);
-            m_pbrMetricsSnapshot.restirDiRegirCandidateCount =
+            m_pbrMetricsSnapshot.restirDiRegirCandidateCount +=
                 static_cast<uint64_t>(stats->restirDiRegirCandidateCount);
-            m_pbrMetricsSnapshot.restirDiRegirAcceptedCount =
+            m_pbrMetricsSnapshot.restirDiRegirAcceptedCount +=
                 static_cast<uint64_t>(stats->restirDiRegirAcceptedCount);
-            m_pbrMetricsSnapshot.restirDiRegirFallbackCount =
+            m_pbrMetricsSnapshot.restirDiRegirFallbackCount +=
                 static_cast<uint64_t>(stats->restirDiRegirFallbackCount);
-            m_pbrMetricsSnapshot.restirGiCandidateCount =
+            m_pbrMetricsSnapshot.restirGiCandidateCount +=
                 static_cast<uint64_t>(stats->restirGiCandidateCount);
-            m_pbrMetricsSnapshot.restirGiReservoirUpdateCount =
+            m_pbrMetricsSnapshot.restirGiReservoirUpdateCount +=
                 static_cast<uint64_t>(stats->restirGiReservoirUpdateCount);
-            m_pbrMetricsSnapshot.restirGiAcceptCount =
+            m_pbrMetricsSnapshot.restirGiAcceptCount +=
                 static_cast<uint64_t>(stats->restirGiAcceptCount);
-            m_pbrMetricsSnapshot.restirGiRejectCount =
+            m_pbrMetricsSnapshot.restirGiRejectCount +=
                 static_cast<uint64_t>(stats->restirGiRejectCount);
-            m_pbrMetricsSnapshot.restirGiFallbackCount =
+            m_pbrMetricsSnapshot.restirGiFallbackCount +=
                 static_cast<uint64_t>(stats->restirGiFallbackCount);
-            m_pbrMetricsSnapshot.pathGuidingCandidateCount =
+            m_pbrMetricsSnapshot.pathGuidingCandidateCount +=
                 static_cast<uint64_t>(stats->pathGuidingCandidateCount);
-            m_pbrMetricsSnapshot.pathGuidingUsedCount =
+            m_pbrMetricsSnapshot.pathGuidingUsedCount +=
                 static_cast<uint64_t>(stats->pathGuidingUsedCount);
-            m_pbrMetricsSnapshot.pathGuidingFallbackCount =
+            m_pbrMetricsSnapshot.pathGuidingFallbackCount +=
                 static_cast<uint64_t>(stats->pathGuidingFallbackCount);
-            m_pbrMetricsSnapshot.pathGuidingInvalidCount =
+            m_pbrMetricsSnapshot.pathGuidingInvalidCount +=
                 static_cast<uint64_t>(stats->pathGuidingInvalidCount);
-            m_pbrMetricsSnapshot.restirPtCandidateCount =
+            m_pbrMetricsSnapshot.restirPtCandidateCount +=
                 static_cast<uint64_t>(stats->restirPtCandidateCount);
-            m_pbrMetricsSnapshot.restirPtReservoirUpdateCount =
+            m_pbrMetricsSnapshot.restirPtReservoirUpdateCount +=
                 static_cast<uint64_t>(stats->restirPtReservoirUpdateCount);
-            m_pbrMetricsSnapshot.restirPtRejectedInvalidCount =
+            m_pbrMetricsSnapshot.restirPtRejectedInvalidCount +=
                 static_cast<uint64_t>(stats->restirPtRejectedInvalidCount);
-            m_pbrMetricsSnapshot.restirPtRejectedUnsupportedCount =
+            m_pbrMetricsSnapshot.restirPtRejectedUnsupportedCount +=
                 static_cast<uint64_t>(stats->restirPtRejectedUnsupportedCount);
-            m_pbrMetricsSnapshot.restirPtDebugRecordCount =
+            m_pbrMetricsSnapshot.restirPtDebugRecordCount +=
                 static_cast<uint64_t>(stats->restirPtDebugRecordCount);
-            m_pbrMetricsSnapshot.restirPtReuseCandidateCount =
+            m_pbrMetricsSnapshot.restirPtReuseCandidateCount +=
                 static_cast<uint64_t>(stats->restirPtReuseCandidateCount);
-            m_pbrMetricsSnapshot.restirPtReuseAppliedCount =
+            m_pbrMetricsSnapshot.restirPtReuseAppliedCount +=
                 static_cast<uint64_t>(stats->restirPtReuseAppliedCount);
-            m_pbrMetricsSnapshot.restirPtReuseRejectedInvalidCount =
+            m_pbrMetricsSnapshot.restirPtReuseRejectedInvalidCount +=
                 static_cast<uint64_t>(stats->restirPtReuseRejectedInvalidCount);
-            m_pbrMetricsSnapshot.restirPtReuseFallbackCount =
+            m_pbrMetricsSnapshot.restirPtReuseFallbackCount +=
                 static_cast<uint64_t>(stats->restirPtReuseFallbackCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedCandidateCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedCandidateCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedCandidateCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedInitialSelectedCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedInitialSelectedCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedInitialSelectedCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedTemporalAcceptedCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedTemporalAcceptedCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedTemporalAcceptedCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedTemporalRejectedCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedTemporalRejectedCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedTemporalRejectedCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedSpatialAcceptedCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedSpatialAcceptedCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedSpatialAcceptedCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedSpatialRejectedCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedSpatialRejectedCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedSpatialRejectedCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftGeometryCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftGeometryCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedInvalidShiftGeometryCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftMaterialCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftMaterialCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedInvalidShiftMaterialCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftPdfCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftPdfCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedInvalidShiftPdfCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftVisibilityCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftVisibilityCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedInvalidShiftVisibilityCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftInvertibilityCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftInvertibilityCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedInvalidShiftInvertibilityCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftUnsupportedCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedInvalidShiftUnsupportedCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedInvalidShiftUnsupportedCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedDuplicateScoreSum =
+            m_pbrMetricsSnapshot.restirPtEnhancedDuplicateScoreSum +=
                 static_cast<uint64_t>(stats->restirPtEnhancedDuplicateScoreSum);
-            m_pbrMetricsSnapshot.restirPtEnhancedBiasedCCapApplicationCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedBiasedCCapApplicationCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedBiasedCCapApplicationCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedVectorWeightUseCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedVectorWeightUseCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedVectorWeightUseCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedReplayCompactionInputCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedReplayCompactionInputCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedReplayCompactionInputCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedReplayCompactionOutputCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedReplayCompactionOutputCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedReplayCompactionOutputCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedFallbackCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedFallbackCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedFallbackCount);
-            m_pbrMetricsSnapshot.restirPtEnhancedCanonicalSampleCount =
+            m_pbrMetricsSnapshot.restirPtEnhancedCanonicalSampleCount +=
                 static_cast<uint64_t>(stats->restirPtEnhancedCanonicalSampleCount);
             for (uint32_t i = 0u; i < PathTracerShaderTypes::kRestirPathReservoirDepthCount; ++i) {
-                m_pbrMetricsSnapshot.restirPtEnhancedPathLengthHistogram[i] =
+                m_pbrMetricsSnapshot.restirPtEnhancedPathLengthHistogram[i] +=
                     static_cast<uint64_t>(stats->restirPtEnhancedPathLengthHistogram[i]);
-                m_pbrMetricsSnapshot.restirPtEnhancedReconnectionDepthHistogram[i] =
+                m_pbrMetricsSnapshot.restirPtEnhancedReconnectionDepthHistogram[i] +=
                     static_cast<uint64_t>(stats->restirPtEnhancedReconnectionDepthHistogram[i]);
             }
-            m_pbrMetricsSnapshot.radianceCacheQueryCount =
+            m_pbrMetricsSnapshot.radianceCacheQueryCount +=
                 static_cast<uint64_t>(stats->radianceCacheQueryCount);
-            m_pbrMetricsSnapshot.radianceCacheHitCount =
+            m_pbrMetricsSnapshot.radianceCacheHitCount +=
                 static_cast<uint64_t>(stats->radianceCacheHitCount);
-            m_pbrMetricsSnapshot.radianceCacheMissCount =
+            m_pbrMetricsSnapshot.radianceCacheMissCount +=
                 static_cast<uint64_t>(stats->radianceCacheMissCount);
-            m_pbrMetricsSnapshot.radianceCacheTrainCount =
+            m_pbrMetricsSnapshot.radianceCacheTrainCount +=
                 static_cast<uint64_t>(stats->radianceCacheTrainCount);
-            m_pbrMetricsSnapshot.radianceCacheFallbackCount =
+            m_pbrMetricsSnapshot.radianceCacheFallbackCount +=
                 static_cast<uint64_t>(stats->radianceCacheFallbackCount);
-            m_pbrMetricsSnapshot.radianceCacheInvalidCount =
+            m_pbrMetricsSnapshot.radianceCacheInvalidCount +=
                 static_cast<uint64_t>(stats->radianceCacheInvalidCount);
             static_assert(PathTracerShaderTypes::kRadianceCacheStatCount ==
                               PathTracer::RadianceCacheTraining::kStatCount,
@@ -3383,40 +4065,51 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
                     (static_cast<uint64_t>(stats->radianceCacheStats[i].hi) << 32u) |
                     static_cast<uint64_t>(stats->radianceCacheStats[i].lo);
             }
-            m_pbrMetricsSnapshot.causticEyeVertexCount =
+            m_pbrMetricsSnapshot.causticEyeVertexCount +=
                 static_cast<uint64_t>(stats->causticEyeVertexCount);
-            m_pbrMetricsSnapshot.causticLightVertexCount =
+            m_pbrMetricsSnapshot.causticLightVertexCount +=
                 static_cast<uint64_t>(stats->causticLightVertexCount);
-            m_pbrMetricsSnapshot.causticConnectionCandidateCount =
+            m_pbrMetricsSnapshot.causticConnectionCandidateCount +=
                 static_cast<uint64_t>(stats->causticConnectionCandidateCount);
-            m_pbrMetricsSnapshot.causticDeltaChainCount =
+            m_pbrMetricsSnapshot.causticDeltaChainCount +=
                 static_cast<uint64_t>(stats->causticDeltaChainCount);
-            m_pbrMetricsSnapshot.causticDebugClassificationCount =
+            m_pbrMetricsSnapshot.causticDebugClassificationCount +=
                 static_cast<uint64_t>(stats->causticDebugClassificationCount);
-            m_pbrMetricsSnapshot.volumeTransmittanceQueryCount =
+            m_pbrMetricsSnapshot.volumeTransmittanceQueryCount +=
                 static_cast<uint64_t>(stats->volumeTransmittanceQueryCount);
-            m_pbrMetricsSnapshot.volumeScatterEventCount =
+            m_pbrMetricsSnapshot.volumeScatterEventCount +=
                 static_cast<uint64_t>(stats->volumeScatterEventCount);
-            m_pbrMetricsSnapshot.volumeNeeRayCount =
+            m_pbrMetricsSnapshot.volumeNeeRayCount +=
                 static_cast<uint64_t>(stats->volumeNeeRayCount);
-            m_pbrMetricsSnapshot.volumePhaseSampleCount =
+            m_pbrMetricsSnapshot.volumePhaseSampleCount +=
                 static_cast<uint64_t>(stats->volumePhaseSampleCount);
-            m_pbrMetricsSnapshot.volumeMediumBoundaryEventCount =
+            m_pbrMetricsSnapshot.volumeMediumBoundaryEventCount +=
                 static_cast<uint64_t>(stats->volumeMediumBoundaryEventCount);
-            m_pbrMetricsSnapshot.volumeFallbackCount =
+            m_pbrMetricsSnapshot.volumeFallbackCount +=
                 static_cast<uint64_t>(stats->volumeFallbackCount);
-            m_pbrMetricsSnapshot.spectralWavelengthSampleCount =
+            m_pbrMetricsSnapshot.spectralWavelengthSampleCount +=
                 static_cast<uint64_t>(stats->spectralWavelengthSampleCount);
-            m_pbrMetricsSnapshot.spectralMaterialLookupCount =
+            m_pbrMetricsSnapshot.spectralMaterialLookupCount +=
                 static_cast<uint64_t>(stats->spectralMaterialLookupCount);
-            m_pbrMetricsSnapshot.spectralDispersionEventCount =
+            m_pbrMetricsSnapshot.spectralDispersionEventCount +=
                 static_cast<uint64_t>(stats->spectralDispersionEventCount);
-            m_pbrMetricsSnapshot.spectralFallbackCount =
+            m_pbrMetricsSnapshot.spectralFallbackCount +=
                 static_cast<uint64_t>(stats->spectralFallbackCount);
-            m_pbrMetricsSnapshot.spectralCollapseCount =
+            m_pbrMetricsSnapshot.spectralCollapseCount +=
                 static_cast<uint64_t>(stats->spectralCollapseCount);
-            m_pbrMetricsSnapshot.spectralWavelengthChannelSampleCount =
+            m_pbrMetricsSnapshot.spectralWavelengthChannelSampleCount +=
                 static_cast<uint64_t>(stats->spectralWavelengthChannelSampleCount);
+            m_pbrMetricsSnapshot.alphaHoleLimitCount +=
+                static_cast<uint64_t>(stats->alphaHoleLimitCount);
+            // A hole past the per-trace limit uses a depth, a bias. Log it once per accumulation, as the [SSS]
+            // line, so the window does not hide it (headless prints its own [AlphaHole] line with the total).
+            if (!m_alphaHoleLimitLogged && m_pbrMetricsSnapshot.alphaHoleLimitCount > 0u) {
+                m_alphaHoleLimitLogged = true;
+                NSLog(@"[AlphaHole] holes past the limit of 64 per trace (each used a depth, a bias): %llu in the "
+                      @"first %u samples of this render",
+                      static_cast<unsigned long long>(m_pbrMetricsSnapshot.alphaHoleLimitCount),
+                      finalSampleCount);
+            }
             m_pbrMetricsSnapshot.maxThroughputByBounce.clear();
             m_performanceStats.hardwareLastResultType = stats->hardwareLastResultType;
             m_performanceStats.hardwareLastInstanceId = stats->hardwareLastInstanceId;
@@ -3500,15 +4193,10 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
                 const double lumaAvg = (stats->mneeContributionCount > 0)
                                            ? (lumaSum / static_cast<double>(stats->mneeContributionCount))
                                            : 0.0;
-                NSLog(@"MNEE accounting: eligible=%u env(attempt=%u added=%u chain[unsupported=%u nonDelta=%u sampleReject=%u weightReject=%u maxBounce=%u]) rect(attempt=%u added=%u) contrib(count=%u lumaSum=%.6f avg=%.6f)",
+                NSLog(@"MNEE accounting: eligible=%u env(attempt=%u added=%u) rect(attempt=%u added=%u) contrib(count=%u lumaSum=%.6f avg=%.6f)",
                       stats->mneeEligibleCount,
                       stats->mneeEnvAttemptCount,
                       stats->mneeEnvAddedCount,
-                      stats->mneeEnvChainUnsupportedCount,
-                      stats->mneeEnvChainNonDeltaBlockCount,
-                      stats->mneeEnvChainSampleRejectCount,
-                      stats->mneeEnvChainWeightRejectCount,
-                      stats->mneeEnvChainMaxBounceCount,
                       stats->mneeRectAttemptCount,
                       stats->mneeRectAddedCount,
                       stats->mneeContributionCount,
@@ -3554,22 +4242,22 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
             m_performanceStats.mneeRectAddedCount = 0;
             m_performanceStats.mneeContributionCount = 0;
             m_performanceStats.mneeContributionLumaSumFixed = 0;
-            m_performanceStats.hardwareSelfHitRejectedCount = 0;
             std::fill(std::begin(m_performanceStats.hardwareMissDistanceBins),
                       std::end(m_performanceStats.hardwareMissDistanceBins),
                       0ull);
             std::fill(std::begin(m_performanceStats.hardwareExcludeRetryHistogram),
                       std::end(m_performanceStats.hardwareExcludeRetryHistogram),
                       0ull);
+            m_performanceStats.hardwareBandRejectionCount = 0;
+            m_performanceStats.hardwareBandBudgetSpentCount = 0;
+            m_performanceStats.hardwareBandSegmentClampCount = 0;
             m_performanceStats.hardwareMissLastDistance = 0.0f;
-            m_performanceStats.hardwareSelfHitLastDistance = 0.0f;
             m_performanceStats.hardwareMissLastInstanceId = 0;
             m_performanceStats.hardwareMissLastPrimitiveId = 0;
             m_performanceStats.hardwareFallbackHitCount = 0;
             m_performanceStats.hardwareFirstHitFallbackCount = 0;
-            m_performanceStats.hardwareShadowTMinRetryCount = 0;
-            m_performanceStats.hardwareShadowNearForeignHitCount = 0;
             m_pbrMetricsSnapshot = PbrMetricsSnapshot{};
+            m_alphaHoleLimitLogged = false;
             m_performanceStats.hardwareLastResultType = 0;
             m_performanceStats.hardwareLastInstanceId = 0;
             m_performanceStats.hardwareLastPrimitiveId = 0;
@@ -3612,21 +4300,20 @@ void MetalRenderer::Impl::updatePerformanceStats(MTLCommandBufferHandle commandB
         m_performanceStats.mneeRectAddedCount = 0;
         m_performanceStats.mneeContributionCount = 0;
         m_performanceStats.mneeContributionLumaSumFixed = 0;
-        m_performanceStats.hardwareSelfHitRejectedCount = 0;
         std::fill(std::begin(m_performanceStats.hardwareMissDistanceBins),
                   std::end(m_performanceStats.hardwareMissDistanceBins),
                   0ull);
         std::fill(std::begin(m_performanceStats.hardwareExcludeRetryHistogram),
                   std::end(m_performanceStats.hardwareExcludeRetryHistogram),
                   0ull);
+        m_performanceStats.hardwareBandRejectionCount = 0;
+        m_performanceStats.hardwareBandBudgetSpentCount = 0;
+        m_performanceStats.hardwareBandSegmentClampCount = 0;
         m_performanceStats.hardwareMissLastDistance = 0.0f;
-        m_performanceStats.hardwareSelfHitLastDistance = 0.0f;
         m_performanceStats.hardwareMissLastInstanceId = 0;
         m_performanceStats.hardwareMissLastPrimitiveId = 0;
         m_performanceStats.hardwareFallbackHitCount = 0;
         m_performanceStats.hardwareFirstHitFallbackCount = 0;
-        m_performanceStats.hardwareShadowTMinRetryCount = 0;
-        m_performanceStats.hardwareShadowNearForeignHitCount = 0;
         m_pbrMetricsSnapshot = PbrMetricsSnapshot{};
         m_performanceStats.hardwareLastResultType = 0;
         m_performanceStats.hardwareLastInstanceId = 0;
@@ -4201,6 +4888,27 @@ void MetalRenderer::Impl::resetInteractiveStatsWindow(CFAbsoluteTime now) {
     m_interactiveStatsWindowRays = 0;
     m_interactiveStatsWindowRaySeconds = 0.0;
     m_interactiveStatsWindowSamples = 0;
+}
+
+// The texture budget line of the panel (O85): the budget's loaded bytes, the budget, and the maps it skipped. Runs on
+// the main thread right before buildUI, so it never races syncEnvironmentMap or a scene switch, and the panel always
+// shows the scene that is active now (not the scene of the last completed path trace frame).
+void MetalRenderer::Impl::refreshTextureBudgetStats() {
+    // A load queued behind a cancelled worker counts as loading too: the stage is Idle until the worker posts its
+    // completion and the queued load starts (O95).
+    m_performanceStats.textureSceneLoading = m_sceneLoadStage == SceneLoadStage::LoadScene ||
+                                             m_sceneLoadStage == SceneLoadStage::Activate ||
+                                             m_queuedSceneLoad.has_value();
+    const auto& sceneResources = activeSceneResources();
+    m_performanceStats.textureLoadedBytes = sceneResources.textureBytesLoaded();
+    m_performanceStats.textureBudgetBytes = sceneResources.textureLoadPolicy().maxTextureBytes;
+    uint64_t budgetSkippedMaps = 0u;
+    for (size_t slot = 0; slot < PathTracer::kMaterialTextureSemanticSlots; ++slot) {
+        budgetSkippedMaps += sceneResources.textureBudgetSkippedCount(
+            static_cast<PathTracer::MaterialTextureSemantic>(slot));
+    }
+    m_performanceStats.textureBudgetSkippedMaps = budgetSkippedMaps;
+    m_performanceStats.textureBudgetSkippedBytes = sceneResources.textureBudgetSkippedBytes();
 }
 
 void MetalRenderer::Impl::recordInteractiveStatsSample(CFAbsoluteTime now) {
@@ -5468,15 +6176,9 @@ void MetalRenderer::Impl::releaseActiveSceneForExclusiveLoad(const std::string& 
           nextSceneId.c_str(),
           m_activeSceneId.empty() ? "<none>" : m_activeSceneId.c_str());
 
-    if (id<MTLCommandQueue> queue = m_context.commandQueue()) {
-        id<MTLCommandBuffer> drain = [queue commandBuffer];
-        if (drain) {
-            drain.label = @"Exclusive Scene Load Drain";
-            [drain commit];
-            [drain waitUntilCompleted];
-        }
-    }
-    m_pathTraceFrameInFlight.store(false, std::memory_order_release);
+    // Waits for the GPU and for the path trace frame's stats readback, which reads the scene released below. The flag
+    // is false after the wait; it is no longer forced to false while a handler may still be reading.
+    waitForFramesInFlightBeforeSceneRelease("exclusive scene load");
     m_interactiveUiFrameInFlight.store(false, std::memory_order_release);
 
     m_denoiser.releaseMetalStagingBuffers();
@@ -5491,6 +6193,7 @@ void MetalRenderer::Impl::releaseActiveSceneForExclusiveLoad(const std::string& 
     m_cameraCollisionTriangles.clear();
     m_cameraCollisionBvh = PathTracer::BvhBuildOutput{};
     resetFirstPersonMotion();
+    m_lastPathFrameGpuMs.store(0.0, std::memory_order_relaxed);
     resetAccumulation();
     if (id<MTLCommandQueue> queue = m_context.commandQueue()) {
         id<MTLCommandBuffer> drain = [queue commandBuffer];
@@ -5578,6 +6281,7 @@ void MetalRenderer::Impl::startQueuedSceneLoadIfPossible() {
     m_sceneSwapDrainWarningLogged = false;
     m_sceneLoadStage = SceneLoadStage::LoadScene;
     m_sceneLoadWorkerActive = true;
+    flushFrameGapSummary("a scene load started");
     launchSceneLoadWorker(request, generation);
 
     NSLog(@"[SceneLoad] staged load id='%s' path='%s' exclusive=%d",
@@ -5633,20 +6337,22 @@ void MetalRenderer::Impl::launchSceneLoadWorker(SceneLoadRequest request, uint64
             return;
         }
 
+        // Since the window loads mip chains (O81), a load with no command queue would leave mip levels that nothing
+        // writes, so a nil queue stops the load with an error, as a missing device does (#346 review finding 5).
+        id<MTLCommandQueue> loadQueue = device ? [device newCommandQueue] : nil;
         if (!device) {
             completion->errorMessage = "Metal device unavailable";
+        } else if (!loadQueue) {
+            completion->errorMessage = "Metal could not create the scene load command queue";
         } else {
             completion->resources = std::make_unique<PathTracer::SceneResources>();
-            id<MTLCommandQueue> loadQueue = [device newCommandQueue];
-            if (loadQueue) {
-                loadQueue.label = @"Scene Load Queue";
-            }
+            loadQueue.label = @"Scene Load Queue";
             completion->resources->initialize(device, loadQueue, supportsRaytracing);
             const PathTracer::TextureLoadPolicy interactiveTexturePolicy =
                 MakeInteractiveTextureLoadPolicy(device);
             completion->resources->setTextureLoadPolicy(interactiveTexturePolicy);
-            NSLog(@"[SceneLoad] interactive texture policy maxDimension=%u maxTextureBytes=%.2f MiB",
-                  interactiveTexturePolicy.maxDimension,
+            NSLog(@"[SceneLoad] interactive texture policy: full size with mip chains, as headless; budget "
+                  @"maxTextureBytes=%.2f MiB (past it, normal and occlusion maps are skipped)",
                   BytesToMiB(interactiveTexturePolicy.maxTextureBytes));
 
             SceneManager workerSceneManager(sceneDirectory);
@@ -5663,27 +6369,22 @@ void MetalRenderer::Impl::launchSceneLoadWorker(SceneLoadRequest request, uint64
                 return;
             } else {
                 const auto& textureInventory = completion->resources->textureInventory();
-                uint64_t textureClampedCount = 0u;
-                for (const auto& texture : textureInventory) {
-                    if (texture.clampedByDimension) {
-                        ++textureClampedCount;
-                    }
-                }
                 const PathTracer::TextureLoadPolicy texturePolicy =
                     completion->resources->textureLoadPolicy();
-                NSLog(@"[TexturePolicy] interactive summary id='%s' loaded=%zu clamped=%llu skipped=%llu "
+                NSLog(@"[TexturePolicy] interactive summary id='%s' loaded=%zu skipped=%llu "
                       "footprintMipChains=%llu "
-                      "policy=%s pilotMode=%s maxDimension=%u maxTextureBytes=%.2f MiB loadedTextureBytes=%.2f MiB",
+                      "policy=%s pilotMode=%s maxTextureBytes=%.2f MiB loadedTextureBytes=%.2f MiB",
                       request.activeSceneId.c_str(),
                       textureInventory.size(),
-                      static_cast<unsigned long long>(textureClampedCount),
                       static_cast<unsigned long long>(completion->resources->texturePolicySkippedCount()),
                       static_cast<unsigned long long>(completion->resources->footprintMipChainCount()),
                       TextureBudgetPolicyLabel(texturePolicy.policy),
                       PilotModeLabel(texturePolicy.pilotMode),
-                      texturePolicy.maxDimension,
                       BytesToMiB(texturePolicy.maxTextureBytes),
                       BytesToMiB(completion->resources->estimatedTextureMemoryBytes()));
+                NSLog(@"[TexturePolicy] interactive budget skips id='%s' %s",
+                      request.activeSceneId.c_str(),
+                      completion->resources->textureBudgetSkipSummary().c_str());
                 if (SceneLoadDiagnosticsEnabled()) {
                     const MeshAggregateStats parsedMeshStats = CollectMeshAggregateStats(*completion->resources);
                     NSLog(@"[SceneDiag] workerParseComplete id='%s' path='%s' materials=%u meshes=%u vertices=%llu indices=%llu triangles=%u",
@@ -5961,6 +6662,20 @@ void MetalRenderer::Impl::serviceSceneLoadState(bool allowGpuWork) {
                 }
             }
 
+            // The drain proves the GPU is done with the outgoing scene, but the path trace frame's completed handler
+            // may still read it for the stats. Frames are UI-only in this stage, so no new path frame starts: poll
+            // again at the next frame until the handler has cleared the flag. Window only; headless never sets it.
+            if (pathTraceFrameInFlight()) {
+                if (!m_sceneSwapDrainWarningLogged && m_sceneSwapDrainStartTime > 0.0) {
+                    const double elapsedMs = (CFAbsoluteTimeGetCurrent() - m_sceneSwapDrainStartTime) * 1000.0;
+                    if (elapsedMs >= 2000.0) {
+                        m_sceneSwapDrainWarningLogged = true;
+                        NSLog(@"[SceneLoad] waiting for the path trace frame's completed handler %.0fms", elapsedMs);
+                    }
+                }
+                break;
+            }
+
             if (SceneLoadDiagnosticsEnabled()) {
                 const auto& outgoing = activeSceneResources();
                 const MeshAggregateStats outgoingMeshStats = CollectMeshAggregateStats(outgoing);
@@ -5996,7 +6711,11 @@ void MetalRenderer::Impl::serviceSceneLoadState(bool allowGpuWork) {
             }
             m_loadedSceneResources = std::move(pending.resources);
             m_settings = pending.settings;
+            applyWindowSpectralFlags(m_settings);
             m_settings.renderScale = ClampRenderScale(m_settings.renderScale);
+            resolveSourceFeaturesForActivatedScene(pending.activeSceneId.c_str());
+            // After the new scene's resources are active: the refusal resolves their source features.
+            refuseUnsupportedSpectral("requested by the --spectral* flags or the scene's spectral tokens");
             keepPresentationLockAfterSceneLoad();
             m_cameraCollisionSource = nullptr;
             resetFirstPersonMotion();
@@ -6013,8 +6732,15 @@ void MetalRenderer::Impl::serviceSceneLoadState(bool allowGpuWork) {
             m_sceneLoadExclusiveActive = false;
             m_sceneLoadStage = SceneLoadStage::Idle;
             NSLog(@"[SceneLoad] activated scene '%s'", m_activeSceneId.c_str());
+            LogViewportMaxDepth(m_settings, m_activeSceneId);
+            m_lastPathFrameGpuMs.store(0.0, std::memory_order_relaxed);
+            m_frameGapSceneLoadTime = CFAbsoluteTimeGetCurrent();
+            PathTracer::FrameGapEvents::record("activated scene '%s'", m_activeSceneId.c_str());
             for (const std::string& line :
                  PathTracer::SubsurfaceNotScatteringDiagnostics(activeSceneResources(), m_settings)) {
+                NSLog(@"[SSS] %s", line.c_str());
+            }
+            for (const std::string& line : PathTracer::SubsurfaceWalkRouletteDiagnostics(m_settings)) {
                 NSLog(@"[SSS] %s", line.c_str());
             }
             if (SceneLoadDiagnosticsEnabled()) {
@@ -6232,11 +6958,14 @@ void MetalRenderer::Impl::setupDefaultScene() {
             }
             PreserveViewportQualityAfterInteractiveSceneLoad(updatedSettings, m_settings);
             m_settings = updatedSettings;
+            applyWindowSpectralFlags(m_settings);
+            refuseUnsupportedSpectral("requested by the --spectral* flags or the scene's spectral tokens");
             m_settings.renderScale = ClampRenderScale(m_settings.renderScale);
             m_sceneResources.setSoftwareRayTracingOverride(m_settings.enableSoftwareRayTracing);
             applyBackgroundSettings();
             m_sceneResources.rebuildAccelerationStructures();
             m_activeSceneId = targetIdentifier;
+            LogViewportMaxDepth(m_settings, m_activeSceneId);
             syncCameraSmoothingToTarget();
             return;
         }
@@ -6319,7 +7048,103 @@ void MetalRenderer::Impl::setupDefaultScene() {
         }
     }
 
+    // No scene loaded: the procedural scene, with the window's spectral flags as after a load. The refusal runs once
+    // the procedural scene is built, because it reads the active scene's materials.
+    applyWindowSpectralFlags(m_settings);
     buildProceduralScene();
+    refuseUnsupportedSpectral("requested by the --spectral* flags");
+    LogViewportMaxDepth(m_settings, "procedural");
+}
+
+void MetalRenderer::Impl::waitForFramesInFlightBeforeSceneRelease(const char* reason) {
+    if (m_options.headless) {
+        return;  // Headless waits for each command buffer when it commits it.
+    }
+    NSString* tag = m_shutdown ? @"Quit" : @"SceneSwitch";
+    if (m_shutdown) {
+        NSLog(@"[Quit] %s: waiting for frames in flight", reason);
+    }
+    bool warned = false;
+    const CFAbsoluteTime waitStart = CFAbsoluteTimeGetCurrent();
+    // The queue runs its command buffers in order: when this empty one completes, the GPU is done with the scene.
+    if (id<MTLCommandQueue> queue = m_context.commandQueue()) {
+        id<MTLCommandBuffer> drain = [queue commandBuffer];
+        if (drain) {
+            drain.label = @"Scene Release Drain";
+            [drain commit];
+            // A slow path handler can hold the drain itself. Warn once, then keep waiting safely.
+            while (m_shutdown) {
+                const MTLCommandBufferStatus status = drain.status;
+                if (status == MTLCommandBufferStatusCompleted || status == MTLCommandBufferStatusError) {
+                    break;
+                }
+                const double waitedMs = (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0;
+                if (waitedMs >= 2000.0) {
+                    NSLog(@"[Quit] %s: still waiting for the queue drain after %.0f ms", reason, waitedMs);
+                    warned = true;
+                    break;
+                }
+                [NSThread sleepForTimeInterval:0.001];
+            }
+            [drain waitUntilCompleted];
+        } else {
+            NSLog(@"[%@] %s: no drain command buffer; waiting for the path trace frame's handler only",
+                  tag, reason);
+        }
+    }
+    // Metal can still be running the completed handler of the last path trace frame. The handler reads the active
+    // scene (updatePerformanceStats) and clears the flag only after that read, so wait for the flag too. Every frame
+    // that sets the flag commits its command buffer, and Metal runs the handler of a failed command buffer as well.
+    while (m_pathTraceFrameInFlight.load(std::memory_order_acquire)) {
+        const double waitedMs = (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0;
+        if (!warned && waitedMs >= 2000.0) {
+            warned = true;
+            NSLog(@"[%@] %s: still waiting for the path trace frame in flight after %.0f ms", tag, reason, waitedMs);
+        }
+        [NSThread sleepForTimeInterval:0.0005];
+    }
+    NSLog(@"[%@] %s: frames in flight finished after %.1f ms",
+          tag, reason,
+          (CFAbsoluteTimeGetCurrent() - waitStart) * 1000.0);
+}
+
+void MetalRenderer::Impl::switchToProceduralScene() {
+    flushFrameGapSummary("a switch to the procedural scene started");
+    cancelPendingSceneLoad();
+    // The path trace frame's completed handler reads the active scene on Metal's completion thread. Destroy or
+    // rebuild the scene only after that read, as the staged and the exclusive scene loads do.
+    waitForFramesInFlightBeforeSceneRelease("procedural scene switch");
+    m_loadedSceneResources.reset();
+    m_externalSceneResources = nullptr;
+
+    // The procedural scene has no tokens. It gets the defaults that a scene load gives a scene without the tokens
+    // ResetPerSceneRenderSettings covers, and it keeps the viewport's own settings as a load does. The renderer tokens
+    // that function does not reset (exposure, tonemap, MNEE and others; see SceneManager.h) carry over, as on every
+    // scene switch.
+    RenderSettings next = m_settings;
+    ResetPerSceneRenderSettings(next);
+    // It always starts from the canonical orbit pose (a scene load reads these from the scene's camera tokens).
+    const RenderSettings cameraDefaults{};
+    next.cameraTarget = cameraDefaults.cameraTarget;
+    next.cameraDistance = cameraDefaults.cameraDistance;
+    next.cameraYaw = cameraDefaults.cameraYaw;
+    next.cameraPitch = cameraDefaults.cameraPitch;
+    if (m_options.enableSoftwareRayTracing) {
+        next.enableSoftwareRayTracing = true;
+    }
+    PreserveViewportQualityAfterInteractiveSceneLoad(next, m_settings);
+    m_settings = next;
+    LogViewportMaxDepth(m_settings, "procedural");
+    applyWindowSpectralFlags(m_settings);
+    m_settings.renderScale = ClampRenderScale(m_settings.renderScale);
+    keepPresentationLockAfterSceneLoad();
+    resetFirstPersonMotion();
+    buildProceduralScene();
+    resolveSourceFeaturesForActivatedScene("procedural");
+    // After the procedural scene replaced the previous one: the refusal reads the active scene's materials.
+    refuseUnsupportedSpectral("requested by the --spectral* flags");
+    m_lastPathFrameGpuMs.store(0.0, std::memory_order_relaxed);
+    resetAccumulation();
 }
 
 void MetalRenderer::Impl::buildProceduralScene() {
@@ -6465,6 +7290,7 @@ void MetalRenderer::Impl::resetAccumulation() {
         }
         return;
     }
+    m_frameGapResetTime = CFAbsoluteTimeGetCurrent();
 
     m_performanceStats.samplesPerMinute = 0.0;
     m_performanceStats.avgNodesVisited = 0.0;
@@ -6595,6 +7421,7 @@ void MetalRenderer::Impl::resetAccumulation() {
     m_renderLoop.resetHistory(HistoryResetReasonForDirtyReason(m_accumDirtyReason),
                               false);
     m_clampEventTotal = 0;
+    m_pbrMetricsSnapshot = PbrMetricsSnapshot{};
 
     m_deferredAccumulationReset = false;
     m_accumDirty = false;
@@ -6630,6 +7457,7 @@ void MetalRenderer::Impl::togglePresentationUIPanels() {
 }
 
 bool MetalRenderer::Impl::loadScene(const std::string& identifier) {
+    flushFrameGapSummary("a scene load started");
     std::string refreshError;
     if (!m_sceneManager.refresh(&refreshError) && !refreshError.empty()) {
         NSLog(@"SceneManager refresh failed: %s", refreshError.c_str());
@@ -6717,6 +7545,25 @@ bool MetalRenderer::Impl::loadSceneFromPath(const std::string& path) {
 
 bool MetalRenderer::Impl::useSceneResources(PathTracer::SceneResources& resources,
                                             const std::string& identifier) {
+    // O97: the scene loader refuses a PBR cutout with a source null (shaders/shared/source_features.h). Resources
+    // handed in here need not come from that loader, so they are checked again, as Embree checks its scene, before
+    // the renderer drops its current scene.
+    if (const PathTracerShaderTypes::MaterialData* materials = resources.materialsData()) {
+        for (uint32_t i = 0; i < resources.materialCount(); ++i) {
+            if (!pt_shared::pbr_cutout_with_source_null(materials[i])) {
+                continue;
+            }
+            const std::string& name = resources.materialName(i);
+            NSLog(@"[Scene] Refused scene '%s': material '%s' (index %u) is a PBR %s cutout with %s, and the backends "
+                  @"do not handle the alpha holes of this combination alike",
+                  identifier.c_str(),
+                  name.empty() ? "(unnamed)" : name.c_str(),
+                  i,
+                  materials[i].pbrExtras.w >= 1.5f ? "BLEND" : "MASK",
+                  pt_shared::source_has_opacity(materials[i]) ? "source opacity" : "the thin source model");
+            return false;
+        }
+    }
     cancelPendingSceneLoad();
     m_loadedSceneResources.reset();
     m_externalSceneResources = &resources;
@@ -6741,6 +7588,29 @@ std::vector<std::string> MetalRenderer::Impl::sceneIdentifiers() const {
     return identifiers;
 }
 
+// A scene became active in the window: a staged load, or the procedural scene from the scene list. sourceFeatures is
+// not on the scene-load reset list, so m_settings still holds the previous scene's value, and drawFrame resolves it
+// only after the source-pipeline wait. The wait, the loading panel and the background-build priority read it before
+// that. So it is set here from the new scene, on a copy resolved as drawFrame resolves it; drawFrame still applies the
+// rest of the resolve and logs its diagnostic. A failed source-feature build is cleared here: the next frame builds
+// the library again only when this scene uses it, and a scene that does not use it renders without it.
+void MetalRenderer::Impl::resolveSourceFeaturesForActivatedScene(const char* sceneLabel) {
+    if (m_options.headless) {
+        return;
+    }
+    RenderSettings resolved = m_settings;
+    std::string diagnostic;
+    PathTracer::ResolveSourceCapabilities(activeSceneResources(), resolved, false, false, diagnostic);
+    m_settings.sourceFeatures = resolved.sourceFeatures;
+    if (m_sourcePipelinesFailed) {
+        m_sourcePipelinesFailed = false;
+        NSLog(@"[Pipelines] Scene '%s' activated after a failed source-feature build: %s",
+              sceneLabel ? sceneLabel : "",
+              m_settings.sourceFeatures ? "it uses the source-feature pipelines; the next frame builds them again"
+                                        : "it does not use the source-feature pipelines and renders without them");
+    }
+}
+
 bool MetalRenderer::Impl::ensureSourcePipelines() {
     if (m_sourcePipelines) {
         return true;
@@ -6751,6 +7621,10 @@ bool MetalRenderer::Impl::ensureSourcePipelines() {
         pipelines->setVerboseTiming(m_verboseTiming);
         pipelines->setSourceFeatures(true);
         if (!pipelines->initialize(m_context, m_pipelineDisplayFormat)) {
+            // ~Pipelines releases nothing (Pipelines.mm is built without ARC, and its destructor makes no Objective-C
+            // call): what initialize built before it failed is released here, as the window's failed background build
+            // does.
+            pipelines->shutdown();
             return false;
         }
         m_sourcePipelines = std::move(pipelines);
@@ -6760,7 +7634,7 @@ bool MetalRenderer::Impl::ensureSourcePipelines() {
     }
     // The window builds them on a background thread: a cold build took 148 s on the window's thread, and the frame
     // loop stopped for all of it, a scene switch included. Until they are installed, drawFrame shows the UI only.
-    if (m_sourcePipelinesBuilding) {
+    if (m_sourcePipelinesBuilding || m_sourcePipelinesFailed) {
         return false;
     }
     m_sourcePipelinesBuilding = true;
@@ -6778,9 +7652,12 @@ bool MetalRenderer::Impl::ensureSourcePipelines() {
             // The window shows no image until these exist. Without the activity, macOS naps a hidden or occluded
             // window and this cold build took 137 s instead of 34 s.
             PathTracer::ScopedUserActivity activity(@"Building the source-feature pipelines");
+            PathTracer::FrameGapEvents::BackgroundBuild runningBuild;
             built = pipelines->initialize(device, displayFormat);
         }
         const double buildMs = (CFAbsoluteTimeGetCurrent() - buildStart) * 1000.0;
+        PathTracer::FrameGapEvents::record("source-feature pipelines %s in %.0f ms", built ? "built" : "failed",
+                                           buildMs);
         dispatch_async(dispatch_get_main_queue(), ^{
             std::unique_ptr<PathTracer::Pipelines> owned(pipelines);
             auto self = weakSelf.lock();
@@ -6790,20 +7667,87 @@ bool MetalRenderer::Impl::ensureSourcePipelines() {
             }
             self->m_sourcePipelinesBuilding = false;
             if (!built) {
-                NSLog(@"[Pipelines] Failed to build the source-feature pipelines; a frame that needs them starts "
-                      @"another build");
+                // A failure that repeats would otherwise restart the whole build on the next frame, forever.
+                self->m_sourcePipelinesFailed = true;
+                NSLog(@"[Pipelines] Failed to build the source-feature pipelines; no new build starts before the next "
+                      @"scene activation. Until then a scene that uses them shows the UI only; other scenes render.");
                 owned->shutdown();
                 return;
             }
             self->m_sourcePipelines = std::move(owned);
             NSLog(@"[Pipelines] Source-feature pipelines built in the background in %.0f ms", buildMs);
             // Start their lazy variants now: before a background build has started, the first frame would compile a
-            // cold wavefront shade variant on this thread.
-            self->m_sourcePipelines->buildIntegrateVariantsInBackground(
-                self->m_settings.executionMode == RenderSettings::ExecutionMode::Wavefront);
+            // cold wavefront shade variant on this thread. A frame that needs only the default-features shade pipeline
+            // waits for that one, so it goes first.
+            // A switch during the build can have left the source scene. The activation sets only sourceFeatures in the
+            // window's settings (resolveSourceFeaturesForActivatedScene), and the frames that wait for this build
+            // return before drawFrame resolves the rest (the execution mode, which picks the first variant here). So
+            // the active scene is resolved here, on a copy (drawFrame logs the diagnostic). On a base scene no first
+            // variant is chosen: the loop starts in its default order, and is paused while the base library has work.
+            RenderSettings active = self->m_settings;
+            std::string activeDiagnostic;
+            PathTracer::ResolveSourceCapabilities(self->activeSceneResources(), active, false, false,
+                                                  activeDiagnostic);
+            const bool sourceScene = active.sourceFeatures;
+            self->m_sourcePipelines->preferDefaultFeaturesShade(
+                sourceScene && active.executionMode == RenderSettings::ExecutionMode::Wavefront &&
+                self->wavefrontFrameNeedsOnlyDefaultShade(active, *self->m_sourcePipelines));
+            if (sourceScene && active.executionMode == RenderSettings::ExecutionMode::Megakernel) {
+                // The first frame waits for the variant it dispatches. With the default order the loop started on
+                // another variant at utility QoS, and the frame's request (buildIntegrateVariantFirst) came while it
+                // compiled, with no boost (the QoS is chosen when a variant starts). Starting with the frame's variant
+                // makes the loop's first pick the preferred one, at the user-initiated QoS.
+                self->m_sourcePipelines->buildIntegrateVariantFirst(self->m_renderLoop.megakernelIntegrateVariant(
+                    *self->m_sourcePipelines, self->activeSceneResources(), self->m_accumulation, active));
+            } else {
+                if (!sourceScene) {
+                    // No frame uses this library yet. Start the loop paused while the base library has work, as
+                    // updateBackgroundBuildPriority would: that guard pauses only between variants, so a loop started
+                    // unpaused compiled its first variant beside the base library's (7.3 s, review of #249).
+                    self->m_sourcePipelines->setBackgroundBuildPaused(!self->m_pipelines.backgroundBuildComplete());
+                }
+                self->m_sourcePipelines->buildIntegrateVariantsInBackground(
+                    sourceScene && active.executionMode == RenderSettings::ExecutionMode::Wavefront);
+            }
         });
     });
     return false;
+}
+
+bool MetalRenderer::Impl::wavefrontFrameNeedsOnlyDefaultShade(const RenderSettings& settings,
+                                                               const PathTracer::Pipelines& library) {
+    // RenderLoop's shade selection: the default-features pipeline serves a frame whose uniforms have every research
+    // and debug gate off (the gates come from the settings, and a wavefront frame clears enableMnee:
+    // buildWavefrontPathtraceUniforms, O89), and shades only the direct surface when the resolved
+    // surface is not shaded (with it, the frame also fetches the general direct-surface pipeline).
+    if (WavefrontResolvedShadeRequested(settings) || library.wavefrontShadeDefaultFeaturesFailed()) {
+        return false;
+    }
+    const auto probe = PathTracer::UniformBuilder::buildWavefrontPathtraceUniforms(
+        settings, m_accumulation, activeSceneResources(), m_accumulation.currentSize());
+    return PathTracer::UniformBuilder::usesOnlyDefaultFeatures(probe);
+}
+
+bool MetalRenderer::Impl::wavefrontFrameDefaultShadeMissing() {
+    // RenderLoop fetches a default-features shade for a frame whose uniforms have every research and debug gate off:
+    // the resolved-surface one (variant 4) when it shades the resolved surface, and the direct-surface one (variant 3)
+    // otherwise. Only that variant counts. With the resolved surface requested, a frame whose resolved-surface buffer
+    // cannot be allocated fetches no shade: ensureWavefrontResources fails and the frame falls back to the megakernel
+    // (review of #290, note 1). A variant that failed to build is not missing: its fetch returns nil without a build.
+    // Unlike wavefrontFrameNeedsOnlyDefaultShade, this holds for a frame that shades the resolved surface (review of
+    // #278, finding 1).
+    const PathTracer::Pipelines& library = activePipelines();
+    const bool missing = WavefrontResolvedShadeRequested(m_settings)
+                             ? !library.wavefrontShadeResolvedDefaultFeaturesReady() &&
+                                   !library.wavefrontShadeResolvedDefaultFeaturesFailed()
+                             : !library.wavefrontShadeDefaultFeaturesReady() &&
+                                   !library.wavefrontShadeDefaultFeaturesFailed();
+    if (!missing) {
+        return false;
+    }
+    const auto probe = PathTracer::UniformBuilder::buildWavefrontPathtraceUniforms(
+        m_settings, m_accumulation, activeSceneResources(), m_accumulation.currentSize());
+    return PathTracer::UniformBuilder::usesOnlyDefaultFeatures(probe);
 }
 
 void MetalRenderer::Impl::applySettings(const RenderSettings& settings, bool resetAccumulationFlag) {
@@ -6813,7 +7757,8 @@ void MetalRenderer::Impl::applySettings(const RenderSettings& settings, bool res
     PathTracer::ResolveSourceCapabilities(activeSceneResources(), sanitized, false, false, sourceDiagnostic);
     if (!sourceDiagnostic.empty()) std::cerr << "[Source capabilities] " << sourceDiagnostic << std::endl;
     m_settings = sanitized;
-    // Build the source-feature pipelines here (before a headless render timer starts); drawFrame retries on failure.
+    // Build the source-feature pipelines here (before a headless render timer starts). On failure, headless drawFrame
+    // tries again; the window tries again once the next scene is activated, on a frame of a scene that uses them.
     if (m_settings.sourceFeatures) {
         ensureSourcePipelines();
     }
@@ -6905,21 +7850,27 @@ bool MetalRenderer::Impl::captureAverageImage(std::vector<float>& outLinearRGB,
                                               uint32_t& width,
                                               uint32_t& height,
                                               std::vector<float>* outSampleCounts) {
-    // The window shows OIDN's Metal device output; a saved image is denoised on the CPU device, as headless runs are.
-    if (m_settings.denoiseEnabled && !m_settings.svgfDenoiseEnabled &&
-        !(m_settings.mlBackendMode == PathTracer::RenderSettings::MlBackendMode::ReconstructionTiny &&
-          m_renderLoop.mlBackendActive()) &&
-        m_renderLoop.hasDenoisedOutput() && m_denoiser.asyncUsesMetal() &&
-        captureCpuDenoisedImage(outLinearRGB, width, height, outSampleCounts)) {
+    const bool mlReconstructionActive =
+        m_settings.mlBackendMode == PathTracer::RenderSettings::MlBackendMode::ReconstructionTiny &&
+        m_renderLoop.mlBackendActive();
+    const bool oidnDenoise = m_settings.denoiseEnabled && !m_settings.svgfDenoiseEnabled && !mlReconstructionActive;
+    const bool windowShowsDenoisedImage = m_renderLoop.hasDenoisedOutput();
+    // A saved image is denoised on the CPU device, as headless runs are, when the window shows OIDN's Metal device
+    // output, and when it shows no denoised image yet: after a reset, the window shows the noisy accumulation until
+    // the worker's first result is shown.
+    if (oidnDenoise && (!windowShowsDenoisedImage || m_denoiser.asyncUsesMetal()) &&
+        captureCpuDenoisedImage(outLinearRGB, width, height, outSampleCounts, windowShowsDenoisedImage)) {
         return true;
     }
     id<MTLTexture> sourceTexture = m_accumulation.present();
-    if ((m_settings.denoiseEnabled || m_settings.svgfDenoiseEnabled ||
-         (m_settings.mlBackendMode == PathTracer::RenderSettings::MlBackendMode::ReconstructionTiny &&
-          m_renderLoop.mlBackendActive())) &&
-        m_renderLoop.hasDenoisedOutput()) {
-        if (id<MTLTexture> denoised = m_accumulation.denoisedBuffer()) {
+    if (m_settings.denoiseEnabled || m_settings.svgfDenoiseEnabled || mlReconstructionActive) {
+        id<MTLTexture> denoised = windowShowsDenoisedImage ? m_accumulation.denoisedBuffer() : nil;
+        if (denoised) {
             sourceTexture = denoised;
+        } else if (!oidnDenoise) {
+            NSLog(@"[Output] Saved image is not denoised: %s has no denoised image yet at %u spp",
+                  m_settings.svgfDenoiseEnabled ? "SVGF" : "the ML reconstruction",
+                  m_accumulation.sampleCount());
         }
     }
     return captureTextureImage(sourceTexture, outLinearRGB, width, height, outSampleCounts, false);
@@ -6928,12 +7879,17 @@ bool MetalRenderer::Impl::captureAverageImage(std::vector<float>& outLinearRGB,
 bool MetalRenderer::Impl::captureCpuDenoisedImage(std::vector<float>& outLinearRGB,
                                                   uint32_t& width,
                                                   uint32_t& height,
-                                                  std::vector<float>* outSampleCounts) {
+                                                  std::vector<float>* outSampleCounts,
+                                                  bool windowShowsDenoisedImage) {
+    const CFAbsoluteTime captureStart = CFAbsoluteTimeGetCurrent();
+    // What is saved if the CPU denoise cannot run: the image the window shows.
+    const char* fallback = windowShowsDenoisedImage ? "the window's Metal-denoised image"
+                                                    : "the window's image, which is not denoised";
     std::vector<float> rawRGB;
     uint32_t rawWidth = 0;
     uint32_t rawHeight = 0;
     if (!captureRawImage(rawRGB, rawWidth, rawHeight, outSampleCounts) || rawWidth == 0 || rawHeight == 0) {
-        NSLog(@"[Denoise] Saved image: could not read the accumulation; saving the window's Metal-denoised image");
+        NSLog(@"[Denoise] Saved image: could not read the accumulation; saving %s", fallback);
         return false;
     }
     std::vector<float> albedoRGB;
@@ -6963,12 +7919,15 @@ bool MetalRenderer::Impl::captureCpuDenoisedImage(std::vector<float>& outLinearR
                                          denoisedRGB,
                                          filterType,
                                          true)) {
-        NSLog(@"[Denoise] Saved image: CPU denoise failed (%s); saving the window's Metal-denoised image",
-              m_denoiser.lastError().c_str());
+        NSLog(@"[Denoise] Saved image: CPU denoise failed (%s); saving %s", m_denoiser.lastError().c_str(), fallback);
         return false;
     }
-    NSLog(@"[Denoise] Saved image denoised on the CPU device at %u spp (the window shows the Metal device's result)",
-          m_accumulation.sampleCount());
+    PathTracer::FrameGapEvents::record("saved image denoised on the CPU device in %.0f ms",
+                                       (CFAbsoluteTimeGetCurrent() - captureStart) * 1000.0);
+    NSLog(@"[Denoise] Saved image denoised on the CPU device at %u spp (%s)",
+          m_accumulation.sampleCount(),
+          windowShowsDenoisedImage ? "the window shows the Metal device's result"
+                                   : "the window shows no denoised image yet after the last reset");
     outLinearRGB = std::move(denoisedRGB);
     width = rawWidth;
     height = rawHeight;
@@ -7124,8 +8083,8 @@ MetalRenderer::RuntimeStatsSnapshot MetalRenderer::Impl::runtimeStatsSnapshot() 
         ? (m_pipelines.wavefrontShadowHardware() != nil)
         : m_pipelines.integrateHardwareAvailable();
     const bool restirPipelineAvailable =
-        m_pipelines.restirDiVisibilityHardware() != nil ||
-        (wavefrontMode && m_pipelines.wavefrontShadeAvailable());
+        wavefrontMode ? m_pipelines.wavefrontShadeAvailable()
+                      : m_pipelines.integrateHardwareAvailable();
     const bool radianceCachePipelineAvailable = continuationPipelineAvailable;
     const bool debugProbePipelineAvailable = m_pipelines.integrateHardwareAvailable() ||
                                              m_pipelines.wavefrontIntersectHardware() != nil;
@@ -7146,8 +8105,8 @@ MetalRenderer::RuntimeStatsSnapshot MetalRenderer::Impl::runtimeStatsSnapshot() 
             TraversalCoverageEntry("restir_di_visibility",
                                    traversalDecision(PathTracer::TraversalQueryKind::RestirDiVisibility,
                                                      restirPipelineAvailable),
-                                   wavefrontMode ? "wavefront_direct_lighting_or_screen_pass"
-                                                 : "screen_pass"),
+                                   wavefrontMode ? "wavefront_direct_lighting"
+                                                 : "megakernel_integrate"),
             TraversalCoverageEntry("radiance_cache_query",
                                    traversalDecision(PathTracer::TraversalQueryKind::RadianceCacheQuery,
                                                      radianceCachePipelineAvailable),
@@ -7163,20 +8122,6 @@ MetalRenderer::RuntimeStatsSnapshot MetalRenderer::Impl::runtimeStatsSnapshot() 
     snapshot.currentAllocatedBytes = m_performanceStats.currentAllocatedBytes;
     snapshot.recommendedMaxWorkingSetBytes = m_performanceStats.recommendedMaxWorkingSetBytes;
     snapshot.totalComputeDispatchCount = m_performanceStats.totalComputeDispatchCount;
-    snapshot.restirDiInitializeDispatchCount =
-        m_performanceStats.restirDiInitializeDispatchCount;
-    snapshot.restirDiInitialCandidateDispatchCount =
-        m_performanceStats.restirDiInitialCandidateDispatchCount;
-    snapshot.restirDiTemporalReuseDispatchCount =
-        m_performanceStats.restirDiTemporalReuseDispatchCount;
-    snapshot.restirDiSpatialReuseDispatchCount =
-        m_performanceStats.restirDiSpatialReuseDispatchCount;
-    snapshot.restirDiVisibilityDispatchCount =
-        m_performanceStats.restirDiVisibilityDispatchCount;
-    snapshot.restirDiApplyLightingDispatchCount =
-        m_performanceStats.restirDiApplyLightingDispatchCount;
-    snapshot.restirDiDebugAovDispatchCount =
-        m_performanceStats.restirDiDebugAovDispatchCount;
     snapshot.integrationDispatchCount = m_performanceStats.integrationDispatchCount;
     snapshot.presentationDispatchCount = m_performanceStats.presentationDispatchCount;
     snapshot.wavefrontResetDispatchCount = m_performanceStats.wavefrontResetDispatchCount;
@@ -7198,7 +8143,8 @@ MetalRenderer::RuntimeStatsSnapshot MetalRenderer::Impl::runtimeStatsSnapshot() 
         m_settings.executionMode == PathTracer::RenderSettings::ExecutionMode::Wavefront;
     const bool guardedShadeIndirect =
         wavefrontExecution &&
-        (m_settings.wavefrontShadeIndirectEnabled || WavefrontShadeIndirectEnabled());
+        (m_settings.wavefrontShadeIndirectEnabled || WavefrontShadeIndirectEnabled()) &&
+        m_settings.volumeTransportMode == PathTracer::RenderSettings::VolumeTransportMode::Off;
     const bool guardedShadeIndirectProbe =
         wavefrontExecution &&
         (m_settings.wavefrontShadeIndirectProbeEnabled || WavefrontShadeIndirectProbeEnabled());
@@ -7244,10 +8190,6 @@ MetalRenderer::RuntimeStatsSnapshot MetalRenderer::Impl::runtimeStatsSnapshot() 
                    : (wavefrontExecution
                           ? "Milestone M.1 closed under the 2026-06-07 reframed stage-specific scheduling contract: intersect is active-count indirect, production shade is exact direct-grid platform-limited with residual metrics, default shadow is direct-grid sparse storage, and original shade active-count indirect remains a default-off Code 8 diagnostic"
                           : "wavefront bridge inactive for megakernel execution")));
-    snapshot.restirDiResourceBytesTotal = m_renderLoop.restirDiResourceBytesTotal();
-    snapshot.restirDiReservoirBytesEach = m_renderLoop.restirDiReservoirBytesEach();
-    snapshot.restirDiVisibilityBytes = m_renderLoop.restirDiVisibilityBytes();
-    snapshot.restirDiDebugBytes = m_renderLoop.restirDiDebugBytes();
     snapshot.restirDiPathStatus = m_performanceStats.restirDiPathStatus;
     snapshot.transportMemoryBytesTotal = m_renderLoop.transportMemoryBytesTotal();
     snapshot.transportMemoryBytesPrivate = m_renderLoop.transportMemoryBytesPrivate();
@@ -7491,8 +8433,10 @@ MetalRenderer::RuntimeStatsSnapshot MetalRenderer::Impl::runtimeStatsSnapshot() 
     }
 
     const auto* stats = reinterpret_cast<const PathtraceStats*>([statsBuffer contents]);
-    static_assert(PathTracerShaderTypes::kSssWalkStatCount == 5u, "sss walk stat layout mismatch");
+    static_assert(PathTracerShaderTypes::kSssWalkStatCount == 6u, "sss walk stat layout mismatch");
     snapshot.sssMaxSteps = m_settings.sssMaxSteps;
+    snapshot.sssWalkRoulette = m_settings.sssWalkRoulette;
+    snapshot.sssWalkRouletteCap = PathTracer::SubsurfaceWalkRouletteCap(m_settings);
     const auto& sssScene = activeSceneResources();
     const uint32_t sssMaterialCount = std::min(sssScene.materialCount(), PathTracerShaderTypes::kMaxMaterials);
     for (uint32_t m = 0u; m < sssMaterialCount; ++m) {
@@ -7559,7 +8503,15 @@ void MetalRenderer::Impl::handleSaveExrRequest(const std::string& path) {
         NSLog(@"[Output] Save EXR aborted: empty path");
         return;
     }
+    // A UI-only wait frame (scene load, pipeline compile) can consume the request after a reset. The accumulation
+    // textures then still hold the previous scene or view, so a save would write that image as this one.
+    if (m_accumulation.sampleCount() == 0) {
+        m_overlay.notifySaveExrResult(false, "Not saved: no samples since the last reset");
+        NSLog(@"[Output] Save EXR refused: 0 samples since the last reset (the textures hold the previous image)");
+        return;
+    }
 
+    const CFAbsoluteTime saveStart = CFAbsoluteTimeGetCurrent();
     std::vector<float> linearRGB;
     std::vector<float> sampleCounts;
     uint32_t width = 0;
@@ -7614,6 +8566,8 @@ void MetalRenderer::Impl::handleSaveExrRequest(const std::string& path) {
                                                     "Linear sRGB");
     }
 
+    PathTracer::FrameGapEvents::record("EXR save %s in %.0f ms", success ? "written" : "failed",
+                                       (CFAbsoluteTimeGetCurrent() - saveStart) * 1000.0);
     if (success) {
         NSLog(@"[Output] Saved EXR to %s (%ux%u%s)",
               targetPath.string().c_str(),
@@ -7635,6 +8589,10 @@ void MetalRenderer::Impl::handleSaveExrRequest(const std::string& path) {
 bool MetalRenderer::Impl::exportToPPM(const char* filepath) {
     if (!filepath) {
         NSLog(@"Invalid filepath for PPM export");
+        return false;
+    }
+    if (m_accumulation.sampleCount() == 0) {
+        NSLog(@"PPM export refused: 0 samples since the last reset (the textures hold the previous image)");
         return false;
     }
 
@@ -7671,6 +8629,7 @@ void MetalRenderer::Impl::shutdown() {
         return;
     }
     m_shutdown = true;
+    flushFrameGapSummary("shutdown");
     cancelPendingSceneLoad();
     m_sceneLoadWorkerActive = false;
 
@@ -7692,7 +8651,17 @@ void MetalRenderer::Impl::shutdown() {
         m_windowWillMoveObserver = nil;
     }
 
-    if (auto queue = m_context.commandQueue()) {
+    // The last path frame can still read stats and the active scene after the GPU drains. In ~Impl, weakSelf
+    // can no longer lock to read them or clear the flag, and the last owner may be the handler itself.
+    // Keep the bounded drain in that case to avoid waiting on the completion thread from inside a handler.
+    // Headless also takes the bounded drain, as it did before the quit wait.
+    const bool awaitLastPathFrame = !m_options.headless && !weak_from_this().expired();
+    if (!m_options.headless && !awaitLastPathFrame) {
+        NSLog(@"[Shutdown] window renderer shut down from ~Impl: the drain waits up to 500 ms for the GPU, and the last path frame's completion handler is not awaited");
+    }
+    if (awaitLastPathFrame) {
+        waitForFramesInFlightBeforeSceneRelease("renderer shutdown");
+    } else if (auto queue = m_context.commandQueue()) {
         id<MTLCommandBuffer> drain = [queue commandBuffer];
         if (drain) {
             drain.label = @"Renderer Shutdown Drain";
@@ -7763,10 +8732,13 @@ bool MetalRenderer::init(void* windowHandle, const MetalRendererOptions& options
     return m_impl->initialize(window, options);
 }
 
-void MetalRenderer::drawFrame() {
+void MetalRenderer::drawFrame(std::string* budgetError) {
+    if (budgetError) {
+        budgetError->clear();
+    }
     if (m_impl) {
         @autoreleasepool {
-            m_impl->drawFrame();
+            m_impl->drawFrame(budgetError);
         }
     }
 }
@@ -7781,6 +8753,10 @@ void MetalRenderer::resetAccumulation() {
     if (m_impl) {
         m_impl->resetAccumulation();
     }
+}
+
+std::string MetalRenderer::liveFeatureGates() {
+    return m_impl ? m_impl->liveFeatureGates() : std::string();
 }
 
 void MetalRenderer::setTonemapMode(uint32_t mode) {
@@ -8250,8 +9226,21 @@ bool MetalRenderer::Impl::captureDirectLightAuditDump(HeadlessRenderOutput::Dire
                 outDump.baseColor = simd_make_float3(entry.throughput.x, entry.throughput.y, entry.throughput.z);
                 outDump.roughness = entry.scalars.x;
                 outDump.uv0 = simd_make_float2(entry.scalars.y, entry.scalars.z);
-                outDump.baseColorLod = entry.scalars.w;
+                outDump.baseColorLodAvailable = (entry.aux.y > 0.5f);
+                outDump.baseColorLod = outDump.baseColorLodAvailable ? entry.scalars.w : 0.0f;
                 outDump.baseColorTextureIndex = static_cast<uint32_t>(entry.aux.x);
+                if (outDump.baseColorLodAvailable &&
+                    outDump.baseColorTextureIndex < m_sceneResources.materialTextureCount()) {
+                    if (const PathTracer::MaterialTextureSamplerDesc* samplerDesc =
+                            m_sceneResources.materialTextureSamplerDesc(outDump.baseColorTextureIndex)) {
+                        // glTF NEAREST (9728) and LINEAR (9729) map to MTLSamplerMipFilterNotMipmapped
+                        // in SceneResources::materialSamplerIndexForDesc, so the Metal sampler always
+                        // reads level 0 regardless of gradients or explicit LOD.
+                        if (samplerDesc->minFilter == 9728 || samplerDesc->minFilter == 9729) {
+                            outDump.baseColorLod = 0.0f;
+                        }
+                    }
+                }
                 break;
             case kDebugEventDirectLightAuditMaterialExt:
                 outDump.pbrParams =

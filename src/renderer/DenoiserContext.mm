@@ -1,4 +1,5 @@
 #import "renderer/DenoiserContext.h"
+#import "renderer/FrameGapEvents.h"
 
 #include <pthread.h>
 
@@ -311,7 +312,8 @@ struct DenoiserContext::AsyncState {
 
     // The worker's OIDN device: a Metal device it owns, on its own command queue, or the context's CPU device
     // (borrowed). Set by enableAsync and constant after it. Only the worker uses the filter, except while it is idle
-    // under the mutex (releaseMetalStagingBuffers) and after it is joined (stopAsyncWorker).
+    // under the mutex (releaseMetalStagingBuffers, which releases a Metal device's filter) and after it is joined
+    // (stopAsyncWorker).
     OIDNDevice device = nullptr;
     bool ownsDevice = false;
     bool metal = false;
@@ -330,6 +332,17 @@ namespace {
     bool AsyncInputUsable(MTLTextureHandle texture, MTLTextureHandle color) {
         return texture && texture.pixelFormat == MTLPixelFormatRGBA32Float && texture.width == color.width &&
                texture.height == color.height;
+    }
+
+    // OIDN takes a normal guide only together with an albedo guide. A normal guide alone is an "unsupported
+    // combination of input features" (error 3 on OIDN 2.5.0), and every denoise then fails. So each entry point
+    // leaves the normal guide out when it has no albedo guide, and the first time says so.
+    void NoteNormalGuideLeftOutWithoutAlbedo() {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            NSLog(@"[OIDN] Warning: the normal AOV is left out because there is no albedo AOV; OIDN takes a normal "
+                  @"guide only with an albedo guide (logged once)");
+        }
     }
 }  // namespace
 
@@ -422,6 +435,10 @@ bool DenoiserContext::beginAsync(MTLCommandBufferHandle commandBuffer,
     }
     if (normalInput && !AsyncInputUsable(normalInput, colorInput)) {
         NSLog(@"[OIDN] Warning: Normal texture does not match the color texture; ignoring normal AOV");
+        normalInput = nil;
+    }
+    if (normalInput && !albedoInput) {
+        NoteNormalGuideLeftOutWithoutAlbedo();
         normalInput = nil;
     }
 
@@ -622,7 +639,8 @@ void DenoiserContext::asyncWorkerMain() {
         const size_t pixelStride = sizeof(float) * 4u;
         const size_t rowStride = pixelStride * width;
         bool ok = true;
-        if (!s.filter || s.deviceFilterType != filterType) {
+        const bool newFilter = !s.filter || s.deviceFilterType != filterType;
+        if (newFilter) {
             if (s.filter) {
                 oidnReleaseFilter(s.filter);
             }
@@ -699,6 +717,18 @@ void DenoiserContext::asyncWorkerMain() {
         result.cancelled = result.cancelled || s.cancel.load(std::memory_order_relaxed);
         result.executeMs =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const bool denoiseFailed = !ok && !result.cancelled;
+        // Routine worker denoises still appear in "ended in the gap" when a real stall is logged, but do not break
+        // the collapse of a steady run of gaps; failures and new-filter builds still do.
+        if (denoiseFailed || newFilter) {
+            FrameGapEvents::record("worker denoise on the %s device in %.0f ms (%ux%u%s%s)", s.metal ? "Metal" : "CPU",
+                                   result.executeMs, result.width, result.height, newFilter ? ", new filter" : "",
+                                   result.cancelled ? ", cancelled" : (ok ? "" : ", failed"));
+        } else {
+            FrameGapEvents::recordRoutine("worker denoise on the %s device in %.0f ms (%ux%u%s)",
+                                          s.metal ? "Metal" : "CPU", result.executeMs, result.width, result.height,
+                                          result.cancelled ? ", cancelled" : "");
+        }
 
         lock.lock();
         s.result = std::move(result);
@@ -866,6 +896,10 @@ bool DenoiserContext::denoise(MTLTextureHandle colorInput,
         m_lastError = "Invalid input/output texture handles";
         return false;
     }
+    if (normalInput && !albedoInput) {
+        NoteNormalGuideLeftOutWithoutAlbedo();
+        normalInput = nil;
+    }
 
     try {
         // Validate texture formats
@@ -911,6 +945,13 @@ bool DenoiserContext::denoise(MTLTextureHandle colorInput,
         }
 
         // STEP 2: Readback optional auxiliary buffers
+        // The vectors must hold only this call's guides, not the previous call's.
+        if (!albedoInput) {
+            m_albedoBuffer.clear();
+        }
+        if (!normalInput) {
+            m_normalBuffer.clear();
+        }
         size_t albedoWidth = 0, albedoHeight = 0;
         if (albedoInput) {
             if (!readMetalTextureToCPU(albedoInput,
@@ -956,6 +997,11 @@ bool DenoiserContext::denoise(MTLTextureHandle colorInput,
                 }
             }
         }
+        // The albedo readback can fail or be refused above; the normal guide cannot go to OIDN without it.
+        if (normalInput && m_albedoBuffer.empty() && !m_normalBuffer.empty()) {
+            NoteNormalGuideLeftOutWithoutAlbedo();
+            m_normalBuffer.clear();
+        }
 
         // STEP 3: Allocate output buffer
         try {
@@ -991,6 +1037,10 @@ bool DenoiserContext::denoise(MTLTextureHandle colorInput,
                                     0,
                                     albedoPixelStride,
                                     albedoRowStride);
+        } else {
+            // The filter is reused across calls: a guide that is absent in this call must be unset, or OIDN
+            // keeps the previous call's image.
+            oidnUnsetFilterImage(filter, "albedo");
         }
 
         if (!m_normalBuffer.empty() && normalInput) {
@@ -1005,6 +1055,8 @@ bool DenoiserContext::denoise(MTLTextureHandle colorInput,
                                     0,
                                     normalPixelStride,
                                     normalRowStride);
+        } else {
+            oidnUnsetFilterImage(filter, "normal");
         }
 
         const size_t outputPixelStride = sizeof(float) * 4;
@@ -1100,6 +1152,10 @@ bool DenoiserContext::denoiseLinearBuffers(const float* colorInputRGB,
         m_lastError = "Invalid color buffer or dimensions";
         return false;
     }
+    if (normalInputRGB && !albedoInputRGB) {
+        NoteNormalGuideLeftOutWithoutAlbedo();
+        normalInputRGB = nullptr;
+    }
 
     try {
         if (m_currentFilterType != filterType) {
@@ -1163,6 +1219,10 @@ bool DenoiserContext::denoiseLinearBuffers(const float* colorInputRGB,
                                      0,
                                      pixelStride,
                                      rowStride);
+        } else {
+            // The filter is reused across calls: a guide that is absent in this call must be unset, or OIDN
+            // keeps the previous call's image.
+            oidnUnsetFilterImage(filter, "albedo");
         }
         if (!m_normalBuffer.empty()) {
             oidnSetSharedFilterImage(filter,
@@ -1174,6 +1234,8 @@ bool DenoiserContext::denoiseLinearBuffers(const float* colorInputRGB,
                                      0,
                                      pixelStride,
                                      rowStride);
+        } else {
+            oidnUnsetFilterImage(filter, "normal");
         }
         oidnSetSharedFilterImage(filter,
                                  "output",
@@ -1269,10 +1331,20 @@ void DenoiserContext::releaseMetalStagingBuffers() {
         s.result = AsyncResult{};
         s.phase = AsyncState::Phase::Idle;
         if (s.metal && s.filter) {
-            // The worker is idle and cannot start a job while this thread holds the mutex.
-            for (const char* name : {"color", "albedo", "normal", "output"}) {
-                oidnUnsetFilterImage(s.filter, name);
-            }
+            // The worker is idle and cannot start a job while this thread holds the mutex. On the Metal device the
+            // filter's weights and scratch are MTLDevice allocations sized for the last image (measured: about 0.8 GB
+            // at 1280 x 720, 3.3 GB at 2560 x 1440), so it is released; the next job builds a new one. On the CPU
+            // device releasing the filter frees no memory (measured), so it is kept.
+            id<MTLDevice> metalDevice = m_metalDevice;
+            const uint64_t allocatedBefore = metalDevice ? metalDevice.currentAllocatedSize : 0u;
+            oidnReleaseFilter(s.filter);
+            s.filter = nullptr;
+            const uint64_t allocatedAfter = metalDevice ? metalDevice.currentAllocatedSize : 0u;
+            NSLog(@"[Denoise] Released the worker's OIDN filter on the Metal device (MTLDevice currentAllocatedSize "
+                  "%.0f -> %.0f MiB); the next denoise builds a new one",
+                  static_cast<double>(allocatedBefore) / (1024.0 * 1024.0),
+                  static_cast<double>(allocatedAfter) / (1024.0 * 1024.0));
+            FrameGapEvents::record("released the worker's OIDN filter");
         }
         m_async->colorInput = nil;
         m_async->albedoInput = nil;

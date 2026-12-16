@@ -1486,10 +1486,8 @@ MaterialData BuildGltfMaterial(const GltfMaterial& src,
         const auto& loadedTextures = resources.materialTextures();
         if (mrIdx < loadedTextures.size()) {
             id<MTLTexture> mrTexture = loadedTextures[mrIdx];
-            const bool interactiveTextureClamp =
-                resources.textureLoadPolicy().maxDimension > 0u;
-            if (mrTexture && !interactiveTextureClamp) {
-                if (mrTexture.mipmapLevelCount <= 1) {
+            if (mrTexture) {
+                if (mrTexture.mipmapLevelCount <= 1 && (mrTexture.width > 1 || mrTexture.height > 1)) {
                     NSLog(@"[glTF] Warning: ORM texture %u has mipCount=%lu (expected > 1)",
                           mrIdx,
                           static_cast<unsigned long>(mrTexture.mipmapLevelCount));
@@ -1848,7 +1846,6 @@ bool LoadGltfScene(const std::string& path,
         "; pilot_mode=" + PilotModeLabel(texturePolicy.pilotMode);
     assetReport.texturePolicy.determinismPolicy =
         "texture identity is derived from manifest output hashes, file paths, embedded data hashes, or glTF bufferView/image indices";
-    assetReport.texturePolicy.maxDimension = texturePolicy.maxDimension;
     assetReport.texturePolicy.maxTextureBytes = texturePolicy.maxTextureBytes;
     AddSupportMatrixEntry(assetReport,
                           "geometry",

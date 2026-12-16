@@ -1107,7 +1107,8 @@ inline bool trace_scene_tlas_triangles(constant PathtraceUniforms& uniforms,
                                        float tMax,
                                        bool anyHitOnly,
                                        thread SoftwareShadowTraceAudit* shadowAudit,
-                                       thread HitRecord& rec) {
+                                       thread HitRecord& rec,
+                                       thread bool* shadowEarlyExitOut = nullptr) {
     if (shadowAudit != nullptr) {
         shadowAudit->consulted = true;
         shadowAudit->softwareBvhType = uniforms.softwareBvhType;
@@ -1209,8 +1210,13 @@ inline bool trace_scene_tlas_triangles(constant PathtraceUniforms& uniforms,
         atomic_fetch_add_explicit(&stats->internalBothVisited, counters.internalBothVisited, memory_order_relaxed);
         if (anyHitOnly && earlyExit) {
             atomic_fetch_add_explicit(&stats->shadowRayCount, 1u, memory_order_relaxed);
-            atomic_fetch_add_explicit(&stats->shadowRayEarlyExitCount, 1u, memory_order_relaxed);
+            if (shadowEarlyExitOut == nullptr) {
+                atomic_fetch_add_explicit(&stats->shadowRayEarlyExitCount, 1u, memory_order_relaxed);
+            }
         }
+    }
+    if (shadowEarlyExitOut != nullptr) {
+        *shadowEarlyExitOut = anyHitOnly && earlyExit;
     }
     return hitAnything;
 }
@@ -1264,7 +1270,14 @@ inline bool trace_scene_software(constant PathtraceUniforms& uniforms,
                         bool anyHitOnly,
                         bool includeTriangles,
                         thread SoftwareShadowTraceAudit* shadowAudit,
-                        thread HitRecord& rec) {
+                        thread HitRecord& rec,
+                        thread bool* shadowEarlyExitOut = nullptr) {
+    // shadowEarlyExitOut: when set, an any-hit trace does not add its early exit to shadowRayEarlyExitCount but
+    // reports it here, so a caller that may retrace the ray (the wavefront software shadow kernels) counts the early
+    // exit only when the any-hit answer decides the ray. Every other stat is written as without it.
+    if (shadowEarlyExitOut != nullptr) {
+        *shadowEarlyExitOut = false;
+    }
     float closest = tMax;
     bool hitAnything = false;
     bool usedTlasTriangles = false;
@@ -1304,7 +1317,8 @@ inline bool trace_scene_software(constant PathtraceUniforms& uniforms,
                                        tMax,
                                        anyHitOnly,
                                        shadowAudit,
-                                       triangleRec)) {
+                                       triangleRec,
+                                       shadowEarlyExitOut)) {
             hitAnything = true;
             closest = triangleRec.t;
             rec = triangleRec;
@@ -1382,10 +1396,13 @@ inline bool trace_scene_software(constant PathtraceUniforms& uniforms,
         atomic_fetch_add_explicit(&stats->internalBothVisited, counters.internalBothVisited, memory_order_relaxed);
         if (anyHitOnly) {
             atomic_fetch_add_explicit(&stats->shadowRayCount, 1u, memory_order_relaxed);
-            if (earlyExit) {
+            if (earlyExit && shadowEarlyExitOut == nullptr) {
                 atomic_fetch_add_explicit(&stats->shadowRayEarlyExitCount, 1u, memory_order_relaxed);
             }
         }
+    }
+    if (shadowEarlyExitOut != nullptr && earlyExit) {
+        *shadowEarlyExitOut = true;
     }
 
     reset_source_shadow(rec);
@@ -1432,27 +1449,80 @@ inline bool trace_scene_software(constant PathtraceUniforms& uniforms,
 }
 
 #if __METAL_VERSION__ >= 310
-inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
-                                 acceleration_structure<instancing> accel,
-                                 device const MeshInfo* meshInfos,
-                                 device const TriangleData* triangleData,
-                                 device const SceneVertex* sceneVertices,
-                                 device const uint3* meshIndices,
-                                 device const uint* instanceUserIds,
-                                 device const SphereData* spheres,
-                                 device const RectData* rectangles,
-                                 device const BvhNode* nodes,
-                                 device const uint* primitiveIndices,
-                                 device PathtraceStats* stats,
-                                 thread const Ray& ray,
-                                 float tMin,
-                                 float tMax,
-                                 bool anyHitOnly,
-                                 uint excludeMeshIndex,
-                                 uint excludePrimitiveIndex,
-                                 thread HardwareShadowTraceAudit* shadowAudit,
-                                 thread HitRecord& rec,
-                                 bool shadowQuery = false) {
+// Whether a hardware trace from tMin with hardwareTMin as the start of its triangle query returned a hit from the band
+// (see trace_scene_hardware_from): a triangle whose hardware distance lies at or before tMin, kept because its t lies
+// past tMin. A hit that lies past tMin in the hardware's distance, or a trace that started at tMin, is not.
+inline bool hardware_hit_from_band(thread const HitRecord& rec, const float tMin, const float hardwareTMin) {
+    return rec.primitiveType == kPrimitiveTypeTriangle && hardwareTMin > 0.0f && hardwareTMin < tMin &&
+           rec.hardwareT <= tMin;
+}
+
+// The tMin of the next trace on the same ray past an alpha hole that a hardware trace from tMin, with hardwareTMin
+// as the start of its triangle query, returned (rule P1): one float past the hole's t. For a hole from the band it is
+// tMin again (O52). The band's hits come in the hardware's order, which is not the order of their t: a triangle whose
+// hardware distance lies past the hole's can have its t before the hole's and past tMin, where software tracing
+// and Embree report it first. A next trace from one float past the hole's t, with its triangle query at the hole's
+// hardware distance, would reject that triangle in the band, and a blocker that a trace from tMin finds would be lost.
+// From tMin again the next trace keeps it. It cannot report the hole again (its triangle query starts at the hole's
+// hardware distance, and the hole is excluded), nor a sphere or rectangle before the hole's t (the trace that
+// returned the hole would have returned that one).
+inline float hardware_resume_min_past_hole(thread const HitRecord& rec, const float tMin, const float hardwareTMin) {
+    return hardware_hit_from_band(rec, tMin, hardwareTMin) ? tMin : nextafter(max(rec.t, tMin), INFINITY);
+}
+
+// The full hardware scene trace. A caller that resumes past an alpha hole (the alpha-aware shadow loop and the
+// path-ray hole loops) passes the hole's hardware distance as hardwareTMin, and the hardware triangle query starts
+// there, whether it lies past or before tMin (one float past the hole's Möller-Trumbore t). The query that reported
+// the hole found no triangle before that distance, so this start skips no triangle past it in the hardware's own
+// distances; with an exclusive minimum it skips a triangle at exactly that distance. A start at the later of the two
+// (the rule up to O52) skipped a triangle whose hardware distance lies between the hole's and tMin, also when its t
+// lies past tMin, where software tracing and Embree count it as a blocker.
+// While the query is before tMin (the band), rule P1 is applied on the software t: a hit at or before tMin in the
+// hardware's distance is kept when its t lies past tMin, and any other such hit (most often the hole's neighbour
+// across a shared edge, at the hole's own point) is rejected, because software tracing and Embree start at tMin and
+// skip it. Past is strict: software tracing accepts a t only when it is greater than tMin, and the hardware's minimum
+// distance is exclusive, so a band hit whose t equals tMin is rejected as well. A rejection in the band resumes one
+// float past the rejected hit's hardware distance, but never past tMin, so the query reaches tMin at the latest and a
+// query from tMin is exactly the query of the rule up to O52.
+// Band rejections do not spend the exclusion attempts: at most kHardwareBandMaxRejections of them, and the last one
+// moves the query to tMin, which then has every attempt that a query from tMin has. Hits past tMin in the hardware's
+// distance are handled as in a query from tMin. Band rejections are counted in hardwareBandRejectionCount, not in
+// hardwareExcludeRetryHistogram, which keeps counting the rejections past the band only. A query that spends the band
+// budget (the last rejection moves it to tMin) is counted in hardwareBandBudgetSpentCount; such a ray then runs the
+// query of the rule up to O52 and can skip a triangle of the band (O52). Both counts are printed with the renderer's
+// metrics.
+// On the machine measured (Apple M5 Max, macOS 27.2.1) the hardware's minimum distance is exclusive, so a triangle at
+// exactly hardwareTMin is not reported; that is a measurement, not a documented Metal rule (O54). Where it is
+// inclusive, a hole at hardwareTMin is reported again and rejected below as the excluded triangle, and the band
+// resume moves one float past its hardware distance, so the fix still holds there. The sphere and rectangle tests
+// start at tMin, so they are those of a trace from tMin. Every other caller passes tMin for both, and a caller with no
+// hardware distance for the hole passes a value at or below 0, so the query starts at tMin.
+// A caller that resumes past a hole kept from the band passes the same tMin again (hardware_resume_min_past_hole).
+inline bool trace_scene_hardware_from(constant PathtraceUniforms& uniforms,
+                                      acceleration_structure<instancing> accel,
+                                      device const MeshInfo* meshInfos,
+                                      device const TriangleData* triangleData,
+                                      device const SceneVertex* sceneVertices,
+                                      device const uint3* meshIndices,
+                                      device const uint* instanceUserIds,
+                                      device const SphereData* spheres,
+                                      device const RectData* rectangles,
+                                      device const BvhNode* nodes,
+                                      device const uint* primitiveIndices,
+                                      device PathtraceStats* stats,
+                                      thread const Ray& ray,
+                                      float tMin,
+                                      float hardwareTMin,
+                                      float tMax,
+                                      bool anyHitOnly,
+                                      uint excludeMeshIndex,
+                                      uint excludePrimitiveIndex,
+                                      thread HardwareShadowTraceAudit* shadowAudit,
+                                      thread HitRecord& rec,
+                                      uint holeExcludeMeshIndex = kInvalidIndex,
+                                      uint holeExcludePrimitiveIndex = kInvalidIndex) {
+    // excludeMeshIndex/excludePrimitiveIndex: the ray's origin triangle (the shaded surface). holeExclude*: the alpha
+    // hole a loop resumes past on the same ray (rule P1), excluded besides the origin triangle (O58).
     reset_source_shadow(rec);
     const bool preciseSpawn = is_interface_min_t(uniforms, tMin);
     rec.primitiveType = kPrimitiveTypeNone;
@@ -1493,9 +1563,13 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
         // After a rejected hit the trace resumes just past that hit's t on the same ray, so no interval behind the
         // rejected triangle is skipped. The returned t, the reach (tMax) and the sphere and rect tests that follow
         // all stay in the traced ray's frame.
-        float currentTMin = tMin;
-        for (uint attempt = 0u; attempt < maxAttempts; ++attempt) {
-            if (attempt > 0u && !(tMax > currentTMin)) {
+        float currentTMin = hardwareTMin > 0.0f ? hardwareTMin : tMin;
+        // Rejections in the band (a query before tMin; see above) do not spend the exclusion attempts: the loop runs
+        // one attempt more for each, and after kHardwareBandMaxRejections of them the query moves to tMin.
+        const uint kHardwareBandMaxRejections = 4u;
+        uint bandRejections = 0u;
+        for (uint attempt = 0u; attempt < maxAttempts + bandRejections; ++attempt) {
+            if ((attempt > 0u || hardwareTMin > tMin) && !(tMax > currentTMin)) {
                 break;  // the resumed trace passed the segment's end
             }
             raytracing::ray query(ray.origin, ray.direction, currentTMin, tMax);
@@ -1623,15 +1697,34 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
 
             float resolvedT = 0.0f;
             float2 bary = float2(0.0f, 0.0f);
+            // A query that starts before tMin (at an alpha hole's hardware distance) resolves the t from 0, so that a
+            // triangle whose t lies before tMin is known as such (see beforeTMin below).
+            const bool queryStartsBeforeTMin = currentTMin < tMin;
             bool resolvedHit =
                 intersect_triangle_parametric(worldV0,
                                               worldV1,
                                               worldV2,
                                               ray,
-                                              currentTMin,
+                                              queryStartsBeforeTMin ? 0.0f : currentTMin,
                                               max(closest, currentTMin),
                                               resolvedT,
                                               bary);
+            // In a query that starts before tMin, a hit at or before tMin in the hardware's distance is kept only when
+            // its Möller-Trumbore t lies past tMin (strictly, as software tracing accepts a t and as the hardware's
+            // exclusive minimum distance treats a hit at tMin): software tracing and Embree find it there, and a query
+            // from tMin skipped it (the leak of O52). Any other hit at or before tMin is rejected below, as software
+            // tracing skips it (rule P1 on the software t) and a query from tMin did not report it; most often it is
+            // the hole's neighbour across a shared edge, at the hole's own point. A hit past tMin in the hardware's
+            // distance is treated as in a query from tMin, whose t test accepts a t equal to tMin: a t before tMin
+            // leaves it a hardware-only hit.
+            bool beforeTMin = false;
+            if (queryStartsBeforeTMin) {
+                if (result.distance <= tMin) {
+                    beforeTMin = !(resolvedHit && resolvedT > tMin);
+                } else if (!(resolvedHit && resolvedT >= tMin)) {
+                    resolvedHit = false;
+                }
+            }
 
             float3 worldPoint = ray_at(ray, result.distance);
             if (resolvedHit) {
@@ -1675,45 +1768,35 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
             if (!isfinite(worldHitDistance)) {
                 worldHitDistance = kInfinity;
             }
-            bool selfHit = (meshIndex == rec.meshIndex &&
-                            triIndex == rec.primitiveIndex &&
-                            fabs(worldHitDistance) <= kHardwareOcclusionEpsilon);
-            // Occlusion queries treat a same-mesh hit within kEpsilon
-            // as the shaded surface, whether traced any-hit (wavefront shadow rays)
-            // or closest-hit (the alpha-aware shadow trace), so both integrators
-            // see the same occluders.
-            bool excluded = (meshIndex == excludeMesh &&
-                             (triIndex == excludePrim ||
-                              (!preciseSpawn && (anyHitOnly || shadowQuery) &&
-                               worldHitDistance <= kEpsilon)));
-            bool excludeMeshOnly = (excluded && excludePrim == kInvalidIndex);
+            // Two hits are rejected, on bounce and shadow rays alike, and the trace resumes one float past them:
+            // the excluded triangle (the shaded surface), at any distance, and a hardware-only near-mesh hit.
+            // There is no self-hit test and no kEpsilon shadow window (a same-mesh hit within kEpsilon). Software
+            // tracing and Embree have neither. At most call sites the window could not fire: the caller's tMin
+            // (kEpsilon on a unit direction, or a precise interface spawn) and the same-ray resume keep every
+            // candidate at or past kEpsilon (resume-hw-3). It could fire in the alpha-aware shadow trace, which
+            // after a pass-through hit (source transport, source opacity) resumes at t1 + source_ray_epsilon with
+            // the receiver's mesh still excluded; there it skipped a receiver surface within kEpsilon that software
+            // tracing and Embree count as a blocker.
+            // The origin triangle stays excluded past alpha holes, besides the last hole (O58): with the legacy
+            // offset spawn the ray can cross its own triangle past tMin.
+            bool excluded = (meshIndex == excludeMesh && triIndex == excludePrim) ||
+                            (meshIndex == holeExcludeMeshIndex && triIndex == holeExcludePrimitiveIndex);
 
             // Hardware-only near-mesh hit (H5): the hardware found a same-mesh
-            // triangle at short distance that the software Möller-Trumbore test
-            // cannot reproduce (!resolvedHit). SWRT runs the identical test and
-            // would also miss this triangle, so HWRT must reject it too to maintain
-            // parity, on bounce and shadow rays alike.
+            // triangle at short distance that the Möller-Trumbore re-test does not
+            // reproduce (!resolvedHit). intersect_triangle_parametric uses the same
+            // formula as hit_triangle, on world-space vertices; the instanced
+            // software traversal runs hit_triangle in object space, so rounding at
+            // a triangle edge can differ. HWRT rejects this hit, on bounce and
+            // shadow rays alike.
             bool hwOnlyNearMeshHit = (!preciseSpawn && !resolvedHit &&
-                                      meshIndex == excludeMesh &&
+                                      (meshIndex == excludeMesh || meshIndex == holeExcludeMeshIndex) &&
                                       worldHitDistance <= kHardwareOcclusionEpsilon);
+            // A band hit whose t lies at or before tMin (beforeTMin, above) is rejected as well. It has no
+            // shadow-audit bit.
 
-            if (selfHit) {
-                if (stats) {
-                    atomic_fetch_add_explicit(&stats->hardwareSelfHitRejectedCount,
-                                              1u,
-                                              memory_order_relaxed);
-                    uint32_t distBits = as_type<uint32_t>(worldHitDistance);
-                    atomic_store_explicit(&stats->hardwareSelfHitLastDistanceBits,
-                                          distBits,
-                                          memory_order_relaxed);
-                }
-            }
-
-            if (selfHit || excluded || hwOnlyNearMeshHit) {
+            if (excluded || hwOnlyNearMeshHit || beforeTMin) {
                 if (shadowAudit != nullptr) {
-                    if (selfHit) {
-                        shadowAudit->rejectionMask |= kShadowAuditRejectHwSelfHit;
-                    }
                     if (excluded) {
                         shadowAudit->rejectionMask |= kShadowAuditRejectHwExcluded;
                     }
@@ -1721,14 +1804,38 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
                         shadowAudit->rejectionMask |= kShadowAuditRejectHwOnlyNearMesh;
                     }
                 }
-                retriesUsed += 1u;
                 // Resume just past the rejected hit, in the same ray frame. The old rule re-spawned the ray
-                // kHardwareOcclusionEpsilon (5 mm) past it, which skipped any geometry in those 5 mm. Resume past
-                // the later of the software t and the hardware's distance, so the next query cannot report the
-                // same triangle again.
-                currentTMin = nextafter(max(max(resolvedT, result.distance), currentTMin), INFINITY);
-                if (excludeMeshOnly) {
-                    excludeMesh = kInvalidIndex;
+                // kHardwareOcclusionEpsilon (5 mm) past it, which skipped any geometry in those 5 mm.
+                if (currentTMin < tMin && result.distance <= tMin) {
+                    // In the band: one float past the hardware distance, never past tMin. A resume past the software
+                    // t, or past tMin, would skip a triangle that the query from tMin reports: one at exactly
+                    // tMin + 1 float when the rejected hit lies at tMin, or one whose hardware distance lies between
+                    // the rejected hit's distance and its later t. The next query cannot report the same triangle
+                    // again, because it starts past that triangle's hardware distance (or at tMin, where the rejected
+                    // hit lay at tMin, and an exclusive minimum does not report it).
+                    // Counted apart from the exclusion retries (hardwareBandRejectionCount); a band hit that is also
+                    // the excluded triangle is counted here only. The last rejection of the budget moves the query
+                    // to tMin, which is counted as well (hardwareBandBudgetSpentCount, an upper bound: it also counts
+                    // a last rejection whose own resume would reach tMin). Both count in every run whose caller
+                    // passes the statistics (the shadow audit's debug traces pass none). The host prints them with
+                    // --pbrMetrics=1, in the output metadata and in the window's statistics, and logs the first
+                    // spent budget of each accumulation.
+                    bandRejections += 1u;
+                    if (stats) {
+                        atomic_fetch_add_explicit(&stats->hardwareBandRejectionCount, 1u, memory_order_relaxed);
+                        if (bandRejections >= kHardwareBandMaxRejections) {
+                            atomic_fetch_add_explicit(&stats->hardwareBandBudgetSpentCount, 1u,
+                                                      memory_order_relaxed);
+                        }
+                    }
+                    currentTMin = bandRejections < kHardwareBandMaxRejections
+                                      ? min(nextafter(max(result.distance, currentTMin), INFINITY), tMin)
+                                      : tMin;
+                } else {
+                    // Past the band: resume past the later of the software t and the hardware's distance, so the
+                    // next query cannot report the same triangle again.
+                    retriesUsed += 1u;
+                    currentTMin = nextafter(max(max(resolvedT, result.distance), currentTMin), INFINITY);
                 }
                 continue;
             }
@@ -1773,6 +1880,7 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
             }
 
             hardwareRec.t = resolvedT;
+            hardwareRec.hardwareT = result.distance;
             hardwareRec.point = worldPoint;
             uint materialIndex = info.materialIndex;
             if (uniforms.materialCount > 0u) {
@@ -1949,8 +2057,50 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
                                  bool anyHitOnly,
                                  uint excludeMeshIndex,
                                  uint excludePrimitiveIndex,
-                                 thread HitRecord& rec,
-                                 bool shadowQuery = false) {
+                                 thread HardwareShadowTraceAudit* shadowAudit,
+                                 thread HitRecord& rec) {
+    return trace_scene_hardware_from(uniforms,
+                                     accel,
+                                     meshInfos,
+                                     triangleData,
+                                     sceneVertices,
+                                     meshIndices,
+                                     instanceUserIds,
+                                     spheres,
+                                     rectangles,
+                                     nodes,
+                                     primitiveIndices,
+                                     stats,
+                                     ray,
+                                     tMin,
+                                     tMin,
+                                     tMax,
+                                     anyHitOnly,
+                                     excludeMeshIndex,
+                                     excludePrimitiveIndex,
+                                     shadowAudit,
+                                     rec);
+}
+
+inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
+                                 acceleration_structure<instancing> accel,
+                                 device const MeshInfo* meshInfos,
+                                 device const TriangleData* triangleData,
+                                 device const SceneVertex* sceneVertices,
+                                 device const uint3* meshIndices,
+                                 device const uint* instanceUserIds,
+                                 device const SphereData* spheres,
+                                 device const RectData* rectangles,
+                                 device const BvhNode* nodes,
+                                 device const uint* primitiveIndices,
+                                 device PathtraceStats* stats,
+                                 thread const Ray& ray,
+                                 float tMin,
+                                 float tMax,
+                                 bool anyHitOnly,
+                                 uint excludeMeshIndex,
+                                 uint excludePrimitiveIndex,
+                                 thread HitRecord& rec) {
     return trace_scene_hardware(uniforms,
                                 accel,
                                 meshInfos,
@@ -1970,8 +2120,7 @@ inline bool trace_scene_hardware(constant PathtraceUniforms& uniforms,
                                 excludeMeshIndex,
                                 excludePrimitiveIndex,
                                 nullptr,
-                                rec,
-                                shadowQuery);
+                                rec);
 }
 #endif
 

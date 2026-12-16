@@ -141,14 +141,16 @@ SoftwareBvhReport LastSoftwareBvhReport();
 
 // Build quality of the software BVH used for software tracing (SWRT). The debug BVH that MetalRtAccel builds next to
 // the hardware structures is always standard.
-// - standard: TinyBVH's scalar reference builder (1.6.7's trees). Default.
+// - standard: TinyBVH's scalar reference builder (1.6.7's trees).
 // - hq: BuildHQ, the Bonsai builder with spatial splits; more primitive indices than triangles.
-// - hq_optimized: hq followed by TinyBVH's Optimize.
+// - hq_optimized: hq followed by TinyBVH's Optimize. Default.
 // Set by PT_SOFTWARE_BVH_QUALITY or SetSoftwareBvhBuildQuality (the headless flag --softwareBvhQuality), which wins.
 enum class SoftwareBvhBuildQuality : int { Standard = 0, Hq = 1, HqOptimized = 2 };
 const char* SoftwareBvhBuildQualityName(SoftwareBvhBuildQuality quality);
 bool ParseSoftwareBvhBuildQuality(const std::string& text, SoftwareBvhBuildQuality& outQuality);
 void SetSoftwareBvhBuildQuality(SoftwareBvhBuildQuality quality);
 SoftwareBvhBuildQuality SoftwareBvhBuildQualitySetting();
+// Whether the build quality was set (flag or a valid PT_SOFTWARE_BVH_QUALITY), not taken from the default.
+bool SoftwareBvhBuildQualityRequested();
 
 }  // namespace PathTracer

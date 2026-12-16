@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <simd/simd.h>
+#include <string>
 
 // Host mirror of the spectral sensor in shaders/spectral/spectral_transport.metal. The white balance is only
 // correct for the curves the shader evaluates, so spectral_sensor_rgb and Response() must stay identical.
@@ -19,6 +22,37 @@ inline WavelengthRange ClampRange(const float requestedMinNm, const float reques
     range.minNm = std::clamp(std::min(requestedMinNm, requestedMaxNm - 1.0f), 300.0f, 829.0f);
     range.maxNm = std::clamp(std::max(requestedMaxNm, range.minNm + 1.0f), range.minNm + 1.0f, 830.0f);
     return range;
+}
+
+// The range rule PathTracerHeadless and the window apply to the requested range after the scene's tokens and the
+// --spectralMinNm / --spectralMaxNm flags: a max at or below min becomes min + 1, then min is clamped to [300, 829]
+// and max to [min + 1, 830]. ClampRange leaves a range this returns unchanged, except that it can lower the min of a
+// 1 nm range by one float step when min is just below 512, where min + 1 rounds down. Both backends apply the same two
+// steps, so they agree.
+inline WavelengthRange NormalizeRequestedRange(const float requestedMinNm, const float requestedMaxNm) {
+    WavelengthRange range{requestedMinNm, requestedMaxNm};
+    if (range.maxNm <= range.minNm) {
+        range.maxNm = range.minNm + 1.0f;
+    }
+    range.minNm = std::clamp(range.minNm, 300.0f, 829.0f);
+    range.maxNm = std::clamp(range.maxNm, range.minNm + 1.0f, 830.0f);
+    return range;
+}
+
+// The parse rule of the --spectralMinNm, --spectralMaxNm and --spectralDispersionStrength flags in PathTracerHeadless
+// and the window: the whole value must be one finite float, so "nan", "inf" and "400abc" are refused.
+inline bool ParseFlagFloat(const std::string& value, float& out) {
+    if (value.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const float parsed = std::strtof(value.c_str(), &end);
+    if (errno != 0 || end == value.c_str() || *end != '\0' || !std::isfinite(parsed)) {
+        return false;
+    }
+    out = parsed;
+    return true;
 }
 
 inline double Gaussian(const double wavelengthNm, const double centerNm, const double widthNm) {

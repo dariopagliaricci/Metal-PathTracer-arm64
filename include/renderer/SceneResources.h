@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <simd/simd.h>
 
 #include "renderer/MetalHandles.h"
@@ -68,6 +69,9 @@ enum class MaterialTextureSemantic : uint32_t {
     ScalarAverage = 7, // Raw integer RGB average, native resolution, no generated mips.
     ScalarAlpha = 8,   // Raw alpha, native resolution, no generated mips.
 };
+// The number of MaterialTextureSemantic slots: the per-slot texture budget counts are arrays of this size. A new
+// enumerator goes before this line and raises it.
+inline constexpr size_t kMaterialTextureSemanticSlots = 9u;
 
 enum class TextureBudgetPolicy : uint32_t {
     Strict = 0,
@@ -90,7 +94,6 @@ enum class TextureLoadStatus : uint32_t {
 struct TextureLoadPolicy {
     TextureBudgetPolicy policy = TextureBudgetPolicy::Strict;
     PilotMode pilotMode = PilotMode::FullClamped;
-    uint32_t maxDimension = 0;
     uint64_t maxTextureBytes = 0;
 };
 
@@ -100,15 +103,15 @@ struct TextureInventoryEntry {
     MaterialTextureSemantic semantic = MaterialTextureSemantic::Generic;
     uint32_t width = 0;
     uint32_t height = 0;
-    uint32_t originalWidth = 0;
-    uint32_t originalHeight = 0;
     uint32_t mipCount = 0;
     uint64_t estimatedBytes = 0;
     uint64_t allocatedBytes = 0;
-    uint64_t originalEstimatedBytes = 0;
-    uint64_t originalAllocatedBytes = 0;
-    bool clampedByDimension = false;
-    std::string decision;
+};
+
+// How a CPU copy of a texture decodes its 8-bit sRGB colour texels.
+enum class CpuSrgbDecode {
+    Gpu,    // the values Metal's GPU returns (shared/GpuSrgb.h): the texture Metal samples. Embree reads this copy.
+    Exact,  // the exact sRGB curve
 };
 
 struct MaterialTextureCpuData {
@@ -176,7 +179,6 @@ struct AssetTexturePolicyReport {
     std::string compressionPolicy;
     std::string budgetPolicy;
     std::string determinismPolicy;
-    uint32_t maxDimension = 0;
     uint64_t maxTextureBytes = 0;
 };
 
@@ -454,7 +456,9 @@ public:
     uint32_t materialTextureCount() const {
         return static_cast<uint32_t>(m_materialTextures.size());
     }
-    bool materialTextureCpuData(uint32_t index, MaterialTextureCpuData& out) const;
+    bool materialTextureCpuData(uint32_t index,
+                                MaterialTextureCpuData& out,
+                                CpuSrgbDecode srgbDecode = CpuSrgbDecode::Gpu) const;
     // True for a texture registered as deferred: its CPU copy is decoded from its file, not read back from Metal.
     bool isDeferredTextureIndex(uint32_t index) const;
     const std::vector<MTLTextureHandle>& materialTextures() const {
@@ -462,6 +466,9 @@ public:
     }
     const std::vector<MTLSamplerStateHandle>& materialSamplers() const {
         return m_materialSamplers;
+    }
+    const MaterialTextureSamplerDesc* materialTextureSamplerDesc(uint32_t index) const {
+        return index < m_materialTextureCpuSamplers.size() ? &m_materialTextureCpuSamplers[index] : nullptr;
     }
     MTLBufferHandle materialTextureInfoBuffer() const { return m_materialTextureInfoBuffer; }
     bool canLoadMaterialTextures() const { return m_device != nullptr; }
@@ -512,13 +519,25 @@ public:
         return m_intersectionProvider;
     }
     // A hardware run builds the software BVH beside its hardware structures only for the hardware debug fallbacks.
-    // A pass that traces in software on a hardware run calls this before it binds intersectionProvider().software:
-    // the first call builds it, and the provider is updated in place. A no-op in software mode, and in builds whose
-    // shaders read the software BVH on a hardware run only for the debug fallbacks (no PT_DEBUG_TOOLS or MNEE
-    // debug option).
-    void ensureSoftwareFallbackBvh(const char* reason) const;
+    // A pass that reads the software BVH on a hardware run calls this before it binds intersectionProvider().software
+    // and triangleBuffer(): the first call builds it, and the provider is updated in place. A no-op in software mode.
+    // tracesInSoftware: the pass traces the software BVH on this run (its software kernel runs in place of the
+    // hardware one). Software traversal reads the packed triangle buffer, which a hardware run does not upload
+    // (DeferTriangleBufferUpload), so such a pass gets the BVH and the triangle buffer in every build. A pass that
+    // only keeps software-trace paths (the general hardware megakernel pipeline) passes false: builds whose shaders
+    // read the software BVH on a hardware run only for the debug fallbacks (no PT_DEBUG_TOOLS or MNEE debug option)
+    // then skip the build, and no triangle buffer is uploaded.
+    void ensureSoftwareFallbackBvh(const char* reason, bool tracesInSoftware) const;
     // "built (<reason>)", "skipped (<reason>)" or "failed (<reason>)" for a hardware run; empty in software mode.
     const std::string& softwareFallbackBvhStatus() const { return m_softwareFallbackBvhStatus; }
+    // True on a hardware run once the software fallback BVH is built (at load for the hardware debug fallbacks, or by
+    // ensureSoftwareFallbackBvh()). UniformBuilder reads it: software traversal reads the triangle BVH only when
+    // softwareBvhType is Triangles.
+    bool softwareFallbackBvhBuilt() const {
+        return m_sceneAccel &&
+               m_intersectionProvider.mode == PathTracerShaderTypes::IntersectionMode::HardwareRayTracing &&
+               m_sceneAccel->softwareFallbackBuilt();
+    }
     MTLBufferHandle triangleBuffer() const { return m_triangleBuffer; }
     
     // Scene stats
@@ -603,6 +622,21 @@ public:
     const std::vector<TextureInventoryEntry>& textureInventory() const { return m_textureInventory; }
     std::vector<MeshInventoryEntry> meshInventory() const;
     uint64_t texturePolicySkippedCount() const { return m_texturePolicySkippedCount; }
+    // Textures the byte budget (--max-texture-bytes, the window's budget) skipped, by slot
+    // (MaterialTextureSemantic), and their bytes. Each skip also logs one "[TexturePolicy] budget skip" line (O87).
+    uint64_t textureBudgetSkippedCount(MaterialTextureSemantic semantic) const;
+    uint64_t textureBudgetSkippedBytes() const { return m_textureBudgetSkippedBytes; }
+    // The bytes of the registered material textures, the count the byte budget compares with its limit (no
+    // environment map, unlike estimatedTextureMemoryBytes).
+    uint64_t textureBytesLoaded() const { return m_textureBytesLoaded; }
+    // One line for the load summaries: "budgetSkipped=N (slot=n ...) budgetSkippedBytes=X MiB
+    // skippedMapReuses=R keptPastBudget=N (slot=n ...) keptPastBudgetBytes=X MiB". budgetSkipped counts each skipped
+    // map once; skippedMapReuses counts the later materials that ask for a skipped map and get none without a second
+    // decode. Kept past the budget: every texture registered while the loaded bytes are over the budget, at its
+    // loaded size (mip chain included), under any policy with a byte budget; under Warn these are the slots it never
+    // skips (it skips only normal and occlusion maps). Each kept texture also logs one "[TexturePolicy] budget kept"
+    // line.
+    std::string textureBudgetSkipSummary() const;
     // Material textures whose mip levels come from MipChain.h's footprint filter (sizes not powers of two).
     uint64_t footprintMipChainCount() const { return m_footprintMipChainCount; }
     bool textureBudgetExceeded() const { return m_textureBudgetExceeded; }
@@ -645,7 +679,11 @@ private:
     MTLBufferHandle m_materialBuffer = nullptr;
     MTLBufferHandle m_rectangleBuffer = nullptr;
     MTLBufferHandle m_meshInfoBuffer = nullptr;
-    MTLBufferHandle m_triangleBuffer = nullptr;
+    // Mutable: ensureSoftwareFallbackBvh() uploads it on a hardware run for a pass that traces in software.
+    mutable MTLBufferHandle m_triangleBuffer = nullptr;
+    // That upload failed: it warned once and is not tried again until the scene's triangles change
+    // (buildPackedSceneCpuData, clear, setForceSoftwareBvh).
+    mutable bool m_softwareTriangleUploadFailed = false;
     MTLBufferHandle m_meshVertexBuffer = nullptr;
     MTLBufferHandle m_meshIndexBuffer = nullptr;
     MTLBufferHandle m_emissivePrimitivesBuffer = nullptr;
@@ -667,6 +705,10 @@ private:
     void rebuildEmissivePrimitiveInventory();
     void uploadEmissivePrimitiveBuffer();
     void uploadPackedSceneBuffers(bool includeTriangleData = true);
+    // ensureSoftwareFallbackBvh() parts: the BVH build (false and a "failed" status when it fails) and the triangle
+    // buffer upload for a pass that traces in software. Both log what they did.
+    bool buildSoftwareFallbackBvhNow(const char* why) const;
+    void uploadTriangleBufferForSoftwareTrace(const char* why) const;
     bool replaceDeferredTexturePlaceholder(uint32_t placeholderIndex, uint32_t resolvedIndex);
     void uploadMaterialToGpu(uint32_t index);
     void storeRectangleOriented(const simd::float3& corner,
@@ -712,9 +754,12 @@ private:
     uint32_t materialSamplerIndexForDesc(const MaterialTextureSamplerDesc* samplerDesc);
     void rebuildMaterialTextureInfoBuffer();
     bool isTextureAllowedByPilotMode(MaterialTextureSemantic semantic, std::string& reason) const;
+    uint64_t estimateRegisteredTextureBytes(MTLTextureHandle texture, MaterialTextureSemantic semantic) const;
     bool shouldSkipTextureForBudget(MaterialTextureSemantic semantic,
                                     uint64_t estimatedBytes,
                                     std::string& reason);
+    // Counts and logs one texture the byte budget skipped: its name (path or label) and slot.
+    void noteTextureBudgetSkip(const std::string& name, MaterialTextureSemantic semantic, uint64_t estimatedBytes);
     void resetTextureBudgetState();
     void populateSceneAccelBuildInput(SceneAccelBuildInput& buildInput,
                                       std::vector<SceneAccelMeshInput>& meshInputs) const;
@@ -734,6 +779,14 @@ private:
     TextureLoadPolicy m_textureLoadPolicy{};
     uint64_t m_textureBytesLoaded = 0;
     uint64_t m_texturePolicySkippedCount = 0;
+    std::array<uint64_t, kMaterialTextureSemanticSlots> m_textureBudgetSkippedBySemantic{};
+    std::array<uint64_t, kMaterialTextureSemanticSlots> m_textureBudgetKeptBySemantic{};
+    uint64_t m_textureBudgetSkippedBytes = 0;
+    uint64_t m_textureBudgetKeptBytes = 0;
+    // Keys of the maps the byte budget skipped, so a later material that asks for the same map gets none without a
+    // second decode, upload and skip line (O87).
+    std::unordered_set<std::string> m_textureBudgetSkippedKeys;
+    uint64_t m_textureBudgetSkippedKeyReuses = 0;
     uint64_t m_footprintMipChainCount = 0;
     bool m_textureBudgetExceeded = false;
     std::string m_textureBudgetMessage;
@@ -801,7 +854,9 @@ private:
     NSUInteger m_incrementalUploadPackedOffset = 0u;
     bool m_stagedUploadMode = false;
     bool m_buffersUploadedViaStagedLoad = false;  // true after stepIncrementalUpload completes
-    bool m_deferTriangleBufferForHardware = false;
+    // True while the packed triangle buffer waits for the end of the acceleration structure build
+    // (DeferTriangleBufferUpload in SceneResources.mm).
+    bool m_deferTriangleBufferUpload = false;
     struct SharedMeshGpuBuffers {
         MTLBufferHandle vertexBuffer = nullptr;
         MTLBufferHandle indexBuffer = nullptr;

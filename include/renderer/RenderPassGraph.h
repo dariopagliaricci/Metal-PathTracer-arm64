@@ -37,13 +37,6 @@ enum class RenderResourceGroup : uint32_t {
     FinalOutputResources = 10,
     DebugResources = 11,
     DenoiserScratchResources = 12,
-    ReSTIRDIReservoirCurrent = 13,
-    ReSTIRDIReservoirPrevious = 14,
-    ReSTIRDIReservoirTemporal = 15,
-    ReSTIRDIReservoirSpatial = 16,
-    ReSTIRDIVisibility = 17,
-    ReSTIRDIDebugAOVs = 18,
-    ReSTIRDINeighborPattern = 19,
     PathGuidingResources = 20,
     RadianceCacheResources = 21,
     ReconstructionAOVResources = 22,
@@ -117,13 +110,6 @@ enum class RenderPassExecutionId : uint32_t {
     SvgfDenoise = 7,
     OidnDenoise = 8,
     Display = 9,
-    RestirDiInitializeReservoirs = 10,
-    RestirDiInitialCandidates = 11,
-    RestirDiTemporalReuse = 12,
-    RestirDiSpatialReuse = 13,
-    RestirDiVisibility = 14,
-    RestirDiApplyLighting = 15,
-    RestirDiDebugAov = 16,
     MlBackendNoOp = 17,
     MlBackendReconstructionTiny = 18,
 };
@@ -295,11 +281,12 @@ const char* RenderPassExecutionLabel(RenderPassExecutionId executionId);
 const char* DebugCapturePolicyLabel(DebugCapturePolicy policy);
 const char* TimingPolicyLabel(TimingPolicy policy);
 const char* HistoryResetReasonLabel(HistoryResetReason reason);
+// Allocation graphs (MetalRenderer.mm) pass true; the executed graph (RenderLoop.mm) passes false.
 RenderPassGraphDesc BuildRenderPassGraph(const RenderSettings& settings,
                                          bool needsAccumulationClear,
                                          bool needsSceneRebuild,
                                          bool hasDisplayPass,
-                                         bool explicitRestirDiEnabled = true);
+                                         bool restirDiConfidenceInputs = true);
 RenderPassGraphCompileResult CompileRenderPassGraph(const RenderPassGraphDesc& graph);
 RenderPassExecutionResult ExecuteRenderPassGraph(
     const RenderPassGraphDesc& graph,

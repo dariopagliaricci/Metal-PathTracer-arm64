@@ -21,6 +21,10 @@ struct AccumulationState {
     uint32_t frameIndex = 0;
     uint32_t sampleCount = 0;
     std::vector<AccumulationTextureState> textures;
+    /// The firefly clamp events of the samples accumulated so far, so that a resumed render's count is the
+    /// render's total. A state file written before the count was saved has none (fireflyClampEventsKnown false).
+    uint64_t fireflyClampEvents = 0;
+    bool fireflyClampEventsKnown = false;
 };
 
 /// Binary file I/O for an AccumulationState (headless sample checkpoints). WriteAccumulationStateFile writes to a

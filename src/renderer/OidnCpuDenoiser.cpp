@@ -116,7 +116,9 @@ bool DenoiseWithOidn(const OidnDenoiseRequest& request,
                                  rowStride);
     }
 
-    const bool useNormal = request.normal != nullptr;
+    // OIDN takes a normal guide only together with an albedo guide (normal alone: error 3, "unsupported combination
+    // of input features"). The caller reports a normal guide that is left out for that reason.
+    const bool useNormal = request.normal != nullptr && request.albedo != nullptr;
     if (useNormal) {
         oidnSetSharedFilterImage(filter,
                                  "normal",

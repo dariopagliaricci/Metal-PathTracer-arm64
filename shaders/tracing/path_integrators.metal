@@ -83,23 +83,82 @@ inline bool propagate_pavilion_planar_delta_differentials(
     return true;
 }
 
-// Alpha holes in the Pavilion are visibility events, like the reference
-// renderer's any-hit rejection. Preserve the pixel differential when the ray
-// origin moves to the rejected card so later cards keep the primary footprint.
-inline void advance_pavilion_alpha_visibility_ray(thread Ray& ray,
-                                                   thread PrimaryRayDiff& rayDiff,
-                                                   thread RayCone& rayCone,
-                                                   thread const HitRecord& rec) {
-    const float denom = dot(rec.normal, ray.direction);
-    if (isfinite(denom) && fabs(denom) > 1.0e-6f) {
-        const float3 dx = rayDiff.dOdx + rec.t * rayDiff.dDdx;
-        const float3 dy = rayDiff.dOdy + rec.t * rayDiff.dDdy;
-        rayDiff.dOdx = dx - ray.direction * (dot(rec.normal, dx) / denom);
-        rayDiff.dOdy = dy - ray.direction * (dot(rec.normal, dy) / denom);
+// A path-ray alpha hole that a trace in a medium passes (O67). In a medium a hole must not end the medium segment:
+// the volume block would attenuate (or scatter) the ray up to the hole even when it then escapes, and escaped rays
+// take no medium. So while a medium is on, the megakernels pass every hole of the bounce loop's alpha block inside the
+// trace and keep the ray's origin, so the accepted hit's t is the full segment, as the wavefront intersect kernels
+// (wavefront_path_alpha_hole in kernels.metal) and Embree do. All three share one limit per trace,
+// kPathAlphaHoleTraceLimit. The holes are those of the bounce loop: MASK and BLEND on a PBR triangle, and a MASK hole in
+// a continuation cutout (Emerald foliage) or a Pavilion card. continuationHole is true for the holes that the bounce
+// loop treats as no MIS event within the limit (a continuation cutout, and a Pavilion card's MASK hole); every other
+// hole is counted, a null event for MIS (see the bounce loop). A PBR cutout with a source null
+// (pbr_cutout_with_source_null) is refused at scene load (O97); this test leaves one to the bounce loop.
+// MASK tests the hit point's own alpha at mip 0, as shade (path_cutout_alpha) and shadow rays do. A BLEND texel lets the
+// path through with probability 1 - alpha, drawn from the path's random numbers as the bounce loop draws it. A draw is
+// never given back: a BLEND texel that keeps the surface sets blendDecided, so the bounce loop's alpha block keeps the
+// hit without a second draw.
+inline bool alpha_hole_in_medium_trace(
+    constant PathtraceUniforms& uniforms,
+    thread const HitRecord& rec,
+    device const MaterialData* materials,
+    constant array<texture2d<float, access::sample>, kMaxMaterialTextures>& materialTextures,
+    constant array<sampler, kMaxMaterialSamplers>& materialSamplers,
+    device const MaterialTextureInfo* materialTextureInfos,
+    device const MeshInfo* meshInfos,
+    device const SceneVertex* sceneVertices,
+    device const uint3* meshIndices,
+    thread uint& state,
+    thread bool& continuationHole,
+    thread bool& blendDecided) {
+    continuationHole = false;
+    blendDecided = false;
+    if (!materials || rec.primitiveType != kPrimitiveTypeTriangle ||
+        rec.materialIndex >= uniforms.materialCount) {
+        return false;
     }
-    rayCone.width = ray_cone_width_at_distance(rayCone,
-                                               ray_segment_world_length(ray, rec.t));
-    ray.origin = offset_ray_origin(rec, ray.direction);
+    const MaterialData material = materials[rec.materialIndex];
+    const float alphaMode = material.pbrExtras.w;
+    if (alphaMode <= 0.5f) {
+        return false;
+    }
+    const bool blend = alphaMode >= 1.5f;
+    const bool continuation =
+        (material.materialFlags & kMaterialFlagAlphaCutoutContinuation) != 0u ||
+        ((material.materialFlags & kMaterialFlagSingleScatterSpecular) != 0u && !blend);
+    // The bounce loop alpha-tests PBR materials only. A continuation MASK cutout was passed here before O67 whatever
+    // its type, and still is.
+    if (!(continuation && !blend) && static_cast<uint>(material.typeEta.x) != 7u) {
+        return false;
+    }
+    if (pbr_cutout_with_source_null(material)) {
+        return false;
+    }
+    float alpha = clamp(material.pbrExtras.x, 0.0f, 1.0f);
+    const uint textureIndex = material.textureIndices0.x;
+    if (material_texture_valid(uniforms, textureIndex)) {
+        // Resolve only opacity in the intersection loop. Full surface resolution
+        // belongs in shade and needlessly loads normals/ORM/emission for rejected
+        // cards, with excessive scratch storage on hardware traversal kernels.
+        const uint uvSet = material.textureUvSet0.x == 1u ? 1u : 0u;
+        const float2 uv = interpolate_uv(uniforms, rec.meshIndex, rec.primitiveIndex,
+                                         rec.barycentric, uvSet, meshInfos, sceneVertices, meshIndices);
+        const PbrTextureSamplingContext ctx = make_pbr_texture_sampling_context(material,
+            kPbrTextureSlotBaseColor, uv, uv, false, float2(0.0f), float2(0.0f), 0.0f,
+            false, float2(0.0f), float2(0.0f), 0.0f);
+        const uint samplerIndex = min(materialTextureInfos[textureIndex].flags, kMaxMaterialSamplers - 1u);
+        float4 texel = materialTextures[textureIndex].sample(materialSamplers[samplerIndex], ctx.uv, level(0.0f));
+        if ((material.materialFlags & kMaterialFlagBlackKeyAlphaFromRgb) != 0u) {
+            texel.w = smoothstep(0.72f, 0.90f, dot(texel.xyz, kLuminanceWeights));
+        }
+        alpha = clamp(alpha * texel.w, 0.0f, 1.0f);
+    }
+    continuationHole = continuation;
+    if (!blend) {
+        return alpha < clamp(material.pbrExtras.y, 0.0f, 1.0f);
+    }
+    const bool pass = rand_uniform(state) > alpha;
+    blendDecided = !pass;
+    return pass;
 }
 
 inline float3 reconstruction_split_record(const float3 contribution,
@@ -186,18 +245,6 @@ inline bool pavilion_punctual_shadow_enabled(const MaterialData receiver,
         (receiver.materialFlags & kMaterialFlagSingleScatterSpecular) != 0u;
 }
 
-inline bool pavilion_mask_shadow_hit(constant PathtraceUniforms& uniforms,
-                                     thread const HitRecord& rec,
-                                     device const MaterialData* materials) {
-    if (!materials || rec.primitiveType != kPrimitiveTypeTriangle ||
-        rec.materialIndex >= uniforms.materialCount) {
-        return false;
-    }
-    const MaterialData blocker = materials[rec.materialIndex];
-    return (blocker.materialFlags & kMaterialFlagSingleScatterSpecular) != 0u &&
-           blocker.pbrExtras.w > 0.5f && blocker.pbrExtras.w < 1.5f;
-}
-
 inline bool alpha_cutout_continuation_shadow_hit(constant PathtraceUniforms& uniforms,
                                                  thread const HitRecord& rec,
                                                  device const MaterialData* materials) {
@@ -213,8 +260,8 @@ inline bool alpha_cutout_continuation_shadow_hit(constant PathtraceUniforms& uni
 // that BSDF sampling sees, and a BLEND pass is a MIS null event like a MASK hole. This is PBRT-v4's stochastic alpha
 // test. The number is a hash of the hit (primitive, mesh, barycentrics, distance) and the frame: it draws nothing from
 // the path's RNG stream, so the shadow tracers need no RNG state and other images keep their samples.
-inline float shadow_blend_alpha_sample(constant PathtraceUniforms& uniforms, thread const HitRecord& rec) {
-    uint h = pcg_hash((uniforms.frameIndex * 0x9E3779B9u) ^ rec.primitiveIndex);
+inline float shadow_blend_alpha_sample(const uint frameIndex, thread const HitRecord& rec) {
+    uint h = pcg_hash((frameIndex * 0x9E3779B9u) ^ rec.primitiveIndex);
     h = pcg_hash(h ^ rec.meshIndex);
     h = pcg_hash(h ^ as_type<uint>(rec.barycentric.x));
     h = pcg_hash(h ^ as_type<uint>(rec.barycentric.y));
@@ -225,6 +272,7 @@ inline float shadow_blend_alpha_sample(constant PathtraceUniforms& uniforms, thr
 template<bool allowSourceOpacity>
 inline bool shadow_hit_alpha_cutout_discarded(
     constant PathtraceUniforms& uniforms,
+    const uint frameIndex,
     thread const HitRecord& rec,
     device const MaterialData* materials,
     constant array<texture2d<float, access::sample>, kMaxMaterialTextures>& materialTextures,
@@ -317,12 +365,43 @@ inline bool shadow_hit_alpha_cutout_discarded(
     }
 
     // BLEND: a fully transparent texel always passes, a partly transparent one with probability 1 - alpha.
-    return alpha <= 0.0f || (alpha < 1.0f && shadow_blend_alpha_sample(uniforms, rec) >= alpha);
+    return alpha <= 0.0f || (alpha < 1.0f && shadow_blend_alpha_sample(frameIndex, rec) >= alpha);
 }
 
+// The alpha-aware shadow traces pass at most this many alpha holes and source passes on one ray; running out counts
+// as occluded. One limit for every shadow ray (Dario, 2026-12-08). It was 16, raised to 64 for continuation and source
+// materials; 16 left about 27,000 shadow rays per frame blocked inside bistro_full's conifer (640x360, 64 samples per
+// pixel), 64 leaves 2 or 3. Embree mirrors it (kShadowAlphaSkips).
+constant uint kMaxAlphaShadowSkips = 64u;
+
+// The triangle a shadow ray leaves from, as compute_exclusion_indices gives it: the shaded surface's triangle, or none
+// when the surface is not a triangle (O59).
+inline uint shadow_origin_mesh(thread const HitRecord& rec) {
+    return rec.primitiveType == kPrimitiveTypeTriangle ? rec.meshIndex : kInvalidIndex;
+}
+inline uint shadow_origin_primitive(thread const HitRecord& rec) {
+    return rec.primitiveType == kPrimitiveTypeTriangle ? rec.primitiveIndex : kInvalidIndex;
+}
+
+// True when a software shadow trace hit the ray's origin triangle (O59). An unset origin (either index kInvalidIndex)
+// matches no triangle.
+inline bool software_shadow_hit_origin(thread const HitRecord& rec, const uint excludeMesh, const uint excludePrim) {
+    return rec.primitiveType == kPrimitiveTypeTriangle && rec.meshIndex == excludeMesh &&
+           rec.primitiveIndex == excludePrim;
+}
+
+// The software alpha-aware shadow loop. The wavefront kernels and the PT_DEBUG_TOOLS software sites of
+// trace_path_hardware call it here, inline. trace_path_software calls trace_scene_software_alpha_aware_shadow below,
+// which makes the same traces as this loop with allowSourceOpacity false, in one loop with one trace call.
+// firstStepExtraOriginAttempts adds origin attempts to the first step only: the wavefront software shadow kernels pass
+// 1, so a retraced shadow ray gets the first-step budget of the megakernel's software loop (1 + originAttempts, O71).
+// tracesWriteStats false keeps the traces from writing ray stats, for a caller whose any-hit probe already counted
+// the ray. Running out of origin attempts (counted as no hit) and running out of kMaxAlphaShadowSkips (counted as
+// occluded) are counted in stats either way.
 template<bool allowSourceOpacity>
-inline bool trace_scene_software_alpha_aware_shadow(
+inline bool trace_scene_software_alpha_aware_shadow_inline(
     constant PathtraceUniforms& uniforms,
+    const uint frameIndex,
     device const SphereData* spheres,
     device const RectData* rectangles,
     device const TriangleData* triangleData,
@@ -337,6 +416,8 @@ inline bool trace_scene_software_alpha_aware_shadow(
     Ray ray,
     const float tMin,
     const float tMax,
+    const uint excludeMesh,
+    const uint excludePrim,
     device const MaterialData* materials,
     constant array<texture2d<float, access::sample>, kMaxMaterialTextures>& materialTextures,
     constant array<sampler, kMaxMaterialSamplers>& materialSamplers,
@@ -347,7 +428,9 @@ inline bool trace_scene_software_alpha_aware_shadow(
     thread HitRecord& rec,
     const bool referencePunctualShadow = false,
     const uint sourceDepth = 0u,
-    const float3 sourceSigma = float3(0.0f), const float sourceOffset = 0.0f) {
+    const float3 sourceSigma = float3(0.0f), const float sourceOffset = 0.0f,
+    const uint firstStepExtraOriginAttempts = 0u,
+    const bool tracesWriteStats = true) {
     Ray currentRay = ray;
     float remainingDistance = tMax;
     float opacityTransmission = 1.0f;
@@ -356,29 +439,53 @@ inline bool trace_scene_software_alpha_aware_shadow(
     float previousT = -sourceOffset;
     float3 sigma = sourceSigma, sourceRgb = float3(1.0f);
     uint sourceShadowBounce = sourceDepth + 1u;
-    uint maxAlphaShadowSkips = 16u;
-    for (uint skip = 0u; skip < maxAlphaShadowSkips; ++skip) {
-        rec = make_empty_hit_record();
+    const uint originAttempts = min(max(uniforms.hardwareExcludeMaxAttempts, 1u), 4u);
+    for (uint skip = 0u; skip < kMaxAlphaShadowSkips; ++skip) {
         // The nearest hit must be tested first so a transparent triangle cannot
         // skip over an opaque blocker that lies in front of it.
-        bool occluded = trace_scene_software(uniforms,
-                                             spheres,
-                                             rectangles,
-                                             triangleData,
-                                             tlasNodes,
-                                             tlasPrimIndices,
-                                             instanceInfos,
-                                             blasNodes,
-                                             blasPrimIndices,
-                                             nodes,
-                                             primitiveIndices,
-                                             stats,
-                                             currentRay,
-                                             currentMin,
-                                             remainingDistance,
-                                             /*anyHitOnly=*/false,
-                                             /*includeTriangles=*/true,
-                                             rec);
+        // The ray's origin triangle stays excluded, as trace_scene_hardware_from excludes it for the hardware loop
+        // (O59): a hit on it resumes one float past it on the same ray (rule P1) and is not an alpha skip. Within this
+        // loop each step makes at most originAttempts traces, as trace_scene_software_with_exclusion does: running out
+        // of attempts counts as no hit, and only the first attempt writes stats. One trace call serves every attempt,
+        // so the traversal is inlined once.
+        float traceMin = currentMin;
+        bool occluded = false;
+        bool originAttemptsUsedUp = true;
+        const uint stepAttempts = originAttempts + (skip == 0u ? firstStepExtraOriginAttempts : 0u);
+        for (uint attempt = 0u; attempt < stepAttempts; ++attempt) {
+            rec = make_empty_hit_record();
+            occluded = trace_scene_software(uniforms,
+                                            spheres,
+                                            rectangles,
+                                            triangleData,
+                                            tlasNodes,
+                                            tlasPrimIndices,
+                                            instanceInfos,
+                                            blasNodes,
+                                            blasPrimIndices,
+                                            nodes,
+                                            primitiveIndices,
+                                            (attempt == 0u && tracesWriteStats) ? stats : nullptr,
+                                            currentRay,
+                                            traceMin,
+                                            remainingDistance,
+                                            /*anyHitOnly=*/false,
+                                            /*includeTriangles=*/true,
+                                            rec);
+            if (!occluded || !software_shadow_hit_origin(rec, excludeMesh, excludePrim)) {
+                originAttemptsUsedUp = false;
+                break;
+            }
+            occluded = false;
+            traceMin = nextafter(max(rec.t, traceMin), INFINITY);
+            if (traceMin >= remainingDistance) {
+                originAttemptsUsedUp = false;
+                break;
+            }
+        }
+        if (originAttemptsUsedUp && stats) {
+            atomic_fetch_add_explicit(&stats->shadowOriginAttemptsUsedUpCount, 1u, memory_order_relaxed);
+        }
         if (kSourceFeatures) rec.sourceShadowTransmission = opacityTransmission;
         if (sourceVisibility) {
             const float endT = occluded ? rec.t : remainingDistance;
@@ -399,7 +506,6 @@ inline bool trace_scene_software_alpha_aware_shadow(
             sourceRgb *= source_thin_forward(materials[rec.materialIndex],thinNormal,-currentRay.direction);
             rec.sourceShadowRgb = sourceRgb;
             if (++sourceShadowBounce >= uniforms.maxDepth || !any(sourceRgb > float3(0.0f))) return true;
-            maxAlphaShadowSkips = 64u;
         }
         if (materials && rec.materialIndex < uniforms.materialCount &&
             allowSourceOpacity && source_has_opacity(materials[rec.materialIndex])) {
@@ -410,10 +516,10 @@ inline bool trace_scene_software_alpha_aware_shadow(
             opacityTransmission *= 1.0f-source_opacity(uniforms,materials[rec.materialIndex],rec,
                 materialTextures,materialSamplers,materialTextureInfos,meshInfos,sceneVertices,meshIndices);
             rec.sourceShadowTransmission = opacityTransmission;
-            maxAlphaShadowSkips = 64u;
             if (opacityTransmission <= 0.0f) return true;
         }
         if (!sourceThin && !shadow_hit_alpha_cutout_discarded<allowSourceOpacity>(uniforms,
+                                               frameIndex,
                                                rec,
                                                materials,
                                                materialTextures,
@@ -430,45 +536,131 @@ inline bool trace_scene_software_alpha_aware_shadow(
                 uint mediumDepth = any(sigma > float3(0.0f)) ? 1u : 0u;
                 interface_select_medium(materials[rec.materialIndex],rec,currentRay.direction,sigma,mediumDepth);
             }
-            currentMin = source_forward_min_t(currentRay,rec.t,source_ray_epsilon(uniforms));
+            // Resume past the later of the pass and this trace's start, so that a pass reported again at or before
+            // the start cannot hold the loop in place until its skips run out (O92). Every trace reports a t at or
+            // past its start, so the max() changes no result.
+            currentMin = source_forward_min_t(currentRay,max(rec.t,currentMin),source_ray_epsilon(uniforms));
             if (currentMin >= remainingDistance) return false;
             continue;
         }
-        if (materials && rec.materialIndex < uniforms.materialCount &&
-            (materials[rec.materialIndex].materialFlags &
-             (kMaterialFlagAlphaCutoutContinuation | kMaterialFlagSingleScatterSpecular)) != 0u) {
-            maxAlphaShadowSkips = 64u;
-        }
 
-        float3 direction = currentRay.direction;
-        float directionLengthSq = dot(direction, direction);
-        if (!all(isfinite(direction)) || directionLengthSq <= 1.0e-12f) {
+        // An alpha hole: resume one float past it on the same ray (rule P1). The ray keeps its origin and far
+        // end, so no geometry just past the hole is skipped. The max() keeps the trace moving forward.
+        currentMin = nextafter(max(rec.t, currentMin), INFINITY);
+        if (currentMin >= remainingDistance) {
             return false;
         }
-        direction *= rsqrt(directionLengthSq);
-        float hitDistance = ray_segment_world_length(currentRay, rec.t);
-        if (!isfinite(hitDistance) || hitDistance < 0.0f) {
-            hitDistance = 0.0f;
-        }
-        float3 nextOrigin = rec.point;
-        if (!all(isfinite(nextOrigin))) {
-            nextOrigin = ray_at(currentRay, rec.t);
-        }
-        currentRay.origin = nextOrigin + direction * kEpsilon;
-        if (isfinite(remainingDistance)) {
-            remainingDistance = max(remainingDistance - hitDistance - kEpsilon, 0.0f);
-            if (remainingDistance <= kEpsilon) {
-                return false;
-            }
-        }
+    }
+    if (stats) {
+        atomic_fetch_add_explicit(&stats->shadowAlphaSkipsUsedUpCount, 1u, memory_order_relaxed);
     }
     return true;
+}
+
+// The software shadow test of trace_path_software, inline, with one trace call. It makes the same traces in the same
+// order as trace_scene_software_alpha_aware_shadow_inline<false> above would after a first trace of its own, and
+// returns the same result and hit record; keep the two in step. The first trace is the first step: an origin hit on it
+// starts the next step with a full budget of originAttempts, so the first step allows 1 + originAttempts origin hits
+// (1 + 4 by default) where the hardware loop allows originAttempts (O59), and the first trace of every step writes
+// stats. trace_path_software has no source-opacity shadow rays, so only allowSourceOpacity false is supported.
+// Warning: #306 moved its own shadow loop out of line because, with that loop inline in trace_path_software (also in
+// single-exit form), the macOS 27.2 GPU compiler (AGX G17X) made swrt_staircase (megakernel) lose blue in random SIMD
+// groups from run to run. No cause was found, so the out-of-line resume was a workaround, not a fix, and it made the
+// software megakernel slower (caustics-glass-rectlight about 24 % slower than v4.2.0 on main 21d836f). This loop is
+// inline again and nothing proves the fault cannot come back. It passed the #306 recipe (bitterli_staircase and
+// caustics-glass-rectlight, software megakernel, 320x180, 4 spp, seed 42, several runs, one md5 per run, against
+// main) on 10 Dec 2026 with both shader builds: the headless one (PT_DEBUG_TOOLS=1) and the window's
+// (PT_DEBUG_TOOLS=0). Any edit of this function or of its call sites must rerun that recipe on both shader builds.
+template<bool allowSourceOpacity>
+inline bool trace_scene_software_alpha_aware_shadow(
+    constant PathtraceUniforms& uniforms,
+    const uint frameIndex,
+    device const SphereData* spheres,
+    device const RectData* rectangles,
+    device const TriangleData* triangleData,
+    device const BvhNode* tlasNodes,
+    device const uint* tlasPrimIndices,
+    device const SoftwareInstanceInfo* instanceInfos,
+    device const BvhNode* blasNodes,
+    device const uint* blasPrimIndices,
+    device const BvhNode* nodes,
+    device const uint* primitiveIndices,
+    device PathtraceStats* stats,
+    Ray ray,
+    const float tMin,
+    const float tMax,
+    const uint excludeMesh,
+    const uint excludePrim,
+    device const MaterialData* materials,
+    constant array<texture2d<float, access::sample>, kMaxMaterialTextures>& materialTextures,
+    constant array<sampler, kMaxMaterialSamplers>& materialSamplers,
+    device const MaterialTextureInfo* materialTextureInfos,
+    device const MeshInfo* meshInfos,
+    device const SceneVertex* sceneVertices,
+    device const uint3* meshIndices,
+    thread HitRecord& rec,
+    const bool referencePunctualShadow = false,
+    const uint sourceDepth = 0u,
+    const float3 sourceSigma = float3(0.0f),
+    const float sourceOffset = 0.0f) {
+    static_assert(!allowSourceOpacity, "trace_path_software has no source-opacity shadow rays");
+    // The loop reads sourceDepth, sourceSigma and sourceOffset only when allowSourceOpacity is true.
+    (void)sourceDepth;
+    (void)sourceSigma;
+    (void)sourceOffset;
+    const uint originAttempts = min(max(uniforms.hardwareExcludeMaxAttempts, 1u), 4u);
+    float currentMin = tMin;  // where the current step starts: tMin, then one float past each alpha hole
+    float traceMin = tMin;    // where the next trace starts: one float past each origin hit of the step
+    uint skip = 0u;           // alpha holes passed
+    uint attempt = 0u;        // origin hits of the current step
+    bool firstStep = true;
+    while (true) {
+        rec = make_empty_hit_record();
+        // The nearest hit must be tested first so a transparent triangle cannot skip over an opaque blocker in front
+        // of it.
+        const bool occluded = trace_scene_software(uniforms, spheres, rectangles, triangleData, tlasNodes,
+            tlasPrimIndices, instanceInfos, blasNodes, blasPrimIndices, nodes, primitiveIndices,
+            (attempt == 0u) ? stats : nullptr, ray, traceMin, tMax, /*anyHitOnly=*/false, /*includeTriangles=*/true,
+            rec);
+        if (kSourceFeatures) rec.sourceShadowTransmission = 1.0f;
+        if (!occluded) return false;
+        if (software_shadow_hit_origin(rec, excludeMesh, excludePrim)) {
+            // The ray's origin triangle is no blocker (O59): resume one float past it on the same ray (rule P1),
+            // without counting an alpha skip.
+            if (firstStep) {
+                firstStep = false;
+                currentMin = nextafter(max(rec.t, tMin), INFINITY);
+                if (currentMin >= tMax) return false;
+                traceMin = currentMin;
+                continue;
+            }
+            // Running out of ray or of origin attempts counts as no hit.
+            traceMin = nextafter(max(rec.t, traceMin), INFINITY);
+            if (traceMin >= tMax || ++attempt >= originAttempts) return false;
+            continue;
+        }
+        if (!shadow_hit_alpha_cutout_discarded<false>(uniforms, frameIndex, rec, materials, materialTextures,
+                materialSamplers, materialTextureInfos, meshInfos, sceneVertices, meshIndices,
+                referencePunctualShadow)) {
+            return true;
+        }
+        // An alpha hole: resume one float past it on the same ray (rule P1). The ray keeps its origin and far end, so
+        // no geometry just past the hole is skipped. The max() keeps the trace moving forward. Running out of alpha
+        // skips counts as occluded.
+        firstStep = false;
+        currentMin = nextafter(max(rec.t, currentMin), INFINITY);
+        if (currentMin >= tMax) return false;
+        if (++skip >= kMaxAlphaShadowSkips) return true;
+        traceMin = currentMin;
+        attempt = 0u;
+    }
 }
 
 #if __METAL_VERSION__ >= 310
 template<bool allowSourceOpacity>
 inline bool trace_scene_hardware_alpha_aware_shadow(
     constant PathtraceUniforms& uniforms,
+    const uint frameIndex,
     acceleration_structure<instancing> accel,
     device const MeshInfo* meshInfos,
     device const TriangleData* triangleData,
@@ -495,38 +687,46 @@ inline bool trace_scene_hardware_alpha_aware_shadow(
     const float3 sourceSigma = float3(0.0f), const float sourceOffset = 0.0f) {
     Ray currentRay = ray;
     float currentTMax = tMax;
-    uint currentExcludeMesh = excludeMesh;
-    uint currentExcludePrim = excludePrim;
+    // The origin triangle (excludeMesh/excludePrim) stays excluded through the whole loop, and the last alpha hole
+    // the loop resumed past is excluded besides it (O58).
+    const uint currentExcludeMesh = excludeMesh;
+    const uint currentExcludePrim = excludePrim;
+    uint holeExcludeMesh = kInvalidIndex;
+    uint holeExcludePrim = kInvalidIndex;
 
     float opacityTransmission = 1.0f;
     const bool sourceVisibility = allowSourceOpacity && source_transport_enabled(uniforms);
     float currentMin = allowSourceOpacity && (source_transport_enabled(uniforms) || source_opacity_present(uniforms)) ? source_ray_epsilon(uniforms) : tMin;
+    // Where the hardware triangle query starts: currentMin, or at an alpha hole's hardware distance (see below).
+    float currentHardwareMin = currentMin;
     float previousT = -sourceOffset;
     float3 sigma = sourceSigma, sourceRgb = float3(1.0f);
     uint sourceShadowBounce = sourceDepth + 1u;
-    uint maxAlphaShadowSkips = 16u;
-    for (uint skip = 0u; skip < maxAlphaShadowSkips; ++skip) {
+    for (uint skip = 0u; skip < kMaxAlphaShadowSkips; ++skip) {
         rec = make_empty_hit_record();
-        bool occluded = trace_scene_hardware(uniforms,
-                                             accel,
-                                             meshInfos,
-                                             triangleData,
-                                             sceneVertices,
-                                             meshIndices,
-                                             instanceUserIds,
-                                             spheres,
-                                             rectangles,
-                                             nodes,
-                                             primitiveIndices,
-                                             stats,
-                                             currentRay,
-                                             currentMin,
-                                             currentTMax,
-                                             /*anyHitOnly=*/false,
-                                             currentExcludeMesh,
-                                             currentExcludePrim,
-                                             rec,
-                                             /*shadowQuery=*/true);
+        bool occluded = trace_scene_hardware_from(uniforms,
+                                                  accel,
+                                                  meshInfos,
+                                                  triangleData,
+                                                  sceneVertices,
+                                                  meshIndices,
+                                                  instanceUserIds,
+                                                  spheres,
+                                                  rectangles,
+                                                  nodes,
+                                                  primitiveIndices,
+                                                  stats,
+                                                  currentRay,
+                                                  currentMin,
+                                                  currentHardwareMin,
+                                                  currentTMax,
+                                                  /*anyHitOnly=*/false,
+                                                  currentExcludeMesh,
+                                                  currentExcludePrim,
+                                                  /*shadowAudit=*/nullptr,
+                                                  rec,
+                                                  holeExcludeMesh,
+                                                  holeExcludePrim);
         if (kSourceFeatures) rec.sourceShadowTransmission = opacityTransmission;
         if (sourceVisibility) {
             const float endT = occluded ? rec.t : currentTMax;
@@ -547,7 +747,6 @@ inline bool trace_scene_hardware_alpha_aware_shadow(
             sourceRgb *= source_thin_forward(materials[rec.materialIndex],thinNormal,-currentRay.direction);
             rec.sourceShadowRgb = sourceRgb;
             if (++sourceShadowBounce >= uniforms.maxDepth || !any(sourceRgb > float3(0.0f))) return true;
-            maxAlphaShadowSkips = 64u;
         }
         if (materials && rec.materialIndex < uniforms.materialCount &&
             allowSourceOpacity && source_has_opacity(materials[rec.materialIndex])) {
@@ -558,10 +757,10 @@ inline bool trace_scene_hardware_alpha_aware_shadow(
             opacityTransmission *= 1.0f-source_opacity(uniforms,materials[rec.materialIndex],rec,
                 materialTextures,materialSamplers,materialTextureInfos,meshInfos,sceneVertices,meshIndices);
             rec.sourceShadowTransmission = opacityTransmission;
-            maxAlphaShadowSkips = 64u;
             if (opacityTransmission <= 0.0f) return true;
         }
         if (!sourceThin && !shadow_hit_alpha_cutout_discarded<allowSourceOpacity>(uniforms,
+                                               frameIndex,
                                                rec,
                                                materials,
                                                materialTextures,
@@ -573,44 +772,53 @@ inline bool trace_scene_hardware_alpha_aware_shadow(
                                                referencePunctualShadow)) {
             return true;
         }
-        if (materials && rec.materialIndex < uniforms.materialCount &&
-            (materials[rec.materialIndex].materialFlags &
-             (kMaterialFlagAlphaCutoutContinuation | kMaterialFlagSingleScatterSpecular)) != 0u) {
-            maxAlphaShadowSkips = 64u;
-        }
         if (allowSourceOpacity && (sourceVisibility || (materials && rec.materialIndex < uniforms.materialCount && source_has_opacity(materials[rec.materialIndex])))) {
             if (sourceVisibility) {
                 uint mediumDepth = any(sigma > float3(0.0f)) ? 1u : 0u;
                 interface_select_medium(materials[rec.materialIndex],rec,currentRay.direction,sigma,mediumDepth);
             }
-            currentMin = source_forward_min_t(currentRay,rec.t,source_ray_epsilon(uniforms));
+            // Resume past the later of the pass and this trace's start, so that a pass reported again at or before
+            // the start cannot hold the loop in place until its skips run out (O92). Every trace reports a t at or
+            // past its start, so the max() changes no result.
+            currentMin = source_forward_min_t(currentRay,max(rec.t,currentMin),source_ray_epsilon(uniforms));
+            currentHardwareMin = currentMin;
             if (currentMin >= currentTMax) return false;
             continue;
         }
-        float3 dir = currentRay.direction;
-        float dirLenSq = dot(dir, dir);
-        if (!all(isfinite(dir)) || dirLenSq <= 1.0e-12f) {
+        // An alpha hole: resume one float past it on the same ray (rule P1). The ray keeps its origin and far end,
+        // so no geometry just past the hole is skipped. The hole's triangle is excluded: a planar triangle meets the
+        // ray once, so this exclusion cannot hide a blocker. The shaded surface's triangle stays excluded too (O58):
+        // with the legacy offset spawn the ray can cross its own triangle past tMin, and dropping its exclusion here,
+        // as the old re-spawn did, let the ray hit its origin after a hole.
+        // The hardware triangle query alone starts at the hole's hardware distance (trace_scene_hardware_from). That
+        // distance can lie past t (by up to 2.6e-2 on emerald_square_day), and a query from one float past t then
+        // reports the hole's triangle again. It can also lie before the next trace's tMin (by up to 5.0e-2 on
+        // emerald_square_day in the O52H gate), and a query from that tMin then skips a triangle whose hardware
+        // distance lies between the two, also when that triangle's t lies past the hole's, where software tracing
+        // counts it as a blocker (O52). The query that reported the hole found no closer triangle, so this start skips
+        // none past the hole's distance; a hit it reports at or before tMin in both distances is rejected there, as
+        // software tracing skips it (P1). On the machine measured (Apple M5 Max, macOS 27.2.1) the hardware's minimum
+        // distance is exclusive: a query from the hole's hardware distance never reported the hole again in the
+        // shadow-gap probe. That is a measurement, not a documented Metal rule (O54). There this start reports every
+        // triangle past that distance, which is rule P1 on the hardware's distances: a triangle at exactly that
+        // distance is skipped, as P1 skips one at exactly t, though software tracing reports it when its t lies past
+        // the hole's. Where the minimum is inclusive, the query reports the hole again, and trace_scene_hardware_from
+        // rejects it as the excluded triangle and resumes one float past its hardware distance, so the start still
+        // lies at the hole's distance and not at tMin. The sphere and rectangle tests start at tMin.
+        // A hole kept from the band (its hardware distance at or before tMin, its t past it) leaves tMin as it
+        // is for the next trace, so that a triangle reported later in the hardware's order with its t between tMin
+        // and the hole's is kept, as software tracing reports it first (hardware_resume_min_past_hole).
+        currentMin = hardware_resume_min_past_hole(rec, currentMin, currentHardwareMin);
+        currentHardwareMin = currentMin;
+        holeExcludeMesh = kInvalidIndex;
+        holeExcludePrim = kInvalidIndex;
+        if (rec.primitiveType == kPrimitiveTypeTriangle) {
+            currentHardwareMin = rec.hardwareT > 0.0f ? rec.hardwareT : currentMin;
+            holeExcludeMesh = rec.meshIndex;
+            holeExcludePrim = rec.primitiveIndex;
+        }
+        if (currentMin >= currentTMax) {
             return false;
-        }
-        dir *= rsqrt(dirLenSq);
-
-        float hitDistance = ray_segment_world_length(currentRay, rec.t);
-        if (!isfinite(hitDistance) || hitDistance < 0.0f) {
-            hitDistance = 0.0f;
-        }
-        float3 nextOrigin = rec.point;
-        if (!all(isfinite(nextOrigin))) {
-            nextOrigin = ray_at(currentRay, rec.t);
-        }
-        currentRay.origin = nextOrigin + dir * kHardwareOcclusionEpsilon;
-        currentExcludeMesh = kInvalidIndex;
-        currentExcludePrim = kInvalidIndex;
-        if (isfinite(currentTMax)) {
-            currentTMax = max(currentTMax - hitDistance - kHardwareOcclusionEpsilon,
-                              0.0f);
-            if (currentTMax <= kHardwareOcclusionEpsilon) {
-                return false;
-            }
         }
     }
 
@@ -620,6 +828,7 @@ inline bool trace_scene_hardware_alpha_aware_shadow(
 #endif
 
 inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
+                                  const uint sampleFrameIndex,
                                   device const SphereData* spheres,
                                   device const RectData* rectangles,
                                   device const TriangleData* triangleData,
@@ -682,10 +891,6 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
     bool lastDeltaUnpaired = false;
     bool previousMeshNeeEligible = false;
     float3 previousMeshNeeOrigin = float3(0.0f);
-    // Where the last real scatter left from, kept across alpha holes (MIS null events): the rect-light pdf of the next
-    // emitter hit is measured from there, as that vertex's NEE was.
-    float3 holeMisOrigin = float3(0.0f);
-    bool holeMisOriginValid = false;
     bool isFirstHit = true;
     bool isGuidePending = true;
     bool pavilionGuideAverage = false;
@@ -719,25 +924,46 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
     }
     float interfaceMinT = kEpsilon;
     float mediumSegmentOffset = 0.0f;
+    // After an alpha hole the next trace runs on the same ray (rule P1), so its hit's t counts from the last real
+    // vertex. The medium absorbs only past the hole: the next segment starts at the hole's t.
+    float holeResumeT = 0.0f;
     uint mediumDepth = 0u;
     uint volumeScatteringDepth = 0u;
-    SpectralPathState spectralState = spectral_make_path_state(uniforms, state, stats);
+    SpectralPathState spectralState = spectral_make_path_state(uniforms, sampleFrameIndex, state, stats);
     if (spectralState.enabled) {
         // Channel j of the throughput carries wavelength j; inactive channels start at zero.
         throughput = spectral_channel_mask(spectralState);
     }
 
-    uint foliageAlphaVisibilitySkips = 0u;
+    // Path-ray alpha holes passed since the last vertex that used a depth (see the hole below). The same limit holds
+    // on the wavefront (its intersect loop) and on Embree: 64 holes per trace.
+    uint alphaHoleTraceSkips = 0u;
     uint depthAdvance = 1u;
+    // Set at an alpha hole: the next trace resumes on the same ray (rule P1), and the last real vertex's triangle
+    // (vertexExclude*) stays excluded besides the hole's (O58).
+    bool resumesPastHole = false;
+    uint vertexExcludeMesh = kInvalidIndex;
+    uint vertexExcludePrimitive = kInvalidIndex;
     for (uint depth = 0; depth < uniforms.maxDepth; depth += depthAdvance) {
+        if (depthAdvance != 0u) {
+            alphaHoleTraceSkips = 0u;
+        }
         depthAdvance = 1u;
         HitRecord rec;
+        // The ray's origin triangle (the last real vertex), and after an alpha hole the hole's triangle (O58).
         uint excludeMeshIndex = kInvalidIndex;
         uint excludePrimitiveIndex = kInvalidIndex;
-        if (prevValid) {
+        uint holeExcludeMesh = kInvalidIndex;
+        uint holeExcludePrimitive = kInvalidIndex;
+        if (resumesPastHole) {
+            excludeMeshIndex = vertexExcludeMesh;
+            excludePrimitiveIndex = vertexExcludePrimitive;
+            compute_exclusion_indices(prevRec, holeExcludeMesh, holeExcludePrimitive);
+        } else if (prevValid) {
             compute_exclusion_indices(prevRec, excludeMeshIndex, excludePrimitiveIndex);
         }
-        if (!trace_scene_software_with_exclusion(uniforms,
+        resumesPastHole = false;
+        bool pathHit = trace_scene_software_with_exclusion(uniforms,
                           spheres,
                           rectangles,
                           triangleData,
@@ -754,7 +980,55 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                           kInfinity,
                           excludeMeshIndex,
                           excludePrimitiveIndex,
-                          rec)) {
+                          rec,
+                          holeExcludeMesh,
+                          holeExcludePrimitive);
+        // In a medium an alpha hole must not end the medium segment: the volume block below would attenuate (or
+        // scatter) the ray up to the hole even when it then escapes, and escaped rays take no medium. Trace on from
+        // the same origin past each hole (alpha_hole_in_medium_trace: every hole of the alpha block below, O67), as
+        // the wavefront intersect kernels and Embree do, so t is the full segment to the next real hit and an escape
+        // stays an escape. Each trace resumes one float past the hole (rule P1) with the hole's triangle excluded
+        // besides the ray's origin triangle (O58), as the wavefront software intersect kernel does.
+        // Each hole passed here counts toward the trace's kPathAlphaHoleTraceLimit (alphaHoleTraceSkips), as on the
+        // wavefront and Embree; the hole past the limit goes to the bounce loop's hole below, which uses a depth for
+        // it and counts it. A counted hole keeps the MIS bookkeeping of the alpha block below: at depth 0 it marks
+        // the path's last scatter as an unpaired delta. A BLEND texel that keeps the surface sets blendDecided, so
+        // the alpha block keeps it without a second draw.
+        bool blendDecided = false;
+        if (pathHit && volume_transport_enabled(uniforms)) {
+            float holeMinT = interfaceMinT;
+            bool continuationHole = false;
+            while (pathHit && alphaHoleTraceSkips < kPathAlphaHoleTraceLimit &&
+                   alpha_hole_in_medium_trace(uniforms, rec, materials, materialTextures, materialSamplers,
+                                              materialTextureInfos, meshInfos, sceneVertices, meshIndices, state,
+                                              continuationHole, blendDecided)) {
+                alphaHoleTraceSkips += 1u;
+                if (!continuationHole) {
+                    if (depth == 0u) {
+                        lastScatterWasDelta = true;
+                        lastDeltaUnpaired = true;
+                    }
+                    specularDepth += 1u;
+                }
+                const float nextMinT = nextafter(max(rec.t, holeMinT), INFINITY);
+                if (!isfinite(nextMinT)) {
+                    pathHit = false;
+                    break;
+                }
+                holeMinT = nextMinT;
+                // alpha_hole_in_medium_trace is true only for a triangle.
+                const uint holeMesh = rec.meshIndex;
+                const uint holePrimitive = rec.primitiveIndex;
+                rec = make_empty_hit_record();
+                pathHit = trace_scene_software_with_exclusion(uniforms, spheres, rectangles, triangleData,
+                                                              tlasNodes, tlasPrimIndices, instanceInfos,
+                                                              blasNodes, blasPrimIndices, nodes, primitiveIndices,
+                                                              stats, ray, holeMinT, kInfinity,
+                                                              excludeMeshIndex, excludePrimitiveIndex, rec,
+                                                              holeMesh, holePrimitive);
+            }
+        }
+        if (!pathHit) {
             if (PT_DEFAULT_OFF(uniforms.debugViewMode) != kDebugViewNone) {
                 return float3(0.0f);
             }
@@ -848,10 +1122,12 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
         }
         const float segmentOffset = mediumSegmentOffset;
         mediumSegmentOffset = 0.0f;
+        const float segmentStartT = holeResumeT;
+        holeResumeT = 0.0f;
         interfaceMinT = kEpsilon;
         if (volume_transport_enabled(uniforms)) {
             MediumDescriptor medium = volume_make_global_medium(uniforms);
-            const float segment = max(rec.t, 0.0f);
+            const float segment = max(rec.t - segmentStartT, 0.0f);
             const float3 segmentEmission = volume_emission_integral(medium, segment);
             const float3 segmentTransmittance = volume_transmittance(medium, segment, stats);
             if (PT_DEFAULT_OFF(uniforms.volumeDebug) != 0u && outFirstHitMaterial) {
@@ -876,7 +1152,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                 freeFlightWeight = flight.weight;
                 sampledVolumeEvent = flight.scattered;
                 if (sampledVolumeEvent) {
-                    const float3 scatterPoint = ray.origin + ray.direction * sampledDistance;
+                    const float3 scatterPoint = ray.origin + ray.direction * (segmentStartT + sampledDistance);
                     const float3 transmittance = volume_transmittance(medium, sampledDistance, stats);
                     if (PT_DEFAULT_OFF(uniforms.volumeDebug) != 0u && outFirstHitMaterial) {
                         *outFirstHitMaterial =
@@ -911,10 +1187,10 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                 const float shadowMax = max(lightSample.distance - kEpsilon, kEpsilon);
                                 // Alpha-tested cutouts are skipped, as this megakernel's surface NEE skips them.
                                 bool occluded = trace_scene_software_alpha_aware_shadow<false>(
-                                    uniforms, spheres, rectangles, triangleData,
+                                    uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                                     tlasNodes, tlasPrimIndices, instanceInfos,
                                     blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                                    stats, shadowRay, kEpsilon, shadowMax, materials,
+                                    stats, shadowRay, kEpsilon, shadowMax, kInvalidIndex, kInvalidIndex, materials,
                                     materialTextures, materialSamplers, materialTextureInfos,
                                     meshInfos, sceneVertices, meshIndices, shadowRec);
                                 if (!occluded && lightSample.pdf > 0.0f) {
@@ -949,7 +1225,6 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                     lastScatterWasVolume = true;
                     lastVolumeRectNee = rectLightCount > 0u && medium.metadata.z != 0u;
                     ray.origin = scatterPoint + phaseDir * kRayOriginEpsilon;
-                    holeMisOriginValid = false;
                     ray.direction = phaseDir;
                     prevValid = false;
                     primaryVisibilityRay = false;
@@ -964,7 +1239,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
         if (mediumDepth > 0u) {
             float3 sigma = mediumSigmaStack[mediumDepth - 1u];
             if (any(sigma > float3(0.0f))) {
-                float segment = max(rec.t + segmentOffset, 0.0f);
+                float segment = max(rec.t - segmentStartT + segmentOffset, 0.0f);
                 float3 attenuation = exp(-sigma * segment);
                 throughput *= attenuation;
             }
@@ -978,7 +1253,6 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
         float3 incidentDir = normalize(ray.direction);
         float3 wo = -incidentDir;
         float hitDistanceWorld = ray_segment_world_length(ray, rec.t);
-        bool surfaceIsDelta = material_closure_is_delta(material);
         bool explicitRestirDiLightingStage =
             uniforms.explicitRestirDiLightingStage != 0u &&
             (uniforms.directLightMode == kDirectLightModeRestirDi ||
@@ -1307,19 +1581,29 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                                                                            dUVdy1,
                                                                                            uvPerWorld1);
             float3 baseFactor = material.baseColorRoughness.xyz;
+            // PBR base colour is filtered only where ray differentials exist and read at mip 0 elsewhere. They exist at
+            // the primary hit, and after it on the Pavilion's planar glass prefix (SingleScatterSpecular materials
+            // while the camera differential stays smooth); Embree has them at the primary hit only. The ray-cone LOD
+            // after a bounce mixes in texels that the hit cannot see (the RGB of cutout holes, texels outside the
+            // mesh's UV islands): san_miguel_2_0 was 7.5% darker than with mip 0 everywhere, 84% of it after the
+            // primary hit.
+            // A MASK or BLEND material reads its colour at mip 0 at every hit, the primary hit too: its coverage test reads
+            // the hit point's alpha at mip 0 (path_cutout_alpha), and a filtered colour mixes in the RGB of the texels that
+            // test rejects. MASK foliage at a distance was the other 16% of san_miguel_2_0's change.
+            const bool baseColorCoverageAtMip0 = material.pbrExtras.w > 0.5f;
+            const bool baseColorFiltered = baseColorCtx.hasIgehyGradients && !baseColorCoverageAtMip0;
             float baseColorLod =
-                material_texture_lod_with_fallback(materialTextures,
-                                                   materialTextureInfos,
-                                                   uniforms,
-                                                   material.textureIndices0.x,
-                                                   baseColorCtx.hasIgehyGradients,
-                                                   baseColorCtx.dUVdx,
-                                                   baseColorCtx.dUVdy,
-                                                   baseColorCtx.uvPerWorld,
-                                                   surfaceFootprintWorld);
-            if ((material.materialFlags & kMaterialFlagForceBaseColorMip0) != 0u) {
-                baseColorLod = 0.0f;
-            }
+                (baseColorFiltered && (material.materialFlags & kMaterialFlagForceBaseColorMip0) == 0u)
+                ? material_texture_lod_with_fallback(materialTextures,
+                                                     materialTextureInfos,
+                                                     uniforms,
+                                                     material.textureIndices0.x,
+                                                     baseColorCtx.hasIgehyGradients,
+                                                     baseColorCtx.dUVdx,
+                                                     baseColorCtx.dUVdy,
+                                                     baseColorCtx.uvPerWorld,
+                                                     surfaceFootprintWorld)
+                : 0.0f;
             float4 baseColorSample =
                 sample_material_texture_filtered(materialTextures,
                                                 materialSamplers,
@@ -1329,7 +1613,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                                 baseColorCtx.uv,
                                                 float4(1.0f),
                                                 baseColorLod,
-                                                baseColorCtx.hasIgehyGradients,
+                                                baseColorFiltered,
                                                 baseColorCtx.dUVdx,
                                                 baseColorCtx.dUVdy);
             if ((material.materialFlags & kMaterialFlagBlackKeyAlphaFromRgb) != 0u) {
@@ -1345,6 +1629,27 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
             float3 baseColor = baseFactor * baseColorSampleRgb;
             debugBaseColorUv = baseColorCtx.uv;
             debugBaseColorLod = baseColorLod;
+            // Under kMaterialFlagForceBaseColorMip0 baseColorLod is 0, but
+            // sample_material_texture_filtered still takes the gradient2d sample
+            // before level(clampedLod) when baseColorFiltered is true and
+            // gradients are valid. Report an isotropic estimate of the level the
+            // anisotropic sample reads (host-side audit capture clamps this to 0
+            // when the sampler has no mip filtering).
+            if (debugContext &&
+                PT_DEFAULT_OFF(uniforms.debugDirectLightAudit) != 0u &&
+                baseColorFiltered &&
+                (material.materialFlags & kMaterialFlagForceBaseColorMip0) != 0u) {
+                float gradientLod = 0.0f;
+                if (material_texture_lod_from_gradients(materialTextures,
+                                                        materialTextureInfos,
+                                                        uniforms,
+                                                        material.textureIndices0.x,
+                                                        baseColorCtx.dUVdx,
+                                                        baseColorCtx.dUVdy,
+                                                        gradientLod)) {
+                    debugBaseColorLod = gradientLod;
+                }
+            }
 
             float metallic = clamp(material.pbrParams.x, 0.0f, 1.0f);
             // Preserve scene multipliers above one through source-G multiplication.
@@ -1451,30 +1756,37 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                 bool discard = false;
                 if (alphaMode < 1.5f) {
                     discard = alpha < alphaCutoff;
-                } else {
+                } else if (!blendDecided) {
+                    // A BLEND texel that the trace in a medium kept (blendDecided) is kept without a second draw.
                     discard = rand_uniform(state) > alpha;
                 }
                 if (discard) {
+                    // A hole is not a scattering event, so it uses no depth: the path keeps all its bounces, and the
+                    // hit behind a hole at the camera stays at depth 0. One limit on every backend: 64 holes per
+                    // trace (between two vertices that use a depth), as the wavefront's intersect loop. The 65th hole
+                    // uses a depth, is counted in alphaHoleLimitCount, and starts the count again, so the loop stays
+                    // bounded. A path that reaches the limit loses that bounce and can end at the depth limit with no
+                    // light: a bias, reported by the count.
+                    const bool holeWithinLimit = alphaHoleTraceSkips < kPathAlphaHoleTraceLimit;
                     const bool nonCountingPavilionAlphaSkip =
                         (material.materialFlags & kMaterialFlagSingleScatterSpecular) != 0u &&
-                        alphaMode < 1.5f && foliageAlphaVisibilitySkips < 64u;
+                        alphaMode < 1.5f && holeWithinLimit;
                     const bool nonCountingFoliageAlphaSkip =
                         (material.materialFlags & kMaterialFlagAlphaCutoutContinuation) != 0u &&
-                        foliageAlphaVisibilitySkips < 64u;
-                    if (!holeMisOriginValid) {
-                        holeMisOrigin = ray.origin;
-                        holeMisOriginValid = true;
-                    }
-                    if (nonCountingPavilionAlphaSkip || nonCountingFoliageAlphaSkip) {
-                        advance_pavilion_alpha_visibility_ray(ray, primaryRayDiff, rayCone, rec);
-                    } else {
-                        ray.origin = offset_ray_origin(rec, ray.direction);
-                    }
+                        holeWithinLimit;
+                    // A hole is visibility, not a vertex (rule P1, as the shadow rays): the path resumes one float
+                    // past it on the same ray. The ray keeps its origin, cone and differential, so the next hit's t
+                    // and texture footprint count from the last real vertex, and nothing just past the hole is skipped.
+                    interfaceMinT = nextafter(rec.t, INFINITY);
+                    holeResumeT = rec.t;
+                    // The next trace keeps this ray's origin triangle excluded besides the hole's (O58).
+                    resumesPastHole = true;
+                    vertexExcludeMesh = excludeMeshIndex;
+                    vertexExcludePrimitive = excludePrimitiveIndex;
                     prevRec = rec;
                     prevValid = true;
                     if (nonCountingPavilionAlphaSkip || nonCountingFoliageAlphaSkip) {
-                        foliageAlphaVisibilitySkips += 1u;
-                        depthAdvance = 0u;
+                        // A continuation hole is not a null event for MIS (the last vertex's state stays as it is).
                     } else {
                         // A counted MASK hole or BLEND pass is a null event for MIS: the last real vertex's BSDF pdf,
                         // delta flags and origin stay, so the next emitter hit or miss takes the BSDF side of the
@@ -1486,6 +1798,12 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                             lastDeltaUnpaired = true;
                         }
                         specularDepth += 1u;
+                    }
+                    if (holeWithinLimit) {
+                        alphaHoleTraceSkips += 1u;
+                        depthAdvance = 0u;
+                    } else if (stats) {
+                        atomic_fetch_add_explicit(&stats->alphaHoleLimitCount, 1u, memory_order_relaxed);
                     }
                     continue;
                 }
@@ -1849,10 +2167,12 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
             spectralState.enabled ? material_closure_aov_features(material) : float4(0.0f);
         spectral_apply_material(material, uniforms, spectralState, stats);
         spectral_collapse_at_dispersive_vertex(spectralState, material, uniforms, throughput, stats);
-        if ((material.materialFlags & kMaterialFlagSingleScatterSpecular) != 0u) {
-            surfaceIsDelta = material_closure_is_delta(material);
-        }
         primaryClosure = material_primary_closure_metadata(material);
+        // Decide delta on the shaded material, as the wavefront does. The normal-variance roughness can lift a PBR
+        // material that is delta before textures above the delta threshold. The light sampling at this vertex and
+        // the MIS weight of its BSDF sample must see the same material. Declared here, so no code above can read a
+        // class decided on the scene material.
+        bool surfaceIsDelta = material_closure_has_flag(primaryClosure, kMaterialClosureFlagDelta);
         closureType = primaryClosure.type;
         debugBaseColor = material_base_color(material);
 
@@ -2034,7 +2354,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                                             materials,
                                                             rectLightCount,
                                                             rec,
-                                                            holeMisOriginValid ? holeMisOrigin : ray.origin);
+                                                            ray.origin);
                     float denom = lastBsdfPdf + lightPdf;
                     if (denom > 0.0f) {
                         misWeight = clamp(lastBsdfPdf / denom,
@@ -2189,10 +2509,11 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                 shadowMax = max(visibilityDistance - kEpsilon, kEpsilon);
                             }
                             bool occluded = trace_scene_software_alpha_aware_shadow<false>(
-                                uniforms, spheres, rectangles, triangleData,
+                                uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                                 tlasNodes, tlasPrimIndices, instanceInfos,
                                 blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                                stats, shadowRay, spawn_ray_min(material, kEpsilon), shadowMax, materials,
+                                stats, shadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
+                                shadow_origin_mesh(rec), shadow_origin_primitive(rec), materials,
                                 materialTextures, materialSamplers, materialTextureInfos,
                                 meshInfos, sceneVertices, meshIndices, shadowRec,
                                 pavilion_punctual_shadow_enabled(material, lightSampleDirectional), depth);
@@ -2258,7 +2579,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                 uint risTargetM = max(uniforms.risCandidateCount, 1u);
                 if ((uniforms.directLightMode == kDirectLightModeRisRegirCache ||
                      uniforms.directLightMode == kDirectLightModeRestirDiRegirHybrid) &&
-                    uniforms.frameIndex > 0u) {
+                    sampleFrameIndex > 0u) {
                     risTargetM *= 2u;
                 }
                 risAuditRngBefore = state;
@@ -2522,12 +2843,12 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                     temporalReuseAttempted = true;
                     if (reservoir.valid &&
                         rec.t > 0.0f &&
-                        uniforms.frameIndex > 0u) {
+                        sampleFrameIndex > 0u) {
                         temporalPreviousAvailable = true;
                         uint temporalState = pcg_hash(uniforms.fixedRngSeed ^
                                                       (uint(pixelCoord.x) * 1664525u) ^
                                                       (uint(pixelCoord.y) * 1013904223u) ^
-                                                      ((uniforms.frameIndex - 1u) * 9781u) ^
+                                                      ((sampleFrameIndex - 1u) * 9781u) ^
                                                       0x9E3779B9u);
                         risAuditTemporalRngBefore = temporalState;
                         Reservoir previousReservoir = make_empty_reservoir();
@@ -2799,18 +3120,18 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                 if ((uniforms.directLightMode == kDirectLightModeRisRegirCache ||
                      uniforms.directLightMode == kDirectLightModeRestirDiRegirHybrid) &&
                     (depth == 0u && !subsurfaceExitVertex) &&
-                    uniforms.frameIndex > 0u) {
+                    sampleFrameIndex > 0u) {
                     cacheReuseAttempted = true;
                     cacheFallbackUsed = true;
                     cacheCell = world_reuse_cell(rec.point, uniforms.worldReuseCellSize);
                     cacheCellHash = world_reuse_cell_hash(cacheCell);
-                    if (uniforms.frameIndex > 1u) {
-                        cacheSourceFrameIndex = uniforms.frameIndex - 2u;
-                    } else if (uniforms.frameIndex > 0u) {
-                        cacheSourceFrameIndex = uniforms.frameIndex - 1u;
+                    if (sampleFrameIndex > 1u) {
+                        cacheSourceFrameIndex = sampleFrameIndex - 2u;
+                    } else if (sampleFrameIndex > 0u) {
+                        cacheSourceFrameIndex = sampleFrameIndex - 1u;
                     }
                     if (rec.t > 0.0f &&
-                        uniforms.frameIndex > 0u) {
+                        sampleFrameIndex > 0u) {
                         cacheStateAvailable = true;
                         cacheFallbackUsed = false;
                         cacheCandidatesConsidered = 0u;
@@ -2962,10 +3283,11 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                         // The same alpha-aware shadow test as plain NEE and the hardware megakernel's reservoir
                         // shading: cutouts let light through their holes, and Pavilion punctual shadows apply.
                         bool occluded = trace_scene_software_alpha_aware_shadow<false>(
-                            uniforms, spheres, rectangles, triangleData,
+                            uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                             tlasNodes, tlasPrimIndices, instanceInfos,
                             blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                            stats, shadowRay, spawn_ray_min(material, kEpsilon), shadowMax, materials,
+                            stats, shadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
+                            shadow_origin_mesh(rec), shadow_origin_primitive(rec), materials,
                             materialTextures, materialSamplers, materialTextureInfos,
                             meshInfos, sceneVertices, meshIndices, shadowRec,
                             pavilion_punctual_shadow_enabled(material, winnerDirectional), depth);
@@ -3070,18 +3392,20 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                         bool occluded;
                         if (pavilion_punctual_shadow_enabled(material, lightSample.isReferencePoint)) {
                             occluded = trace_scene_software_alpha_aware_shadow<false>(
-                                uniforms, spheres, rectangles, triangleData,
+                                uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                                 tlasNodes, tlasPrimIndices, instanceInfos,
                                 blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                                stats, shadowRay, spawn_ray_min(material, kEpsilon), shadowMax, materials,
+                                stats, shadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
+                                shadow_origin_mesh(rec), shadow_origin_primitive(rec), materials,
                                 materialTextures, materialSamplers, materialTextureInfos,
                                 meshInfos, sceneVertices, meshIndices, shadowRec, true, depth);
                         } else {
                             occluded = trace_scene_software_alpha_aware_shadow<false>(
-                                uniforms, spheres, rectangles, triangleData,
+                                uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                                 tlasNodes, tlasPrimIndices, instanceInfos,
                                 blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                                stats, shadowRay, spawn_ray_min(material, kEpsilon), shadowMax, materials,
+                                stats, shadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
+                                shadow_origin_mesh(rec), shadow_origin_primitive(rec), materials,
                                 materialTextures, materialSamplers, materialTextureInfos,
                                 meshInfos, sceneVertices, meshIndices, shadowRec, false, depth);
                         }
@@ -3263,7 +3587,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                       auditBaseColorUv.x,
                                       auditBaseColorUv.y,
                                       auditBaseColorLod),
-                               float3(float(material.textureIndices0.x), 0.0f, 0.0f));
+                               float3(float(material.textureIndices0.x), 1.0f, 0.0f));
             record_debug_event(*debugContext,
                                kDebugEventDirectLightAuditMaterialExt,
                                depth,
@@ -3590,10 +3914,11 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                     {
                         HitRecord alphaShadowRec = make_empty_hit_record();
                         occluded = trace_scene_software_alpha_aware_shadow<false>(
-                            uniforms, spheres, rectangles, triangleData,
+                            uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                             tlasNodes, tlasPrimIndices, instanceInfos,
                             blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                            /*stats=*/nullptr, auditShadowRay, spawn_ray_min(material, kEpsilon), shadowMax, materials,
+                            /*stats=*/nullptr, auditShadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
+                            shadow_origin_mesh(rec), shadow_origin_primitive(rec), materials,
                             materialTextures, materialSamplers, materialTextureInfos,
                             meshInfos, sceneVertices, meshIndices, alphaShadowRec, pavilion_punctual_shadow_enabled(material, auditLight.isReferencePoint));
                     }
@@ -3716,10 +4041,11 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                     {
                         HitRecord alphaShadowRec = make_empty_hit_record();
                         occluded = trace_scene_software_alpha_aware_shadow<false>(
-                            uniforms, spheres, rectangles, triangleData,
+                            uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                             tlasNodes, tlasPrimIndices, instanceInfos,
                             blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                            /*stats=*/nullptr, auditShadowRay, spawn_ray_min(material, kEpsilon), shadowMax, materials,
+                            /*stats=*/nullptr, auditShadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
+                            shadow_origin_mesh(rec), shadow_origin_primitive(rec), materials,
                             materialTextures, materialSamplers, materialTextureInfos,
                             meshInfos, sceneVertices, meshIndices, alphaShadowRec, false);
                         if (occluded && alphaShadowRec.primitiveType == kPrimitiveTypeTriangle &&
@@ -3845,60 +4171,18 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                         // Alpha-aware, as the hardware megakernel's, the wavefront's and Embree's environment NEE: a
                         // path ray passes MASK holes as MIS null events, so this vertex's NEE must see through them.
                         bool occluded = trace_scene_software_alpha_aware_shadow<false>(
-                            uniforms, spheres, rectangles, triangleData,
+                            uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                             tlasNodes, tlasPrimIndices, instanceInfos,
                             blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                            stats, shadowRay, spawn_ray_min(material, kEpsilon), kInfinity, materials,
+                            stats, shadowRay, spawn_ray_min(material, kEpsilon), kInfinity,
+                            shadow_origin_mesh(rec), shadow_origin_primitive(rec), materials,
                             materialTextures, materialSamplers, materialTextureInfos,
                             meshInfos, sceneVertices, meshIndices, shadowRec, false, depth);
-                        float3 envDirection = envSample.direction;
-                        float3 chainWeight = float3(1.0f);
-                        bool usedDeltaChain = false;
-                        bool connected = !occluded;
-
-#if ENABLE_MNEE_CAUSTICS
-                        bool useMneeEnvChain = (PT_DEFAULT_OFF(uniforms.enableMnee) != 0u) &&
-                                               (uniforms.enableMneeSecondary != 0u);
-                        if (!connected && useMneeEnvChain) {
-                            if (stats) {
-                                atomic_fetch_add_explicit(&stats->mneeEnvAttemptCount, 1u, memory_order_relaxed);
-                            }
-                            connected = trace_environment_delta_chain_software(uniforms,
-                                                                               spheres,
-                                                                               rectangles,
-                                                                               triangleData,
-                                                                               tlasNodes,
-                                                                               tlasPrimIndices,
-                                                                               instanceInfos,
-                                                                               blasNodes,
-                                                                               blasPrimIndices,
-                                                                               nodes,
-                                                                               primitiveIndices,
-                                                                               materials,
-                                                                               stats,
-                                                                               state,
-                                                                               clampParams,
-                                                                               specularOnly,
-                                                                               shadowRay,
-                                                                               envDirection,
-                                                                               chainWeight,
-                                                                               usedDeltaChain);
-                        }
-#endif
-                        if (connected) {
-                            float3 envRadiance = envSample.radiance;
-                            if (usedDeltaChain) {
-                                envRadiance = environment_color(environmentTexture,
-                                                                envDirection,
-                                                                uniforms.environmentRotation,
-                                                                uniforms.environmentIntensity,
-                                                                uniforms);
-                            }
-                            envRadiance = spectral_radiance_to_channels(envRadiance, spectralState);
+                        if (!occluded) {
+                            float3 envRadiance = spectral_radiance_to_channels(envSample.radiance, spectralState);
                             float3 contribution = float3(0.0f);
                             float causticMisWeight = weight;
                             const bool causticConnected =
-                                !usedDeltaChain &&
                                 caustic_transport_connect_light_sample(uniforms,
                                                                        material,
                                                                        rec.point,
@@ -3929,7 +4213,6 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                             } else {
                                 weight = causticMisWeight;
                             }
-                            contribution *= chainWeight;
                             if (all(isfinite(contribution))) {
                                 radiance += clamp_firefly_contribution(throughput, contribution, clampParams);
                                 if (debugContext) {
@@ -3948,10 +4231,6 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                                               weight,
                                                               nDotL),
                                                        contribution);
-                                }
-                                if (usedDeltaChain && stats) {
-                                    atomic_fetch_add_explicit(&stats->mneeEnvAddedCount, 1u, memory_order_relaxed);
-                                    stats_add_mnee_luma(stats, contribution);
                                 }
                             }
                         }
@@ -4339,6 +4618,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
             neeRay.direction = normalize(bsdfSample.direction);
             HitRecord shadowRec = make_empty_hit_record();
             bool occluded = trace_scene_software_alpha_aware_shadow<false>(uniforms,
+                                                                           sampleFrameIndex,
                                                                            spheres,
                                                                            rectangles,
                                                                            triangleData,
@@ -4353,6 +4633,8 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                                                            neeRay,
                                                                            spawn_ray_min(material, kEpsilon),
                                                                            kInfinity,
+                                                                           kInvalidIndex,
+                                                                           kInvalidIndex,
                                                                            materials,
                                                                            materialTextures,
                                                                            materialSamplers,
@@ -4414,6 +4696,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
             neeRay.direction = normalize(bsdfSample.direction);
             HitRecord lightRec;
             bool hitLight = trace_scene_software_alpha_aware_shadow<false>(uniforms,
+                                                                           sampleFrameIndex,
                                                                            spheres,
                                                                            rectangles,
                                                                            triangleData,
@@ -4428,6 +4711,8 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                                                            neeRay,
                                                                            spawn_ray_min(material, kEpsilon),
                                                                            kInfinity,
+                                                                           kInvalidIndex,
+                                                                           kInvalidIndex,
                                                                            materials,
                                                                            materialTextures,
                                                                            materialSamplers,
@@ -4496,6 +4781,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
             mneeRay.direction = normalize(bsdfSample.direction);
             HitRecord shadowRec;
             bool occluded = trace_scene_software_alpha_aware_shadow<false>(uniforms,
+                                                                           sampleFrameIndex,
                                                                            spheres,
                                                                            rectangles,
                                                                            triangleData,
@@ -4510,6 +4796,8 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                                                            mneeRay,
                                                                            spawn_ray_min(material, kEpsilon),
                                                                            kInfinity,
+                                                                           kInvalidIndex,
+                                                                           kInvalidIndex,
                                                                            materials,
                                                                            materialTextures,
                                                                            materialSamplers,
@@ -4552,6 +4840,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
             mneeRay.direction = normalize(bsdfSample.direction);
             HitRecord lightRec;
             bool hitLight = trace_scene_software_alpha_aware_shadow<false>(uniforms,
+                                                                           sampleFrameIndex,
                                                                            spheres,
                                                                            rectangles,
                                                                            triangleData,
@@ -4566,6 +4855,8 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                                                                            mneeRay,
                                                                            spawn_ray_min(material, kEpsilon),
                                                                            kInfinity,
+                                                                           kInvalidIndex,
+                                                                           kInvalidIndex,
                                                                            materials,
                                                                            materialTextures,
                                                                            materialSamplers,
@@ -4680,7 +4971,6 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
                 primaryRayDiff, ray, rec, material, bsdfSample);
         }
         ray.origin = nextOrigin;
-        holeMisOriginValid = false;
         ray.direction = bsdfSample.direction;
         primaryVisibilityRay = false;
 
@@ -4711,6 +5001,7 @@ inline float3 trace_path_software(constant PathtraceUniforms& uniforms,
 
 #if __METAL_VERSION__ >= 310
 inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
+                                  const uint sampleFrameIndex,
                                   acceleration_structure<instancing> accel,
                                   device const MeshInfo* meshInfos,
                                   device const TriangleData* triangleData,
@@ -4774,10 +5065,6 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
     bool lastDeltaUnpaired = false;
     bool previousMeshNeeEligible = false;
     float3 previousMeshNeeOrigin = float3(0.0f);
-    // Where the last real scatter left from, kept across alpha holes (MIS null events): the rect-light pdf of the next
-    // emitter hit is measured from there, as that vertex's NEE was.
-    float3 holeMisOrigin = float3(0.0f);
-    bool holeMisOriginValid = false;
     bool isFirstHit = true;
     bool isGuidePending = true;
     bool pavilionGuideAverage = false;
@@ -4806,9 +5093,14 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
     }
     float interfaceMinT = kEpsilon;
     float mediumSegmentOffset = 0.0f;
+    // After an alpha hole the next trace runs on the same ray (rule P1), so its hit's t counts from the last real
+    // vertex. The medium absorbs only past the hole: the next segment starts at the hole's t.
+    float holeResumeT = 0.0f;
+    // The hardware distance of the alpha hole the path resumes past (negative: none; see the hole below).
+    float holeHardwareT = -1.0f;
     uint mediumDepth = 0u;
     uint volumeScatteringDepth = 0u;
-    SpectralPathState spectralState = spectral_make_path_state(uniforms, state, stats);
+    SpectralPathState spectralState = spectral_make_path_state(uniforms, sampleFrameIndex, state, stats);
     if (spectralState.enabled) {
         // Channel j of the throughput carries wavelength j; inactive channels start at zero.
         throughput = spectral_channel_mask(spectralState);
@@ -4831,16 +5123,36 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
         (PT_DEFAULT_OFF(uniforms.enableHardwareForceSoftware) != 0u) &&
         softwareTrianglesAvailable;
 
-    uint foliageAlphaVisibilitySkips = 0u;
+    // Path-ray alpha holes passed since the last vertex that used a depth (see the hole below). The same limit holds
+    // on the wavefront (its intersect loop) and on Embree: 64 holes per trace.
+    uint alphaHoleTraceSkips = 0u;
     uint depthAdvance = 1u;
+    // Set at an alpha hole: the next trace resumes on the same ray (rule P1), and the last real vertex's triangle
+    // (vertexExclude*) stays excluded besides the hole's (O58).
+    bool resumesPastHole = false;
+    uint vertexExcludeMesh = kInvalidIndex;
+    uint vertexExcludePrimitive = kInvalidIndex;
     for (uint depth = 0; depth < uniforms.maxDepth; depth += depthAdvance) {
+        if (depthAdvance != 0u) {
+            alphaHoleTraceSkips = 0u;
+        }
         depthAdvance = 1u;
         HitRecord rec;
+        // Whether rec came from the hardware trace, whose triangle hits carry the hardware distance (hardwareT).
+        bool hitHasHardwareT = false;
+        // The ray's origin triangle (the last real vertex), and after an alpha hole the hole's triangle (O58).
         uint excludeMeshIndex = kInvalidIndex;
         uint excludePrimitiveIndex = kInvalidIndex;
-        if (prevValid) {
+        uint holeExcludeMesh = kInvalidIndex;
+        uint holeExcludePrimitive = kInvalidIndex;
+        if (resumesPastHole) {
+            excludeMeshIndex = vertexExcludeMesh;
+            excludePrimitiveIndex = vertexExcludePrimitive;
+            compute_exclusion_indices(prevRec, holeExcludeMesh, holeExcludePrimitive);
+        } else if (prevValid) {
             compute_exclusion_indices(prevRec, excludeMeshIndex, excludePrimitiveIndex);
         }
+        resumesPastHole = false;
         // Tracing path rays inside a medium with the software BVH is a PT_DEBUG_TOOLS-only rule (the GUI build has
         // none). The default-features pipeline compiles it out, as the GUI build does: it costs that pipeline about
         // 1.1 KB of register spill, and no image was found that it changes.
@@ -4885,25 +5197,32 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                     }
                     HitRecord hwRec = make_empty_hit_record();
                     HitRecord swRec = make_empty_hit_record();
-                    bool hwHit = trace_scene_hardware(uniforms,
-                                                      accel,
-                                                      meshInfos,
-                                                      triangleData,
-                                                      sceneVertices,
-                                                      meshIndices,
-                                                      instanceUserIds,
-                                                      spheres,
-                                                      rectangles,
-                                                      nodes,
-                                                      primitiveIndices,
-                                                      /*stats=*/nullptr,
-                                                      ray,
-                                                      interfaceMinT,
-                                                      kInfinity,
-                                                      /*anyHitOnly=*/false,
-                                                      excludeMeshIndex,
-                                                      excludePrimitiveIndex,
-                                                      hwRec);
+                    // Both parity traces exclude what the path trace excludes: the origin and, past a hole, the hole.
+                    bool hwHit = trace_scene_hardware_from(uniforms,
+                                                           accel,
+                                                           meshInfos,
+                                                           triangleData,
+                                                           sceneVertices,
+                                                           meshIndices,
+                                                           instanceUserIds,
+                                                           spheres,
+                                                           rectangles,
+                                                           nodes,
+                                                           primitiveIndices,
+                                                           /*stats=*/nullptr,
+                                                           ray,
+                                                           interfaceMinT,
+                                                           // The path trace's hardware start: past a hole, the
+                                                           // hole's hardware distance (O52), not tMin.
+                                                           holeHardwareT,
+                                                           kInfinity,
+                                                           /*anyHitOnly=*/false,
+                                                           excludeMeshIndex,
+                                                           excludePrimitiveIndex,
+                                                           /*shadowAudit=*/nullptr,
+                                                           hwRec,
+                                                           holeExcludeMesh,
+                                                           holeExcludePrimitive);
                     bool swHit = trace_scene_software_with_exclusion(uniforms,
                                                                      spheres,
                                                                      rectangles,
@@ -4921,7 +5240,9 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                                                                      kInfinity,
                                                                      excludeMeshIndex,
                                                                      excludePrimitiveIndex,
-                                                                     swRec);
+                                                                     swRec,
+                                                                     holeExcludeMesh,
+                                                                     holeExcludePrimitive);
                     uint reasonMask = 0u;
                     if (hwHit != swHit) {
                         reasonMask |= kParityReasonHitMiss;
@@ -5062,8 +5383,10 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
         }
 #endif
 
+        // Every hit found before the hardware trace came from a software trace (debug-tools paths only).
+        bool hitTracedBySoftware = hit;
         if (!hit && !forceSoftware) {
-            hit = trace_scene_hardware(uniforms,
+            hit = trace_scene_hardware_from(uniforms,
                                        accel,
                                        meshInfos,
                                        triangleData,
@@ -5077,11 +5400,16 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                                        stats,
                                        ray,
                                        interfaceMinT,
+                                       holeHardwareT,
                                        kInfinity,
                                        /*anyHitOnly=*/false,
                                        excludeMeshIndex,
                                        excludePrimitiveIndex,
-                                       rec);
+                                       /*shadowAudit=*/nullptr,
+                                       rec,
+                                       holeExcludeMesh,
+                                       holeExcludePrimitive);
+            hitHasHardwareT = hit;
         }
 
         if (!hit && !forceSoftware && enableMissFallback && softwareTrianglesAvailable) {
@@ -5104,12 +5432,74 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                                        /*anyHitOnly=*/false,
                                        /*includeTriangles=*/true,
                                        rec);
+            hitTracedBySoftware = hit;
             if (hit && stats) {
                 atomic_fetch_add_explicit(&stats->hardwareFallbackHitCount,
                                           1u,
                                           memory_order_relaxed);
             }
 #endif
+        }
+
+        // In a medium, trace on past alpha holes from the same origin (see the software megakernel and
+        // alpha_hole_in_medium_trace, O67), as the wavefront hardware intersect kernel does. The trace past a hole uses
+        // the tracer that found the hole. Each trace resumes one float past the hole (rule P1) with the hole's
+        // triangle excluded besides the ray's origin triangle (O58); the hardware trace also gets the hole's hardware
+        // distance, as the path-level hole below.
+        // The tMin and the start of the hardware triangle query of the trace that returned rec (a start at or below
+        // 0: tMin; software traces too). A hole kept from the band of a hardware trace leaves tMin as it is for the
+        // next trace on the same ray (hardware_resume_min_past_hole).
+        float recTraceMinT = interfaceMinT;
+        float recTraceHardwareMinT = hitTracedBySoftware ? -1.0f : holeHardwareT;
+        // Each hole passed here counts toward the trace's kPathAlphaHoleTraceLimit, and a counted hole keeps the alpha
+        // block's MIS bookkeeping and BLEND draw, as in the software megakernel.
+        bool blendDecided = false;
+        if (hit && volume_transport_enabled(uniforms)) {
+            float holeMinT = interfaceMinT;
+            bool continuationHole = false;
+            while (hit && alphaHoleTraceSkips < kPathAlphaHoleTraceLimit &&
+                   alpha_hole_in_medium_trace(uniforms, rec, materials, materialTextures, materialSamplers,
+                                              materialTextureInfos, meshInfos, sceneVertices, meshIndices, state,
+                                              continuationHole, blendDecided)) {
+                alphaHoleTraceSkips += 1u;
+                if (!continuationHole) {
+                    if (depth == 0u) {
+                        lastScatterWasDelta = true;
+                        lastDeltaUnpaired = true;
+                    }
+                    specularDepth += 1u;
+                }
+                const float nextMinT = hitTracedBySoftware ? nextafter(max(rec.t, holeMinT), INFINITY)
+                                                           : hardware_resume_min_past_hole(rec, holeMinT,
+                                                                                           recTraceHardwareMinT);
+                if (!isfinite(nextMinT)) {
+                    hit = false;
+                    break;
+                }
+                holeMinT = nextMinT;
+                // alpha_hole_in_medium_trace is true only for a triangle.
+                const uint holeMesh = rec.meshIndex;
+                const uint holePrimitive = rec.primitiveIndex;
+                const float holeTraceHardwareT = rec.hardwareT;
+                recTraceMinT = holeMinT;
+                recTraceHardwareMinT = hitTracedBySoftware ? -1.0f : holeTraceHardwareT;
+                rec = make_empty_hit_record();
+                if (hitTracedBySoftware) {
+                    hit = trace_scene_software_with_exclusion(uniforms, spheres, rectangles, triangleData,
+                                                              tlasNodes, tlasPrimIndices, instanceInfos,
+                                                              blasNodes, blasPrimIndices, nodes, primitiveIndices,
+                                                              stats, ray, holeMinT, kInfinity,
+                                                              excludeMeshIndex, excludePrimitiveIndex, rec,
+                                                              holeMesh, holePrimitive);
+                } else {
+                    hit = trace_scene_hardware_from(uniforms, accel, meshInfos, triangleData, sceneVertices,
+                                                    meshIndices, instanceUserIds, spheres, rectangles, nodes,
+                                                    primitiveIndices, stats, ray, holeMinT, holeTraceHardwareT,
+                                                    kInfinity, /*anyHitOnly=*/false, excludeMeshIndex,
+                                                    excludePrimitiveIndex, /*shadowAudit=*/nullptr, rec, holeMesh,
+                                                    holePrimitive);
+                }
+            }
         }
 
         if (!hit) {
@@ -5205,10 +5595,13 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
         }
         const float segmentOffset = mediumSegmentOffset;
         mediumSegmentOffset = 0.0f;
+        const float segmentStartT = holeResumeT;
+        holeResumeT = 0.0f;
+        holeHardwareT = -1.0f;
         interfaceMinT = kEpsilon;
         if (volume_transport_enabled(uniforms)) {
             MediumDescriptor medium = volume_make_global_medium(uniforms);
-            const float segment = max(rec.t, 0.0f);
+            const float segment = max(rec.t - segmentStartT, 0.0f);
             const float3 segmentEmission = volume_emission_integral(medium, segment);
             const float3 segmentTransmittance = volume_transmittance(medium, segment, stats);
             if (PT_DEFAULT_OFF(uniforms.volumeDebug) != 0u && outFirstHitMaterial) {
@@ -5233,7 +5626,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                 freeFlightWeight = flight.weight;
                 sampledVolumeEvent = flight.scattered;
                 if (sampledVolumeEvent) {
-                    const float3 scatterPoint = ray.origin + ray.direction * sampledDistance;
+                    const float3 scatterPoint = ray.origin + ray.direction * (segmentStartT + sampledDistance);
                     const float3 transmittance = volume_transmittance(medium, sampledDistance, stats);
                     if (PT_DEFAULT_OFF(uniforms.volumeDebug) != 0u && outFirstHitMaterial) {
                         *outFirstHitMaterial =
@@ -5272,16 +5665,17 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                                 bool occluded = false;
 #if PT_DEBUG_TOOLS
                                 if (forceSoftware) {
-                                    occluded = trace_scene_software_alpha_aware_shadow<false>(
-                                        uniforms, spheres, rectangles, triangleData,
+                                    occluded = trace_scene_software_alpha_aware_shadow_inline<false>(
+                                        uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                                         tlasNodes, tlasPrimIndices, instanceInfos,
                                         blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                                        stats, shadowRay, kEpsilon, shadowMax, materials,
+                                        stats, shadowRay, kEpsilon, shadowMax, kInvalidIndex, kInvalidIndex, materials,
                                         materialTextures, materialSamplers, materialTextureInfos,
                                         meshInfos, sceneVertices, meshIndices, shadowRec);
                                 } else {
 #endif
                                     occluded = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                                              sampleFrameIndex,
                                                                                               accel,
                                                                                               meshInfos,
                                                                                               triangleData,
@@ -5338,7 +5732,6 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                     lastScatterWasVolume = true;
                     lastVolumeRectNee = rectLightCount > 0u && medium.metadata.z != 0u;
                     ray.origin = scatterPoint + phaseDir * kRayOriginEpsilon;
-                    holeMisOriginValid = false;
                     ray.direction = phaseDir;
                     prevValid = false;
                     primaryVisibilityRay = false;
@@ -5353,7 +5746,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
         if (mediumDepth > 0u) {
             float3 sigma = mediumSigmaStack[mediumDepth - 1u];
             if (any(sigma > float3(0.0f))) {
-                float segment = max(rec.t + segmentOffset, 0.0f);
+                float segment = max(rec.t - segmentStartT + segmentOffset, 0.0f);
                 float3 attenuation = exp(-sigma * segment);
                 throughput *= attenuation;
             }
@@ -5367,7 +5760,6 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
         float3 incidentDir = normalize(ray.direction);
         float3 wo = -incidentDir;
         float hitDistanceWorld = ray_segment_world_length(ray, rec.t);
-        bool surfaceIsDelta = material_closure_is_delta(material);
         bool explicitRestirDiLightingStage =
             uniforms.explicitRestirDiLightingStage != 0u &&
             (uniforms.directLightMode == kDirectLightModeRestirDi ||
@@ -5696,19 +6088,29 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                                                                                            dUVdy1,
                                                                                            uvPerWorld1);
             float3 baseFactor = material.baseColorRoughness.xyz;
+            // PBR base colour is filtered only where ray differentials exist and read at mip 0 elsewhere. They exist at
+            // the primary hit, and after it on the Pavilion's planar glass prefix (SingleScatterSpecular materials
+            // while the camera differential stays smooth); Embree has them at the primary hit only. The ray-cone LOD
+            // after a bounce mixes in texels that the hit cannot see (the RGB of cutout holes, texels outside the
+            // mesh's UV islands): san_miguel_2_0 was 7.5% darker than with mip 0 everywhere, 84% of it after the
+            // primary hit.
+            // A MASK or BLEND material reads its colour at mip 0 at every hit, the primary hit too: its coverage test reads
+            // the hit point's alpha at mip 0 (path_cutout_alpha), and a filtered colour mixes in the RGB of the texels that
+            // test rejects. MASK foliage at a distance was the other 16% of san_miguel_2_0's change.
+            const bool baseColorCoverageAtMip0 = material.pbrExtras.w > 0.5f;
+            const bool baseColorFiltered = baseColorCtx.hasIgehyGradients && !baseColorCoverageAtMip0;
             float baseColorLod =
-                material_texture_lod_with_fallback(materialTextures,
-                                                   materialTextureInfos,
-                                                   uniforms,
-                                                   material.textureIndices0.x,
-                                                   baseColorCtx.hasIgehyGradients,
-                                                   baseColorCtx.dUVdx,
-                                                   baseColorCtx.dUVdy,
-                                                   baseColorCtx.uvPerWorld,
-                                                   surfaceFootprintWorld);
-            if ((material.materialFlags & kMaterialFlagForceBaseColorMip0) != 0u) {
-                baseColorLod = 0.0f;
-            }
+                (baseColorFiltered && (material.materialFlags & kMaterialFlagForceBaseColorMip0) == 0u)
+                ? material_texture_lod_with_fallback(materialTextures,
+                                                     materialTextureInfos,
+                                                     uniforms,
+                                                     material.textureIndices0.x,
+                                                     baseColorCtx.hasIgehyGradients,
+                                                     baseColorCtx.dUVdx,
+                                                     baseColorCtx.dUVdy,
+                                                     baseColorCtx.uvPerWorld,
+                                                     surfaceFootprintWorld)
+                : 0.0f;
             float4 baseColorSample =
                 sample_material_texture_filtered(materialTextures,
                                                 materialSamplers,
@@ -5718,7 +6120,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                                                 baseColorCtx.uv,
                                                 float4(1.0f),
                                                 baseColorLod,
-                                                baseColorCtx.hasIgehyGradients,
+                                                baseColorFiltered,
                                                 baseColorCtx.dUVdx,
                                                 baseColorCtx.dUVdy);
             if ((material.materialFlags & kMaterialFlagBlackKeyAlphaFromRgb) != 0u) {
@@ -5734,6 +6136,27 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
             float3 baseColor = baseFactor * baseColorSampleRgb;
             debugBaseColorUv = baseColorCtx.uv;
             debugBaseColorLod = baseColorLod;
+            // Under kMaterialFlagForceBaseColorMip0 baseColorLod is 0, but
+            // sample_material_texture_filtered still takes the gradient2d sample
+            // before level(clampedLod) when baseColorFiltered is true and
+            // gradients are valid. Report an isotropic estimate of the level the
+            // anisotropic sample reads (host-side audit capture clamps this to 0
+            // when the sampler has no mip filtering).
+            if (debugContext &&
+                PT_DEFAULT_OFF(uniforms.debugDirectLightAudit) != 0u &&
+                baseColorFiltered &&
+                (material.materialFlags & kMaterialFlagForceBaseColorMip0) != 0u) {
+                float gradientLod = 0.0f;
+                if (material_texture_lod_from_gradients(materialTextures,
+                                                        materialTextureInfos,
+                                                        uniforms,
+                                                        material.textureIndices0.x,
+                                                        baseColorCtx.dUVdx,
+                                                        baseColorCtx.dUVdy,
+                                                        gradientLod)) {
+                    debugBaseColorLod = gradientLod;
+                }
+            }
 
             float metallic = clamp(material.pbrParams.x, 0.0f, 1.0f);
             // Preserve scene multipliers above one through source-G multiplication.
@@ -5840,30 +6263,58 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                 bool discard = false;
                 if (alphaMode < 1.5f) {
                     discard = alpha < alphaCutoff;
-                } else {
+                } else if (!blendDecided) {
+                    // A BLEND texel that the trace in a medium kept (blendDecided) is kept without a second draw.
                     discard = rand_uniform(state) > alpha;
                 }
                 if (discard) {
+                    // A hole is not a scattering event, so it uses no depth: the path keeps all its bounces, and the
+                    // hit behind a hole at the camera stays at depth 0. One limit on every backend: 64 holes per
+                    // trace (between two vertices that use a depth), as the wavefront's intersect loop. The 65th hole
+                    // uses a depth, is counted in alphaHoleLimitCount, and starts the count again, so the loop stays
+                    // bounded. A path that reaches the limit loses that bounce and can end at the depth limit with no
+                    // light: a bias, reported by the count.
+                    const bool holeWithinLimit = alphaHoleTraceSkips < kPathAlphaHoleTraceLimit;
                     const bool nonCountingPavilionAlphaSkip =
                         (material.materialFlags & kMaterialFlagSingleScatterSpecular) != 0u &&
-                        alphaMode < 1.5f && foliageAlphaVisibilitySkips < 64u;
+                        alphaMode < 1.5f && holeWithinLimit;
                     const bool nonCountingFoliageAlphaSkip =
                         (material.materialFlags & kMaterialFlagAlphaCutoutContinuation) != 0u &&
-                        foliageAlphaVisibilitySkips < 64u;
-                    if (!holeMisOriginValid) {
-                        holeMisOrigin = ray.origin;
-                        holeMisOriginValid = true;
+                        holeWithinLimit;
+                    // A hole is visibility, not a vertex (rule P1, as the shadow rays): the path resumes one float
+                    // past it on the same ray. The ray keeps its origin, cone and differential, so the next hit's t
+                    // and texture footprint count from the last real vertex, and nothing just past the hole is skipped.
+                    // A hole kept from the band of a hardware trace leaves that trace's tMin for the next one
+                    // (hardware_resume_min_past_hole); the next hit's t can then lie before the hole's, by less than
+                    // the band (5.0e-2 at most in the O52H gate), and its medium segment from the hole is 0.
+                    interfaceMinT = hitHasHardwareT ? hardware_resume_min_past_hole(rec, recTraceMinT, recTraceHardwareMinT)
+                                                    : nextafter(rec.t, INFINITY);
+                    // The medium has been taken up to segmentStartT, the t of an earlier hole on this ray (0 after a
+                    // real vertex). When this hole lies before it, which only a hole kept from the band can do, the
+                    // next segment still starts there: from this hole's t it would take [rec.t, segmentStartT] a
+                    // second time (O84). Software tracing resumes one float past each hole, so there rec.t is past
+                    // segmentStartT and this is rec.t.
+                    if (rec.t < segmentStartT && stats) {
+                        atomic_fetch_add_explicit(&stats->hardwareBandSegmentClampCount, 1u, memory_order_relaxed);
                     }
-                    if (nonCountingPavilionAlphaSkip || nonCountingFoliageAlphaSkip) {
-                        advance_pavilion_alpha_visibility_ray(ray, primaryRayDiff, rayCone, rec);
-                    } else {
-                        ray.origin = offset_ray_origin(rec, ray.direction);
-                    }
+                    holeResumeT = max(rec.t, segmentStartT);
+                    // The hole's hardware distance can lie past its t, and a query from one float past t then reports
+                    // the hole's triangle again; it can lie before t, and that query then skips a triangle between the
+                    // two. So the hardware triangle query starts at the hole's hardware distance itself (see
+                    // trace_scene_hardware_from), as in the alpha-aware shadow loop (see there: where
+                    // the hardware's minimum distance is exclusive, as measured on one machine, that start is rule P1
+                    // on the hardware's distances; where it is inclusive, the hole is reported again and retried as
+                    // the excluded triangle). The triangle stays excluded too (the exclusion that prevRec gives).
+                    holeHardwareT = (hitHasHardwareT && rec.primitiveType == kPrimitiveTypeTriangle) ? rec.hardwareT
+                                                                                                     : -1.0f;
+                    // The next trace keeps this ray's origin triangle excluded besides the hole's (O58).
+                    resumesPastHole = true;
+                    vertexExcludeMesh = excludeMeshIndex;
+                    vertexExcludePrimitive = excludePrimitiveIndex;
                     prevRec = rec;
                     prevValid = true;
                     if (nonCountingPavilionAlphaSkip || nonCountingFoliageAlphaSkip) {
-                        foliageAlphaVisibilitySkips += 1u;
-                        depthAdvance = 0u;
+                        // A continuation hole is not a null event for MIS (the last vertex's state stays as it is).
                     } else {
                         // A counted MASK hole or BLEND pass is a null event for MIS: the last real vertex's BSDF pdf,
                         // delta flags and origin stay, so the next emitter hit or miss takes the BSDF side of the
@@ -5875,6 +6326,12 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                             lastDeltaUnpaired = true;
                         }
                         specularDepth += 1u;
+                    }
+                    if (holeWithinLimit) {
+                        alphaHoleTraceSkips += 1u;
+                        depthAdvance = 0u;
+                    } else if (stats) {
+                        atomic_fetch_add_explicit(&stats->alphaHoleLimitCount, 1u, memory_order_relaxed);
                     }
                     continue;
                 }
@@ -6238,10 +6695,12 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
             spectralState.enabled ? material_closure_aov_features(material) : float4(0.0f);
         spectral_apply_material(material, uniforms, spectralState, stats);
         spectral_collapse_at_dispersive_vertex(spectralState, material, uniforms, throughput, stats);
-        if ((material.materialFlags & kMaterialFlagSingleScatterSpecular) != 0u) {
-            surfaceIsDelta = material_closure_is_delta(material);
-        }
         primaryClosure = material_primary_closure_metadata(material);
+        // Decide delta on the shaded material, as the wavefront does. The normal-variance roughness can lift a PBR
+        // material that is delta before textures above the delta threshold. The light sampling at this vertex and
+        // the MIS weight of its BSDF sample must see the same material. Declared here, so no code above can read a
+        // class decided on the scene material.
+        bool surfaceIsDelta = material_closure_has_flag(primaryClosure, kMaterialClosureFlagDelta);
         closureType = primaryClosure.type;
         debugBaseColor = material_base_color(material);
 
@@ -6422,7 +6881,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                                                             materials,
                                                             rectLightCount,
                                                             rec,
-                                                            holeMisOriginValid ? holeMisOrigin : ray.origin);
+                                                            ray.origin);
                     float denom = lastBsdfPdf + lightPdf;
                     if (denom > 0.0f) {
                         misWeight = clamp(lastBsdfPdf / denom,
@@ -6594,17 +7053,19 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                             bool occluded = false;
 #if PT_DEBUG_TOOLS
                             if (forceSoftware) {
-                                occluded = trace_scene_software_alpha_aware_shadow<false>(
-                                    uniforms, spheres, rectangles, triangleData,
+                                occluded = trace_scene_software_alpha_aware_shadow_inline<false>(
+                                    uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                                     tlasNodes, tlasPrimIndices, instanceInfos,
                                     blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                                    stats, shadowRay, spawn_ray_min(material, kEpsilon), shadowMax, materials,
+                                    stats, shadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
+                                    shadowExcludeMesh, shadowExcludePrim, materials,
                                     materialTextures, materialSamplers, materialTextureInfos,
                                     meshInfos, sceneVertices, meshIndices, shadowRec,
                                     pavilion_punctual_shadow_enabled(material, lightSampleDirectional), depth);
                             } else {
 #endif
                                 occluded = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                                          sampleFrameIndex,
                                                                                           accel,
                                                                                           meshInfos,
                                                                                           triangleData,
@@ -6689,7 +7150,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                 uint risTargetM = max(uniforms.risCandidateCount, 1u);
                 if ((uniforms.directLightMode == kDirectLightModeRisRegirCache ||
                      uniforms.directLightMode == kDirectLightModeRestirDiRegirHybrid) &&
-                    uniforms.frameIndex > 0u) {
+                    sampleFrameIndex > 0u) {
                     risTargetM *= 2u;
                 }
                 risAuditRngBefore = state;
@@ -6957,12 +7418,12 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                     temporalReuseAttempted = true;
                     if (reservoir.valid &&
                         rec.t > 0.0f &&
-                        uniforms.frameIndex > 0u) {
+                        sampleFrameIndex > 0u) {
                         temporalPreviousAvailable = true;
                         uint temporalState = pcg_hash(uniforms.fixedRngSeed ^
                                                       (uint(pixelCoord.x) * 1664525u) ^
                                                       (uint(pixelCoord.y) * 1013904223u) ^
-                                                      ((uniforms.frameIndex - 1u) * 9781u) ^
+                                                      ((sampleFrameIndex - 1u) * 9781u) ^
                                                       0x9E3779B9u);
                         risAuditTemporalRngBefore = temporalState;
                         Reservoir previousReservoir = make_empty_reservoir();
@@ -7238,18 +7699,18 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                 if ((uniforms.directLightMode == kDirectLightModeRisRegirCache ||
                      uniforms.directLightMode == kDirectLightModeRestirDiRegirHybrid) &&
                     (depth == 0u && !subsurfaceExitVertex) &&
-                    uniforms.frameIndex > 0u) {
+                    sampleFrameIndex > 0u) {
                     cacheReuseAttempted = true;
                     cacheFallbackUsed = true;
                     cacheCell = world_reuse_cell(rec.point, uniforms.worldReuseCellSize);
                     cacheCellHash = world_reuse_cell_hash(cacheCell);
-                    if (uniforms.frameIndex > 1u) {
-                        cacheSourceFrameIndex = uniforms.frameIndex - 2u;
-                    } else if (uniforms.frameIndex > 0u) {
-                        cacheSourceFrameIndex = uniforms.frameIndex - 1u;
+                    if (sampleFrameIndex > 1u) {
+                        cacheSourceFrameIndex = sampleFrameIndex - 2u;
+                    } else if (sampleFrameIndex > 0u) {
+                        cacheSourceFrameIndex = sampleFrameIndex - 1u;
                     }
                     if (rec.t > 0.0f &&
-                        uniforms.frameIndex > 0u) {
+                        sampleFrameIndex > 0u) {
                         cacheStateAvailable = true;
                         cacheFallbackUsed = false;
                         cacheCandidatesConsidered = 0u;
@@ -7426,6 +7887,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                         } else {
 #endif
                             occluded = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                                      sampleFrameIndex,
                                                                                       accel,
                                                                                       meshInfos,
                                                                                       triangleData,
@@ -7580,6 +8042,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                         } else {
     #endif
                             occluded = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                                      sampleFrameIndex,
                                                                                       accel,
                                                                                       meshInfos,
                                                                                       triangleData,
@@ -7845,7 +8308,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                                       auditBaseColorUv.x,
                                       auditBaseColorUv.y,
                                       auditBaseColorLod),
-                               float3(float(material.textureIndices0.x), 0.0f, 0.0f));
+                               float3(float(material.textureIndices0.x), 1.0f, 0.0f));
             record_debug_event(*debugContext,
                                kDebugEventDirectLightAuditMaterialExt,
                                depth,
@@ -8248,11 +8711,12 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                         HitRecord alphaShadowRec = make_empty_hit_record();
 #if PT_DEBUG_TOOLS
                         if (forceSoftware) {
-                            occluded = trace_scene_software_alpha_aware_shadow<false>(
-                                uniforms, spheres, rectangles, triangleData,
+                            occluded = trace_scene_software_alpha_aware_shadow_inline<false>(
+                                uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                                 tlasNodes, tlasPrimIndices, instanceInfos,
                                 blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                                /*stats=*/nullptr, auditShadowRay, spawn_ray_min(material, kEpsilon), shadowMax, materials,
+                                /*stats=*/nullptr, auditShadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
+                                shadow_origin_mesh(rec), shadow_origin_primitive(rec), materials,
                                 materialTextures, materialSamplers, materialTextureInfos,
                                 meshInfos, sceneVertices, meshIndices, alphaShadowRec, pavilion_punctual_shadow_enabled(material, auditLight.isReferencePoint));
                         } else
@@ -8262,7 +8726,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                             uint alphaExcludePrim;
                             compute_exclusion_indices(rec, alphaExcludeMesh, alphaExcludePrim);
                             occluded = trace_scene_hardware_alpha_aware_shadow<false>(
-                                uniforms, accel, meshInfos, triangleData, sceneVertices, meshIndices, instanceUserIds,
+                                uniforms, sampleFrameIndex, accel, meshInfos, triangleData, sceneVertices, meshIndices, instanceUserIds,
                                 spheres, rectangles, nodes, primitiveIndices,
                                 /*stats=*/nullptr, auditShadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
                                 alphaExcludeMesh, alphaExcludePrim, materials, materialTextures, materialSamplers,
@@ -8467,11 +8931,12 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                         HitRecord alphaShadowRec = make_empty_hit_record();
 #if PT_DEBUG_TOOLS
                         if (forceSoftware) {
-                            occluded = trace_scene_software_alpha_aware_shadow<false>(
-                                uniforms, spheres, rectangles, triangleData,
+                            occluded = trace_scene_software_alpha_aware_shadow_inline<false>(
+                                uniforms, sampleFrameIndex, spheres, rectangles, triangleData,
                                 tlasNodes, tlasPrimIndices, instanceInfos,
                                 blasNodes, blasPrimIndices, nodes, primitiveIndices,
-                                /*stats=*/nullptr, auditShadowRay, spawn_ray_min(material, kEpsilon), shadowMax, materials,
+                                /*stats=*/nullptr, auditShadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
+                                shadow_origin_mesh(rec), shadow_origin_primitive(rec), materials,
                                 materialTextures, materialSamplers, materialTextureInfos,
                                 meshInfos, sceneVertices, meshIndices, alphaShadowRec, false);
                         } else
@@ -8481,7 +8946,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                             uint alphaExcludePrim;
                             compute_exclusion_indices(rec, alphaExcludeMesh, alphaExcludePrim);
                             occluded = trace_scene_hardware_alpha_aware_shadow<false>(
-                                uniforms, accel, meshInfos, triangleData, sceneVertices, meshIndices, instanceUserIds,
+                                uniforms, sampleFrameIndex, accel, meshInfos, triangleData, sceneVertices, meshIndices, instanceUserIds,
                                 spheres, rectangles, nodes, primitiveIndices,
                                 /*stats=*/nullptr, auditShadowRay, spawn_ray_min(material, kEpsilon), shadowMax,
                                 alphaExcludeMesh, alphaExcludePrim, materials, materialTextures, materialSamplers,
@@ -8632,6 +9097,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                         } else {
 #endif
                             occluded = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                               sampleFrameIndex,
                                                                                accel,
                                                                                meshInfos,
                                                                                triangleData,
@@ -8714,55 +9180,11 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                                                 reasonMask);
                         }
 #endif
-                        float3 envDirection = envSample.direction;
-                        float3 chainWeight = float3(1.0f);
-                        bool usedDeltaChain = false;
-                        bool connected = !occluded;
-
-#if ENABLE_MNEE_CAUSTICS
-                        bool useMneeEnvChain = (PT_DEFAULT_OFF(uniforms.enableMnee) != 0u) &&
-                                               (uniforms.enableMneeSecondary != 0u) &&
-                                               softwareTrianglesAvailable;
-                        if (!connected && useMneeEnvChain) {
-                            if (stats) {
-                                atomic_fetch_add_explicit(&stats->mneeEnvAttemptCount, 1u, memory_order_relaxed);
-                            }
-                            connected = trace_environment_delta_chain_software(uniforms,
-                                                                               spheres,
-                                                                               rectangles,
-                                                                               triangleData,
-                                                                               tlasNodes,
-                                                                               tlasPrimIndices,
-                                                                               instanceInfos,
-                                                                               blasNodes,
-                                                                               blasPrimIndices,
-                                                                               nodes,
-                                                                               primitiveIndices,
-                                                                               materials,
-                                                                               stats,
-                                                                               state,
-                                                                               clampParams,
-                                                                               specularOnly,
-                                                                               shadowRay,
-                                                                               envDirection,
-                                                                               chainWeight,
-                                                                               usedDeltaChain);
-                        }
-#endif
-                        if (connected) {
-                            float3 envRadiance = envSample.radiance;
-                            if (usedDeltaChain) {
-                                envRadiance = environment_color(environmentTexture,
-                                                                envDirection,
-                                                                uniforms.environmentRotation,
-                                                                uniforms.environmentIntensity,
-                                                                uniforms);
-                            }
-                            envRadiance = spectral_radiance_to_channels(envRadiance, spectralState);
+                        if (!occluded) {
+                            float3 envRadiance = spectral_radiance_to_channels(envSample.radiance, spectralState);
                             float3 contribution = float3(0.0f);
                             float causticMisWeight = weight;
                             const bool causticConnected =
-                                !usedDeltaChain &&
                                 caustic_transport_connect_light_sample(uniforms,
                                                                        material,
                                                                        rec.point,
@@ -8793,7 +9215,6 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                             } else {
                                 weight = causticMisWeight;
                             }
-                            contribution *= chainWeight;
                             if (all(isfinite(contribution))) {
                                 radiance += clamp_firefly_contribution(throughput, contribution, clampParams);
                                 if (debugContext) {
@@ -8812,10 +9233,6 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                                                               weight,
                                                               nDotL),
                                                        contribution);
-                                }
-                                if (usedDeltaChain && stats) {
-                                    atomic_fetch_add_explicit(&stats->mneeEnvAddedCount, 1u, memory_order_relaxed);
-                                    stats_add_mnee_luma(stats, contribution);
                                 }
                             }
                         }
@@ -9183,6 +9600,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
             } else {
 #endif
                 occluded = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                   sampleFrameIndex,
                                                                    accel,
                                                                    meshInfos,
                                                                    triangleData,
@@ -9343,6 +9761,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
             } else {
 #endif
                 hitLight = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                          sampleFrameIndex,
                                                                           accel,
                                                                           meshInfos,
                                                                           triangleData,
@@ -9586,6 +10005,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                 occluded = occludedHw;
 #else
                 occluded = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                   sampleFrameIndex,
                                                                    accel,
                                                                    meshInfos,
                                                                    triangleData,
@@ -9775,6 +10195,7 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                 mneeLight = hwMneeLight;
 #else
                 hitLight = trace_scene_hardware_alpha_aware_shadow<false>(uniforms,
+                                                                          sampleFrameIndex,
                                                                           accel,
                                                                           meshInfos,
                                                                           triangleData,
@@ -9906,7 +10327,6 @@ inline float3 trace_path_hardware(constant PathtraceUniforms& uniforms,
                 primaryRayDiff, ray, rec, material, bsdfSample);
         }
         ray.origin = nextOrigin;
-        holeMisOriginValid = false;
         ray.direction = bsdfSample.direction;
         primaryVisibilityRay = false;
 

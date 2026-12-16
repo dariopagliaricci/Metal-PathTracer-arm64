@@ -1,15 +1,16 @@
 #pragma once
 
 // Software BVH (SWRT) BLAS packing and validation, shared by SceneAccel.mm and SoftwareBlasValidationTest.
-// Include tiny_bvh.h before this header (SceneAccel.mm defines TINYBVH_IMPLEMENTATION there).
+// Include renderer/TinyBvh.h before this header (SceneAccel.mm defines TINYBVH_IMPLEMENTATION there).
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
 
 #include "MetalShaderTypes.h"
-#include "tiny_bvh.h"
+#include "renderer/TinyBvh.h"
 
 namespace PathTracer {
 
@@ -169,6 +170,47 @@ inline uint32_t SoftwareBlasMaxLeafDepth(const tinybvh::BVH& blas) {
         stack.push_back({node.leftFirst + 1u, item.depth + 1u});
     }
     return maxDepth;
+}
+
+// Whether two TinyBVH trees are the same tree, whatever the order of their nodes in the node array: from the roots
+// down, each pair of nodes has the same bounds (bit for bit), interior nodes have their children in the same
+// left-right order, and leaves hold the same primitive indices in the same order. TinyBVH's threaded builds (meshes of
+// MT_BUILD_THRESHOLD triangles or more) take node slots from a shared counter, so two standard or hq builds of one
+// mesh can store the same tree in a different node order (SoftwareBlasValidationTest case 10). Nodes that no walk
+// reaches (node 1) are not compared. A child or leaf range out of range, or a cycle, gives false.
+inline bool SameSoftwareBlasShape(const tinybvh::BVH::BVHNode* nodesA, uint32_t nodeCountA, const uint32_t* primA,
+                                  uint32_t primCountA, const tinybvh::BVH::BVHNode* nodesB, uint32_t nodeCountB,
+                                  const uint32_t* primB, uint32_t primCountB) {
+    if (nodeCountA == 0u || nodeCountB == 0u) {
+        return nodeCountA == nodeCountB;
+    }
+    struct Pair { uint32_t a; uint32_t b; };
+    std::vector<Pair> stack;
+    stack.push_back({0u, 0u});
+    uint64_t visited = 0u;
+    while (!stack.empty()) {
+        const Pair pair = stack.back();
+        stack.pop_back();
+        if (pair.a >= nodeCountA || pair.b >= nodeCountB || ++visited > nodeCountA) {
+            return false;
+        }
+        const tinybvh::BVH::BVHNode& a = nodesA[pair.a];
+        const tinybvh::BVH::BVHNode& b = nodesB[pair.b];
+        if (std::memcmp(&a.aabbMin, &b.aabbMin, sizeof(a.aabbMin)) != 0 ||
+            std::memcmp(&a.aabbMax, &b.aabbMax, sizeof(a.aabbMax)) != 0 || a.triCount != b.triCount) {
+            return false;
+        }
+        if (a.triCount == 0u) {
+            stack.push_back({a.leftFirst + 1u, b.leftFirst + 1u});
+            stack.push_back({a.leftFirst, b.leftFirst});
+            continue;
+        }
+        if (uint64_t(a.leftFirst) + a.triCount > primCountA || uint64_t(b.leftFirst) + b.triCount > primCountB ||
+            std::memcmp(primA + a.leftFirst, primB + b.leftFirst, sizeof(uint32_t) * a.triCount) != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // How BuildSoftwareBlasTree built one BLAS.

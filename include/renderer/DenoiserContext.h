@@ -83,8 +83,8 @@ public:
     /// Shutdown and release all OIDN resources. Stops and joins the worker thread first.
     void shutdown();
 
-    /// Release reusable Metal transfer buffers while keeping the OIDN CPU device alive. Cancels a worker denoise
-    /// and waits for the worker to go idle first.
+    /// Release reusable Metal transfer buffers, and the worker's OIDN filter on the Metal device, while keeping the
+    /// OIDN devices alive. Cancels a worker denoise and waits for the worker to go idle first.
     void releaseMetalStagingBuffers();
 
     // Worker-thread denoise, for the window only. Headless runs never enable it: they render with denoising off and

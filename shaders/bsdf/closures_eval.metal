@@ -358,15 +358,21 @@ inline float clamp_brightness(const float3 value, const FireflyClampParams param
     return params.spectralChannels == 1u ? value.x : (value.x + value.y + value.z) * (1.0f / 3.0f);
 }
 
-inline float3 clamp_firefly_contribution(const float3 throughput,
-                                         const float3 contribution,
-                                         const FireflyClampParams params,
-                                         device PathtraceStats* stats) {
+// What one contribution clamp did, for a caller that counts it later: the wavefront counts the clamp of a queued
+// light sample after its shadow test, as the megakernel and Embree count only unoccluded samples.
+constant uint kFireflyClampEventClamped = 1u << 0;
+constant uint kFireflyClampEventNanInf = 1u << 1;
+
+// The contribution clamp: returns throughput * contribution, clamped, and sets events to the
+// kFireflyClampEvent* bits of what it did. It counts nothing (count_firefly_clamp_events does).
+inline float3 clamp_firefly_contribution_events(const float3 throughput,
+                                                const float3 contribution,
+                                                const FireflyClampParams params,
+                                                thread uint& events) {
+    events = 0u;
     float3 combined = throughput * contribution;
     if (!all(isfinite(combined))) {
-        if (stats) {
-            atomic_fetch_add_explicit(&stats->radianceNanInfCount, 1u, memory_order_relaxed);
-        }
+        events = kFireflyClampEventNanInf;
         return float3(0.0f);
     }
 
@@ -386,9 +392,7 @@ inline float3 clamp_firefly_contribution(const float3 throughput,
             float scale = maxAllowed / max(maxComponent, 1e-6f);
             combined *= scale;
             positive = max(combined, float3(0.0f));
-            if (stats) {
-                atomic_fetch_add_explicit(&stats->clampEventCount, 1u, memory_order_relaxed);
-            }
+            events = kFireflyClampEventClamped;
         }
     } else {
         float lum = clamp_brightness(positive, params);
@@ -402,13 +406,34 @@ inline float3 clamp_firefly_contribution(const float3 throughput,
             float scale = maxLum / max(lum, 1e-6f);
             combined *= scale;
             positive = max(combined, float3(0.0f));
-            if (stats) {
-                atomic_fetch_add_explicit(&stats->clampEventCount, 1u, memory_order_relaxed);
-            }
+            events = kFireflyClampEventClamped;
         }
     }
 
     return positive;
+}
+
+// Counts the events of one contribution clamp (clamp_firefly_contribution_events) in the frame's stats.
+inline void count_firefly_clamp_events(const uint events, device PathtraceStats* stats) {
+    if (!stats) {
+        return;
+    }
+    if ((events & kFireflyClampEventNanInf) != 0u) {
+        atomic_fetch_add_explicit(&stats->radianceNanInfCount, 1u, memory_order_relaxed);
+    }
+    if ((events & kFireflyClampEventClamped) != 0u) {
+        atomic_fetch_add_explicit(&stats->clampEventCount, 1u, memory_order_relaxed);
+    }
+}
+
+inline float3 clamp_firefly_contribution(const float3 throughput,
+                                         const float3 contribution,
+                                         const FireflyClampParams params,
+                                         device PathtraceStats* stats) {
+    uint events = 0u;
+    const float3 clamped = clamp_firefly_contribution_events(throughput, contribution, params, events);
+    count_firefly_clamp_events(events, stats);
+    return clamped;
 }
 
 inline float3 clamp_firefly_contribution(const float3 throughput,
@@ -937,7 +962,8 @@ constant uint kSssWalkContinue = 0u;   // the walk has another segment to trace
 constant uint kSssWalkExit = 1u;       // left the mesh through its own boundary
 constant uint kSssWalkAbsorbed = 2u;   // throughput fell below kSssThroughputCutoff
 constant uint kSssWalkOpenMesh = 3u;   // found itself outside: the mesh is not closed
-constant uint kSssWalkStepLimit = 4u;  // still inside after sssMaxSteps segments
+constant uint kSssWalkStepLimit = 4u;  // still inside after sssMaxSteps segments (sss_walk_roulette_cap under roulette)
+constant uint kSssWalkRoulette = 5u;   // ended by the roulette on the walk's length; surviving walks carry its weight
 constant uint kSssWalkMaxSkips = 8u;
 
 // Draws the next free-flight length. The channel is chosen in proportion to the throughput and the weights divide by
@@ -1062,6 +1088,39 @@ inline void sss_walk_exit_interpolate_normal(constant PathtraceUniforms& uniform
     }
 }
 
+// The segment limit of every walk under sssWalkRoulette (mirror of SssWalkRouletteCap in include/MetalShaderTypes.h):
+// with the firefly clamp on and throughputClamp > 0, throughputClamp times the soft limit, at most kSssWalkRouletteCap
+// (an exit on segment n carries the weight n / K, and at a path throughput of 1 clamp_path_throughput cuts a weight
+// above throughputClamp without counting the loss). With the clamp off, or with throughputClamp=0 (the throughput
+// clamp then does nothing), it is kSssWalkRouletteCap. A walk still inside its mesh at the cap ends with no light and
+// counts as kSssWalkStepLimit. When the value is not above the soft limit it is the soft limit: the roulette then has
+// no room, and the walks stop there as with the token off.
+inline uint sss_walk_roulette_cap(constant PathtraceUniforms& uniforms, const uint softLimit) {
+    if (softLimit >= kSssWalkRouletteCap) {
+        return softLimit;
+    }
+    if (uniforms.fireflyClampEnabled == 0u || !(uniforms.throughputClamp > 0.0f)) {
+        return kSssWalkRouletteCap;
+    }
+    float scaled = float(softLimit) * uniforms.throughputClamp;
+    uint cap = scaled < float(kSssWalkRouletteCap) ? uint(scaled) : kSssWalkRouletteCap;
+    return max(cap, softLimit);
+}
+
+// Russian roulette on the walk's length (renderer token sssWalkRoulette). A walk traces its first K = sssMaxSteps
+// segments freely. It may trace n > K segments with probability K / n, and an exit on segment n > K is weighted by
+// n / K, so every exit within the cap (sss_walk_roulette_cap) has the expected weight 1: the roulette itself removes
+// no light below the cap, and the light of the walks that reach the cap is lost and counted. The weight goes into the
+// path throughput, so the firefly clamps act on it as on any other factor: clamp_path_throughput scales the path down
+// once (n / K) x the throughput's brightness is above throughputClamp (the cap keeps n / K at or below it), and
+// clamp_firefly_contribution with a fixed limit (MaxComponent mode) cuts the direct light as well. Light is lost there.
+// One draw does it: with u uniform in (0, 1], floor(K / u) is n or more with probability K / n, which is the law of a
+// survival test of (n - 1) / n before each segment n > K. The value returned is the walk's own segment limit.
+inline uint sss_walk_roulette_limit(const uint softLimit, const uint cap, thread uint& state) {
+    float limit = float(softLimit) / max(rand_uniform(state), 1.0e-12f);
+    return limit < float(cap) ? max(uint(limit), softLimit) : cap;
+}
+
 inline uint sss_random_walk_software(constant PathtraceUniforms& uniforms,
                                      const MaterialData material,
                                      thread const HitRecord& entry,
@@ -1085,7 +1144,8 @@ inline uint sss_random_walk_software(constant PathtraceUniforms& uniforms,
     SssWalkMedium medium = sss_walk_medium(material);
     SssWalkState walk;
     sss_walk_begin(entry, medium, state, walk);
-    uint maxSteps = max(uniforms.sssMaxSteps, 1u);
+    uint softLimit = max(uniforms.sssMaxSteps, 1u);
+    uint maxSteps = softLimit;
     uint outcome = kSssWalkStepLimit;
     for (uint step = 0u; step < maxSteps; ++step) {
         Ray segment;
@@ -1098,12 +1158,23 @@ inline uint sss_random_walk_software(constant PathtraceUniforms& uniforms,
                                         /*includeTriangles=*/true, boundary);
         uint event = sss_walk_advance(walk, medium, entry, hit, boundary, state);
         if (event == kSssWalkContinue) {
+            if (uniforms.sssWalkRoulette != 0u && step + 1u == softLimit) {
+                // The soft limit is behind the walk: draw its own limit. Ending there is the roulette's ending,
+                // unless the draw is the cap.
+                uint cap = sss_walk_roulette_cap(uniforms, softLimit);
+                maxSteps = sss_walk_roulette_limit(softLimit, cap, state);
+                outcome = maxSteps < cap ? kSssWalkRoulette : kSssWalkStepLimit;
+            }
             continue;
         }
         if (event == kSssWalkExit) {
             exitRec = sss_walk_exit_record(boundary);
             sss_walk_exit_interpolate_normal(uniforms, exitRec, meshInfos, sceneVertices, meshIndices);
             weight = walk.throughput;
+            if (step >= softLimit) {
+                // Only under sssWalkRoulette: an exit on segment step + 1, past the soft limit.
+                weight *= float(step + 1u) / float(softLimit);
+            }
         }
         outcome = event;
         break;
@@ -1133,7 +1204,8 @@ inline uint sss_random_walk_hardware(constant PathtraceUniforms& uniforms,
     SssWalkMedium medium = sss_walk_medium(material);
     SssWalkState walk;
     sss_walk_begin(entry, medium, state, walk);
-    uint maxSteps = max(uniforms.sssMaxSteps, 1u);
+    uint softLimit = max(uniforms.sssMaxSteps, 1u);
+    uint maxSteps = softLimit;
     uint outcome = kSssWalkStepLimit;
     for (uint step = 0u; step < maxSteps; ++step) {
         Ray segment;
@@ -1146,11 +1218,22 @@ inline uint sss_random_walk_hardware(constant PathtraceUniforms& uniforms,
                                         kInvalidIndex, kInvalidIndex, boundary);
         uint event = sss_walk_advance(walk, medium, entry, hit, boundary, state);
         if (event == kSssWalkContinue) {
+            if (uniforms.sssWalkRoulette != 0u && step + 1u == softLimit) {
+                // The soft limit is behind the walk: draw its own limit. Ending there is the roulette's ending,
+                // unless the draw is the cap.
+                uint cap = sss_walk_roulette_cap(uniforms, softLimit);
+                maxSteps = sss_walk_roulette_limit(softLimit, cap, state);
+                outcome = maxSteps < cap ? kSssWalkRoulette : kSssWalkStepLimit;
+            }
             continue;
         }
         if (event == kSssWalkExit) {
             exitRec = sss_walk_exit_record(boundary);
             weight = walk.throughput;
+            if (step >= softLimit) {
+                // Only under sssWalkRoulette: an exit on segment step + 1, past the soft limit.
+                weight *= float(step + 1u) / float(softLimit);
+            }
         }
         outcome = event;
         break;
@@ -1353,9 +1436,13 @@ inline bool material_is_delta(const MaterialData material) {
         return false;
     }
     if (static_cast<uint>(material.typeEta.x) == 7u) {
-        // The diffuse lobe must be zero for every texel. Integrators classify
-        // before textures are applied, and textures only scale metallic and
-        // transmission down from their factors, which can add diffuse.
+        // The diffuse lobe must be zero for every texel. The megakernel and
+        // the wavefront classify the shaded material (after textures and the
+        // normal-variance roughness), but a material keeps its texture slots
+        // after shading, so this test cannot tell the two apart. Textures only
+        // scale metallic and transmission down from their factors, which can
+        // add diffuse, so a textured metallic or transmission stays non-delta,
+        // also after its texel is applied: the test errs toward non-delta.
         const float3 baseColor = material_base_color(material);
         if (max(max(baseColor.x, baseColor.y), baseColor.z) <= 0.0f) {
             return true;

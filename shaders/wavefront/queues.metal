@@ -44,6 +44,29 @@ inline void wavefront_note_queue_overflow(device WavefrontQueueHeader& header) {
     atomic_fetch_add_explicit(&header.overflowCount, 1u, memory_order_relaxed);
 }
 
+// Bounce epoch for PathState.reserved0/1. The reset kernel sets queueCounters->iterationIndex to 0 at the start of
+// each sample, and Prepare Iteration adds 1 to it once per bounce, so bounce d of a sample has epoch (d + 1) & 0xFFFF.
+// A path's reserved0 holds the epoch in its high 16 bits and its shadow slot count for that bounce in the low 16 bits;
+// reserved1 holds the ReSTIR DI accept tag of that epoch. A value written in an earlier bounce, and the zero that
+// Generate Primary writes, read as "no slot" and "not accepted", so no kernel has to clear the two words of every
+// path each bounce. The epochs of one sample stay distinct up to 65536 bounces (the last one is 0, which only the
+// zero word of Generate Primary carries before it). ensureWavefrontResources (RenderLoop.mm) refuses a wavefront run
+// with maxDepth above 65536. An earlier dispatch wrote iterationIndex, so a relaxed load reads it.
+inline uint wavefront_bounce_epoch(device QueueCounters* queueCounters) {
+    return queueCounters
+        ? (atomic_load_explicit(&queueCounters->iterationIndex, memory_order_relaxed) & 0xFFFFu)
+        : 0u;
+}
+
+inline uint wavefront_shadow_slot_word(const uint epoch, const uint slotCount) {
+    return (epoch << 16) | min(slotCount, 0xFFFFu);
+}
+
+// The shadow slot count a path reserved in this bounce: 0 when its reserved0 comes from an earlier bounce.
+inline uint wavefront_shadow_slot_count(const uint reserved0, const uint epoch) {
+    return (reserved0 >> 16) == epoch ? (reserved0 & 0xFFFFu) : 0u;
+}
+
 inline uint wavefront_reserve_shadow_slot(constant PathtraceUniforms& uniforms,
                                           const uint pathIndex,
                                           thread PathState& state,
@@ -67,8 +90,13 @@ inline uint wavefront_reserve_shadow_slot(constant PathtraceUniforms& uniforms,
         return kInvalidIndex;
     }
 
-    const uint localSlot = state.reserved0;
-    state.reserved0 += 1u;
+    // The count saturates at 0xFFFF instead of growing past it. Every reader takes min(count, stride), so the
+    // readers see the same slots while the stride is at most 0xFFFF: a path that reaches the stride sets the
+    // overflow flag below. The stride is 4 plus the exact-NEE point light count. ensureWavefrontResources
+    // (RenderLoop.mm) refuses a wavefront run whose stride is above 0xFFFF.
+    const uint epoch = wavefront_bounce_epoch(queueCounters);
+    const uint localSlot = wavefront_shadow_slot_count(state.reserved0, epoch);
+    state.reserved0 = wavefront_shadow_slot_word(epoch, localSlot + 1u);
     if (localSlot >= wavefront_shadow_stride(uniforms)) {
         if (queueCounters) {
             atomic_store_explicit(&queueCounters->overflowFlag, 1u, memory_order_relaxed);
@@ -131,17 +159,21 @@ inline void wavefront_note_termination(device QueueCounters* queueCounters,
     }
 }
 
+// hardwareT is the distance the hardware query reported for a triangle hit (HitRecord::hardwareT), or a negative
+// value when the hit has none: a software hit, a sphere or rectangle, a miss. The shade kernel's alpha-discard
+// branch hands it to the next query of a ray that resumes past a counted hole.
 inline WavefrontHitRecord pack_wavefront_hit(thread const HitRecord& rec,
-                                             const uint pathIndex,
+                                             const float hardwareT,
+                                             const float resumeMinT,
                                              const bool hit) {
     WavefrontHitRecord packed{};
     packed.pointT = float4(rec.point, rec.t);
     packed.normalFrontFace = float4(rec.normal, float(rec.frontFace));
     packed.shadingNormalPrimitiveType = float4(rec.shadingNormal, float(rec.primitiveType));
-    packed.ids = uint4(rec.materialIndex, rec.primitiveIndex, rec.meshIndex, pathIndex);
+    packed.ids = uint4(rec.materialIndex, rec.primitiveIndex, rec.meshIndex, as_type<uint>(hardwareT));
     packed.barycentric = rec.barycentric;
-    packed.hit = hit ? 1u : 0u;
-    packed.padding = rec.twoSided;
+    packed.hit = hit ? (1u | (rec.twoSided != 0u ? 2u : 0u)) : 0u;
+    packed.resumeMinT = resumeMinT;
     return packed;
 }
 
@@ -157,6 +189,7 @@ inline HitRecord unpack_wavefront_hit(thread const WavefrontHitRecord& packed) {
     rec.primitiveIndex = packed.ids.y;
     rec.meshIndex = packed.ids.z;
     rec.barycentric = packed.barycentric;
-    rec.twoSided = packed.padding;
+    rec.twoSided = (packed.hit >> 1u) & 1u;
+    rec.hardwareT = as_type<float>(packed.ids.w);  // negative: the hit has no hardware distance
     return rec;
 }

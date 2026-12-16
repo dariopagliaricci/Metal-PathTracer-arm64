@@ -38,6 +38,7 @@
 // The plastic coat lobe's directional albedo table, shared with Metal's plastic_closure_eval.
 #include "shared/plastic_coat_albedo.h"
 #include "renderer/RadianceCacheTraining.h"
+#include "renderer/SettingsUtils.h"
 #include "renderer/SpectralSensor.h"
 #include <simd/simd.h>
 #include <sys/resource.h>
@@ -787,6 +788,96 @@ void PopulateFirstHitUvGradients(HitInfo& hit, const Ray& ray, const PrimaryRayD
     }
 }
 
+// Mirror Metal's normalize_camera_ray_direction (random_math.metal): convert the unnormalized
+// camera direction differentials to the unit ray direction's pixel differentials.
+bool NormalizeCameraRayDiff(const simd::float3& unnormalizedDirection, PrimaryRayDiff& rayDiff) {
+    const float lenSq = simd::dot(unnormalizedDirection, unnormalizedDirection);
+    if (!std::isfinite(lenSq) || !(lenSq > 1.0e-12f)) {
+        return false;
+    }
+    const float invLength = 1.0f / std::sqrt(lenSq);
+    const simd::float3 d = unnormalizedDirection * invLength;
+    rayDiff.dDdx = (rayDiff.dDdx - d * simd::dot(d, rayDiff.dDdx)) * invLength;
+    rayDiff.dDdy = (rayDiff.dDdy - d * simd::dot(d, rayDiff.dDdy)) * invLength;
+    return IsFinite(rayDiff.dDdx) && IsFinite(rayDiff.dDdy);
+}
+
+// Mirror Metal's propagate_pavilion_planar_delta_differentials (path_integrators.metal):
+// preserve the camera footprint only through the Pavilion's smooth dielectric prefix (its glass and
+// water), so the PBR textures behind it and in its reflections are filtered by the projected footprint.
+// "Planar" is per triangle: the flatness test below compares the shading normal with the faced
+// geometric normal, and a Dielectric with no authored normal and no normal texture (the glass and the
+// water) shades with the faced geometric normal, here and on the megakernel, so the test passes for
+// them. Each hit triangle is its own plane; the footprint drops the curvature of rippled water, as on Metal.
+bool PropagatePavilionPlanarDeltaDifferentials(PrimaryRayDiff& diff,
+                                               bool& diffNormalized,
+                                               const Ray& incomingRay,
+                                               const HitInfo& hit,
+                                               const PathTracerShaderTypes::MaterialData& material,
+                                               const BsdfSample& sample) {
+    if ((material.materialFlags & PathTracerShaderTypes::kMaterialFlagReferenceDielectricContinuation) == 0u ||
+        static_cast<uint32_t>(material.typeEta.x) !=
+            static_cast<uint32_t>(PathTracerShaderTypes::MaterialType::Dielectric) ||
+        material.typeEta.w > 0.5f || !sample.isDelta || sample.isBssrdf ||
+        hit.primitiveType != GeometryType::Mesh) {
+        return false;
+    }
+    if (!diffNormalized) {
+        if (!NormalizeCameraRayDiff(incomingRay.unnormalizedDirection, diff)) {
+            return false;
+        }
+        diffNormalized = true;
+    }
+    // Metal's rec.normal is faced against incomingRay.direction; Embree stores outward Ng in hit.normal.
+    const simd::float3 facedNormal = hit.frontFace ? hit.normal : -hit.normal;
+    const simd::float3 N = SafeNormalize(facedNormal, simd_make_float3(0.0f, 0.0f, 0.0f));
+    const simd::float3 D = incomingRay.direction;
+    const float lengthD = simd::length(D);
+    const float nDotD = simd::dot(N, D);
+    if (!std::isfinite(lengthD) || !(lengthD > 1.0e-6f) ||
+        !std::isfinite(nDotD) || std::fabs(nDotD) < 1.0e-6f ||
+        simd::dot(N, SafeNormalize(hit.shadingNormal, simd_make_float3(0.0f, 0.0f, 0.0f))) < 0.9999f) {
+        return false;
+    }
+    const simd::float3 d = D / lengthD;
+    const bool transmitted = simd::dot(N, sample.direction) < 0.0f;
+    const float ior = std::max(material.typeEta.y, 1.0f);
+    const float eta = hit.frontFace ? (1.0f / ior) : ior;
+    const float c = -simd::dot(N, d);
+    const float ct = std::fabs(simd::dot(N, sample.direction));
+    if (transmitted && ct < 1.0e-4f) {
+        return false;
+    }
+    simd::float3 nextDO[2];
+    simd::float3 nextDD[2];
+    for (uint32_t axis = 0u; axis < 2u; ++axis) {
+        const simd::float3 dO = axis == 0u ? diff.dOdx : diff.dOdy;
+        const simd::float3 dD = axis == 0u ? diff.dDdx : diff.dDdy;
+        const simd::float3 X = dO + hit.t * dD;
+        const float dt = -simd::dot(N, X) / nDotD;
+        const simd::float3 dP = X + D * dt;
+        const simd::float3 dd = (dD - d * simd::dot(d, dD)) / lengthD;
+        const float dc = -simd::dot(N, dd);
+        const simd::float3 outgoingDD = transmitted
+            ? eta * dd + (eta - eta * eta * c / ct) * dc * N
+            : dd - 2.0f * simd::dot(N, dd) * N;
+        // Differentiate the existing offset_ray_origin bias for a flat plane.
+        const float side = transmitted ? -1.0f : 1.0f;
+        const float offsetDt = hit.t > 1.0f ? 1.0e-4f * dt : 0.0f;
+        nextDO[axis] = dP + side * N * offsetDt +
+                       outgoingDD * (0.5f * kEpsilon);
+        nextDD[axis] = outgoingDD;
+        if (!IsFinite(nextDO[axis]) || !IsFinite(nextDD[axis])) {
+            return false;
+        }
+    }
+    diff.dOdx = nextDO[0];
+    diff.dOdy = nextDO[1];
+    diff.dDdx = nextDD[0];
+    diff.dDdy = nextDD[1];
+    return true;
+}
+
 simd::float3 SkyColor(const simd::float3& direction) {
     simd::float3 unit = simd::normalize(direction);
     float t = 0.5f * (unit.y + 1.0f);
@@ -1118,7 +1209,9 @@ simd::float4 SampleCpuTextureAnisotropic(const CpuTexture& texture,
     const float minorLen = std::max(footprintArea / majorLen, 1.0f);
     const simd::float2 majorUv = xMajor ? scaledDx : scaledDy;
     // Metal's sampler filters a texture with a side that is not a power of two with at most 4x anisotropy, whatever
-    // the sampler's maxAnisotropy (measured on this hardware: RGBA8 and R32Float, 1974x1984, 1023x1024, 1000x1000).
+    // the sampler's maxAnisotropy. Metal does not document this. It was measured on an Apple M5 Max under macOS 27.2.1
+    // (RGBA8 and R32Float, 1974x1984, 1023x1024, 1000x1000, and RGBA8 at 500x500). Other Apple GPUs and macOS versions
+    // were not measured and may differ; on them Embree still emulates the M5 Max.
     const bool powerOfTwo = PathTracer::MipChain::IsPowerOfTwo(texture.width) &&
                             PathTracer::MipChain::IsPowerOfTwo(texture.height);
     const uint32_t maxAnisotropy =
@@ -1129,16 +1222,33 @@ simd::float4 SampleCpuTextureAnisotropic(const CpuTexture& texture,
         std::clamp(std::log2(std::max(std::max(minorLen, majorLen / static_cast<float>(maxAnisotropy)), 1.0e-8f)),
                    0.0f,
                    static_cast<float>(texture.mipLevels.size() - 1u));
-    const uint32_t taps =
-        std::clamp(static_cast<uint32_t>(std::max(PathTracer::EmbreeCeilToInt(majorLen / minorLen), 0)), 1u,
-                   maxAnisotropy);
+    // Tap count and spacing of Metal's anisotropic sampler. Metal does not document them. This rule was measured on an
+    // Apple M5 Max under macOS 27.2.1 (8,000 gradient pairs per configuration on textures with independent noise in
+    // every level: RGBA8Unorm at 512x512 with maxAnisotropy 8 and 16, the 4x cap at 500x500, RGBA8Unorm_sRGB and
+    // R32Float; orthogonal and skewed gradients). Other Apple GPUs and macOS versions were not measured and may take
+    // other taps; on them Embree still emulates the M5 Max. With ratio = majorLen / minorLen: up to 2 it takes two taps
+    // spread over (ratio - 1) of the major axis; up to 4, ceil(ratio) taps over the whole major axis; above 4, an even
+    // count, 2 * ceil(ratio / 2). The count is at most maxAnisotropy, so the ratio is capped at 32 (twice the largest
+    // maxAnisotropy) first.
+    const float ratio = std::min(majorLen / minorLen, 32.0f);
+    uint32_t taps = 1u;
+    float span = 1.0f;
+    if (ratio > 4.0f) {
+        taps = 2u * static_cast<uint32_t>(std::max(PathTracer::EmbreeCeilToInt(0.5f * ratio), 0));
+    } else if (ratio > 2.0f) {
+        taps = static_cast<uint32_t>(std::max(PathTracer::EmbreeCeilToInt(ratio), 0));
+    } else if (ratio > 1.0f) {
+        taps = 2u;
+        span = ratio - 1.0f;
+    }
+    taps = std::clamp(taps, 1u, maxAnisotropy);
     if (taps <= 1u) {
         return SampleCpuTexture(texture, uv, minorLod);
     }
     simd::float4 reference = texture.normalMap ? SampleCpuTexture(texture, uv, minorLod) : simd_make_float4(0.0f);
     simd::float4 accum = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (uint32_t i = 0; i < taps; ++i) {
-        float offset = (static_cast<float>(i) + 0.5f) / static_cast<float>(taps) - 0.5f;
+        float offset = ((static_cast<float>(i) + 0.5f) / static_cast<float>(taps) - 0.5f) * span;
         accum += SampleCpuTexture(texture, uv + majorUv * offset, minorLod) - reference;
     }
     return reference + accum / static_cast<float>(taps);
@@ -2010,9 +2120,8 @@ float SpectralCauchyIorOffset(float wavelengthNm, float strength) {
 }
 
 // Metal's transmissive primary closure (material_closure_metadata.metal): a dielectric, or a PBR material whose
-// transmission weight transmission x (1 - metallic) exceeds 0.05; spectral_apply_material also counts any PBR
-// transmission factor above 0.
-bool SpectralMaterialTransmissive(const PathTracerShaderTypes::MaterialData& material) {
+// transmission weight transmission x (1 - metallic) exceeds 0.05.
+bool PrimaryClosureTransmissive(const PathTracerShaderTypes::MaterialData& material) {
     const uint32_t type = static_cast<uint32_t>(material.typeEta.x);
     if (type == static_cast<uint32_t>(PathTracerShaderTypes::MaterialType::Dielectric)) {
         return true;
@@ -2023,7 +2132,12 @@ bool SpectralMaterialTransmissive(const PathTracerShaderTypes::MaterialData& mat
             return true;
         }
     }
-    return material.pbrExtras.z > 0.0f;
+    return false;
+}
+
+bool SpectralMaterialTransmissive(const PathTracerShaderTypes::MaterialData& material) {
+    // spectral_apply_material also counts any PBR transmission factor above 0.
+    return PrimaryClosureTransmissive(material) || material.pbrExtras.z > 0.0f;
 }
 
 bool SpectralVertexIsDispersive(const PathTracerShaderTypes::MaterialData& material, const EmbreeSpectralConfig& config) {
@@ -3401,6 +3515,12 @@ BsdfEval EvaluateBsdf(const PathTracerShaderTypes::MaterialData& material,
         const float specularScale = reference ? 1.0f : reflectScale;
         float wSpec = specWeightBase * specularScale;
         float wDiff = (1.0f - specWeightBase) * reflectScale;
+        // A pure metal has no diffuse energy: as Metal's closures_eval.metal, its diffuse lobe gets no pick weight.
+        // The reference (single-scatter) and Falcor lobe picks keep theirs.
+        if (!reference && (material.materialFlags & PathTracerShaderTypes::kMaterialFlagFalcorStandardBsdf) == 0u &&
+            metallic == 1.0f && diffuseColor.x == 0.0f && diffuseColor.y == 0.0f && diffuseColor.z == 0.0f) {
+            wDiff = 0.0f;
+        }
         float wTrans = transmission;
         float weightSum = wSpec + wDiff + wTrans;
         if (weightSum <= 0.0f) {
@@ -4865,6 +4985,12 @@ BsdfSample SampleBsdf(const PathTracerShaderTypes::MaterialData& material,
         const float specularScale = reference ? 1.0f : reflectScale;
         float wSpec = specWeightBase * specularScale;
         float wDiff = (1.0f - specWeightBase) * reflectScale;
+        // A pure metal has no diffuse energy: as Metal's closures_eval.metal, its diffuse lobe gets no pick weight.
+        // The reference (single-scatter) and Falcor lobe picks keep theirs.
+        if (!reference && (material.materialFlags & PathTracerShaderTypes::kMaterialFlagFalcorStandardBsdf) == 0u &&
+            metallic == 1.0f && diffuseColor.x == 0.0f && diffuseColor.y == 0.0f && diffuseColor.z == 0.0f) {
+            wDiff = 0.0f;
+        }
         float wTrans = transmission;
         float weightSum = wSpec + wDiff + wTrans;
         if (weightSum <= 0.0f) {
@@ -5785,7 +5911,8 @@ PathTracerShaderTypes::MaterialData ShadeMaterialForHit(const EmbreeSceneData& s
                              const simd::float4& row1,
                              bool forceMip0 = false,
                              bool blackKeyAlphaFromRgb = false,
-                             bool gradientFiltered = true) -> simd::float4 {
+                             bool gradientFiltered = true,
+                             bool filterOnlyWithGradients = false) -> simd::float4 {
         auto found = sceneData.materialTextures.find(index);
         if (index == kInvalidTextureIndex || found == sceneData.materialTextures.end()) {
             return simd_make_float4(1.0f, 1.0f, 1.0f, 1.0f);
@@ -5793,6 +5920,7 @@ PathTracerShaderTypes::MaterialData ShadeMaterialForHit(const EmbreeSceneData& s
         CpuTextureSamplingContext ctx = MakeCpuTextureSamplingContext(hit, uvSet, row0, row1);
         float lod = 0.0f;
         if (!forceMip0 &&
+            (ctx.hasIgehyGradients || !filterOnlyWithGradients) &&
             type == static_cast<uint32_t>(PathTracerShaderTypes::MaterialType::PbrMetallicRoughness)) {
             lod = TextureLodWithFallback(found->second,
                                          ctx.hasIgehyGradients,
@@ -5812,12 +5940,24 @@ PathTracerShaderTypes::MaterialData ShadeMaterialForHit(const EmbreeSceneData& s
         return sample;
     };
 
+    // Metal's rule: PBR base colour is filtered only where ray differentials exist and read at mip 0 elsewhere. They
+    // exist at the primary hit, and after it on the Pavilion's glass and water prefix (SingleScatterSpecular materials
+    // while the camera differential stays smooth through dielectric bounces, each hit triangle taken as a plane;
+    // PropagatePavilionPlanarDeltaDifferentials). A PBR MASK or BLEND material reads
+    // it at mip 0 at every hit: its coverage test reads the hit point's alpha at mip 0, and a filtered colour mixes in
+    // the RGB of the texels that test rejects.
+    const bool baseColorCoverageAtMip0 =
+        type == static_cast<uint32_t>(PathTracerShaderTypes::MaterialType::PbrMetallicRoughness) &&
+        shaded.pbrExtras.w > 0.5f;
     simd::float4 baseColorSample = sampleTexture(shaded.textureIndices0.x,
                                                  shaded.textureUvSet0.x,
                                                  shaded.textureTransform0,
                                                  shaded.textureTransform1,
-                                                 (shaded.materialFlags & PathTracerShaderTypes::kMaterialFlagForceBaseColorMip0) != 0u,
-                                                 (shaded.materialFlags & PathTracerShaderTypes::kMaterialFlagBlackKeyAlphaFromRgb) != 0u);
+                                                 baseColorCoverageAtMip0 ||
+                                                     (shaded.materialFlags & PathTracerShaderTypes::kMaterialFlagForceBaseColorMip0) != 0u,
+                                                 (shaded.materialFlags & PathTracerShaderTypes::kMaterialFlagBlackKeyAlphaFromRgb) != 0u,
+                                                 !baseColorCoverageAtMip0,
+                                                 true);
     shaded.baseColorRoughness.x *= baseColorSample.x;
     shaded.baseColorRoughness.y *= baseColorSample.y;
     shaded.baseColorRoughness.z *= baseColorSample.z;
@@ -5867,14 +6007,19 @@ PathTracerShaderTypes::MaterialData ShadeMaterialForHit(const EmbreeSceneData& s
                                                                 textureLodBias);
         }
         shaded.baseColorRoughness.w = shaded.pbrParams.y;
-        simd::float4 occlusionSample = sampleTexture(shaded.textureIndices0.w,
-                                                     shaded.textureUvSet0.w,
-                                                     shaded.textureTransform6,
-                                                     shaded.textureTransform7);
+        // A material with kMaterialFlagDisableOrm ignores its occlusion texture, as Metal does
+        // (path_integrators.metal and material_access.metal set occlusion = 1 for it).
+        float occlusion = 1.0f;
+        if (!ormDisabled) {
+            simd::float4 occlusionSample = sampleTexture(shaded.textureIndices0.w,
+                                                         shaded.textureUvSet0.w,
+                                                         shaded.textureTransform6,
+                                                         shaded.textureTransform7);
+            occlusion = std::clamp(occlusionSample.x, 0.0f, 1.0f);
+        }
         float occlusionStrength = std::clamp(shaded.pbrParams.z, 0.0f, 1.0f);
-        float occlusion = std::clamp(occlusionSample.x, 0.0f, 1.0f);
         shaded.pbrParams.z = 1.0f + (occlusion - 1.0f) * occlusionStrength;
-        if (debugAO && !ormDisabled) *debugAO = shaded.pbrParams.z;
+        if (debugAO) *debugAO = shaded.pbrParams.z;
         simd::float4 transmissionSample = sampleTexture(shaded.textureIndices1.y,
                                                         shaded.textureUvSet1.y,
                                                         shaded.textureTransform10,
@@ -7190,7 +7335,6 @@ bool IntersectScene(const EmbreeSceneData& sceneData, const Ray& ray, HitInfo& o
 // Metal's constants for the subsurface random walk (shaders/core/constants.metal).
 constexpr float kSssRayOriginEpsilon = 1.0e-4f;          // kRayOriginEpsilon
 constexpr float kSssThroughputCutoff = 1.0e-3f;          // kSssThroughputCutoff
-constexpr float kSssHardwareOcclusionEpsilon = 5.0e-3f;  // kHardwareOcclusionEpsilon
 
 // Metal's offset_surface_point (visibility.metal).
 simd::float3 OffsetSurfacePoint(simd::float3 point, simd::float3 normal, simd::float3 direction) {
@@ -7260,8 +7404,21 @@ SssWalkMedium SssWalkMediumFor(const PathTracerShaderTypes::MaterialData& materi
     return medium;
 }
 
-// Metal's kSssWalk* outcome codes, which are also the per-material counter slots after the walk count.
-enum class SssWalkOutcome : uint32_t { Continue = 0u, Exit = 1u, Absorbed = 2u, OpenMesh = 3u, StepLimit = 4u };
+// Metal's kSssWalk* outcome codes, which are also the per-material counter slots after the walk count. StepLimit is a
+// walk still inside its mesh after sssMaxSteps segments, or at the roulette's cap under sssWalkRoulette; Roulette is
+// a walk the roulette ended on its length (no loss: the surviving walks carry its weight).
+enum class SssWalkOutcome : uint32_t {
+    Continue = 0u,
+    Exit = 1u,
+    Absorbed = 2u,
+    OpenMesh = 3u,
+    StepLimit = 4u,
+    Roulette = 5u
+};
+static_assert(static_cast<uint32_t>(SssWalkOutcome::StepLimit) == PathTracerShaderTypes::kSssWalkStatStepLimit &&
+                  static_cast<uint32_t>(SssWalkOutcome::Roulette) == PathTracerShaderTypes::kSssWalkStatRoulette &&
+                  PathTracerShaderTypes::kSssWalkStatCount == 6u,
+              "Embree's walk outcomes must be Metal's sss walk counter slots");
 constexpr uint32_t kSssWalkMaxSkips = 8u;
 
 // Metal's sss_walk_note_outcome: walks and endings per material over the render (slot 0 the walk count, then the
@@ -7362,13 +7519,27 @@ SssWalkOutcome SssWalkAdvance(SssWalkState& walk, const SssWalkMedium& medium, c
     return SssWalkOutcome::Exit;
 }
 
+// Metal's sss_walk_roulette_limit (shaders/bsdf/closures_eval.metal, renderer token sssWalkRoulette): the walk's own
+// segment limit, drawn once its first `softLimit` = K segments are behind it. With u uniform in (0, 1], floor(K / u)
+// is n or more with probability K / n, so the walk traces n > K segments with that probability, and an exit on
+// segment n > K carries the weight n / K. No walk traces more than `cap` segments (Metal's sss_walk_roulette_cap,
+// PathTracer::SubsurfaceWalkRouletteCap on the host).
+uint32_t SssWalkRouletteLimit(uint32_t softLimit, uint32_t cap, Rng& rng) {
+    const float limit = static_cast<float>(softLimit) / std::max(rng.nextFloat(), 1.0e-12f);
+    return limit < static_cast<float>(cap) ? std::max(static_cast<uint32_t>(limit), softLimit) : cap;
+}
+
 // Metal's sss_random_walk_software / _hardware, from a front-face hit of a random-walk subsurface material. Returns
 // the outcome; on Exit, `exitHit` is the front-face record a ray arriving from outside would have produced at the
-// exit point (Metal's sss_walk_exit_record) and `weight` the walk's throughput.
+// exit point (Metal's sss_walk_exit_record) and `weight` the walk's throughput. `rouletteCap` is 0 with the renderer
+// token sssWalkRoulette off: the walk then stops after sssMaxSteps segments. Otherwise it is the cap of the walk
+// roulette (PathTracer::SubsurfaceWalkRouletteCap): sssMaxSteps is the soft limit, past which the walk follows
+// Metal's roulette (the soft-limit draw, the n / K exit weight and the outcome codes are the same at both sites).
 SssWalkOutcome SssRandomWalk(const EmbreeSceneData& sceneData,
                              const PathTracerShaderTypes::MaterialData& material,
                              const HitInfo& entry,
-                             uint32_t maxSteps,
+                             uint32_t sssMaxSteps,
+                             uint32_t rouletteCap,
                              Rng& rng,
                              HitInfo& exitHit,
                              simd::float3& weight) {
@@ -7383,7 +7554,10 @@ SssWalkOutcome SssRandomWalk(const EmbreeSceneData& sceneData,
     walk.throughput = Splat3(1.0f);
     walk.traceMin = kSssRayOriginEpsilon;
     SssWalkSampleSegment(walk, medium, rng);
-    for (uint32_t step = 0u; step < std::max(maxSteps, 1u); ++step) {
+    const uint32_t softLimit = std::max(sssMaxSteps, 1u);
+    uint32_t maxSteps = softLimit;
+    SssWalkOutcome outcome = SssWalkOutcome::StepLimit;
+    for (uint32_t step = 0u; step < maxSteps; ++step) {
         Ray segment;
         segment.origin = walk.position;
         segment.direction = walk.direction;
@@ -7392,6 +7566,12 @@ SssWalkOutcome SssRandomWalk(const EmbreeSceneData& sceneData,
         const bool hit = IntersectScene(sceneData, segment, boundary, walk.traceMin);
         const SssWalkOutcome event = SssWalkAdvance(walk, medium, entry, hit, boundary, rng);
         if (event == SssWalkOutcome::Continue) {
+            if (rouletteCap != 0u && step + 1u == softLimit) {
+                // As Metal: the soft limit is behind the walk, so it draws its own limit. Ending there is the
+                // roulette's ending, unless the draw is the cap (a step-limit ending, with no light).
+                maxSteps = SssWalkRouletteLimit(softLimit, rouletteCap, rng);
+                outcome = maxSteps < rouletteCap ? SssWalkOutcome::Roulette : SssWalkOutcome::StepLimit;
+            }
             continue;
         }
         if (event == SssWalkOutcome::Exit) {
@@ -7407,35 +7587,79 @@ SssWalkOutcome SssRandomWalk(const EmbreeSceneData& sceneData,
             exitHit.shadingNormal = SafeNormalize(shading, exitHit.normal);
             exitHit.frontFace = true;
             weight = walk.throughput;
+            if (step >= softLimit) {
+                // Only under sssWalkRoulette: an exit on segment step + 1, past the soft limit.
+                weight *= static_cast<float>(step + 1u) / static_cast<float>(softLimit);
+            }
         }
         return event;
     }
-    return SssWalkOutcome::StepLimit;
+    return outcome;
 }
 
 // Metal's shadow-ray constants: spawn_ray_min(material, kEpsilon) for a material without interface precision (Embree
-// ignores that flag and logs it), which is also the radius of trace_scene_hardware's same-mesh exclusion (Metal's
-// kEpsilon); the step past a skipped hit (kHardwareOcclusionEpsilon, which the subsurface walk uses too); and the
-// alpha-aware shadow trace's skip limits (path_integrators.metal).
+// ignores that flag and logs it), which is Metal's kEpsilon; and the alpha-aware shadow trace's skip limit
+// (path_integrators.metal).
 constexpr float kShadowSpawnMinT = 1.0e-3f;
+// Path-ray alpha holes that pass with no depth in one trace (between two vertices that use a depth), as on Metal
+// (kPathAlphaHoleTraceLimit in shaders/common.metal).
+constexpr uint32_t kPathAlphaHoleTraceLimit = 64u;
 // A shadow ray toward a light with a position stops this far short of it, and never shorter than this, as Metal's
 // shadowMax = max(distance - kEpsilon, kEpsilon) at its rect, tagged-mesh, RIS-winner and audit sites.
 constexpr float kShadowLightEndMargin = 1.0e-3f;
 // Under source transport (EP8d): Metal's source_ray_epsilon and its 1e-6 end margin toward a light with a position.
-inline float ShadowSpawnMinT() { return gSourceTransport.enabled ? gSourceTransport.epsilon : kShadowSpawnMinT; }
 inline float ShadowLightEndMargin() { return gSourceTransport.enabled ? 1.0e-6f : kShadowLightEndMargin; }
-constexpr float kShadowSkipStep = kSssHardwareOcclusionEpsilon;  // Metal's kHardwareOcclusionEpsilon.
-constexpr uint32_t kShadowAlphaSkips = 16u;
-constexpr uint32_t kShadowAlphaSkipsContinuation = 64u;
+constexpr uint32_t kShadowAlphaSkips = 64u;  // Metal's kMaxAlphaShadowSkips: one limit for every shadow ray.
+
+// O58 (10 Dec): counts of the origin exclusion past alpha holes, over one render, from every render thread, for the
+// [EmbreeO58] line. "Past a hole" is a trace that follows at least one alpha-cutout hole on the same ray; on a path ray
+// a source null (a source-opacity pass, or a thin source sheet's forward pass) counts as a hole. An origin skip is a
+// hit on the ray's own origin triangle that the trace skipped; before O58 that hit was the ray's surface, so the skips
+// count the hits the old rule reported on the ray's own triangle. "Used up" counts queries past a hole whose attempts
+// all went to skipped hits, so they report no hit. Each counter has its own cache line, as every render thread
+// increments them.
+struct O58Stats {
+    alignas(64) std::atomic<uint64_t> pathHoleTraces{0};
+    alignas(64) std::atomic<uint64_t> pathOriginSkips{0};
+    alignas(64) std::atomic<uint64_t> pathUsedUp{0};
+    alignas(64) std::atomic<uint64_t> shadowHoleRays{0};
+    alignas(64) std::atomic<uint64_t> shadowOriginSkips{0};
+    alignas(64) std::atomic<uint64_t> shadowUsedUp{0};
+    // O61 (10 Dec), for the [EmbreeO61] line: shadow rays past a source pass on the same line (under source transport,
+    // or past a source-opacity hit), and the origin skips and used-up queries of the rays whose first event (before
+    // any alpha hole) was such a pass. The other rays' skips go to the hole counts above.
+    alignas(64) std::atomic<uint64_t> shadowSourceRays{0};
+    alignas(64) std::atomic<uint64_t> shadowSourceOriginSkips{0};
+    alignas(64) std::atomic<uint64_t> shadowSourceUsedUp{0};
+    void reset() {
+        for (auto* c : {&pathHoleTraces, &pathOriginSkips, &pathUsedUp, &shadowHoleRays, &shadowOriginSkips,
+                        &shadowUsedUp, &shadowSourceRays, &shadowSourceOriginSkips, &shadowSourceUsedUp}) {
+            c->store(0u, std::memory_order_relaxed);
+        }
+    }
+};
+O58Stats gO58Stats;
 
 // What a shadow ray must not report as its blocker, as Metal's compute_exclusion_indices gives it to
-// trace_scene_hardware: the shaded triangle (`triangle`, a global triangle index) of mesh `mesh`. `attempts` is
-// UniformBuilder's hardwareExcludeMaxAttempts, the number of traces one query may spend on skipped hits.
+// trace_scene_hardware: the shaded triangle (`triangle`, a global triangle index) of mesh `mesh`, the ray's origin.
+// O58: a second slot (`holeMesh`, `holeTriangle`) holds the last alpha hole's or source null's triangle on a path ray,
+// so a trace past it excludes the origin and that triangle, as Metal's second exclusion slot. `attempts` is
+// UniformBuilder's hardwareExcludeMaxAttempts, the number of traces one query may spend on skipped hits. `originSkips`
+// and `usedUp`, set only on a trace past a hole, take the O58 counts.
 struct ShadowExclusion {
     uint32_t mesh = std::numeric_limits<uint32_t>::max();
     uint32_t triangle = std::numeric_limits<uint32_t>::max();
+    uint32_t holeMesh = std::numeric_limits<uint32_t>::max();
+    uint32_t holeTriangle = std::numeric_limits<uint32_t>::max();
     uint32_t attempts = 1u;
+    std::atomic<uint64_t>* originSkips = nullptr;
+    std::atomic<uint64_t>* usedUp = nullptr;
 };
+
+bool IsOriginTriangle(const ShadowExclusion& exclusion, const HitInfo& hit) {
+    return exclusion.mesh != std::numeric_limits<uint32_t>::max() && hit.primitiveType == GeometryType::Mesh &&
+           hit.meshIndex == exclusion.mesh && hit.primitiveIndex == exclusion.triangle;
+}
 
 ShadowExclusion ShadedTriangleExclusion(const HitInfo& hit, uint32_t attempts) {
     ShadowExclusion exclusion;
@@ -7447,23 +7671,23 @@ ShadowExclusion ShadedTriangleExclusion(const HitInfo& hit, uint32_t attempts) {
     return exclusion;
 }
 
-// One query with trace_scene_hardware's exclusion (visibility.metal): a hit on the excluded mesh is skipped when it is
-// the excluded triangle or, for an occlusion query (`shadowQuery`), lies within kShadowSpawnMinT of the trace origin,
-// and the trace resumes on the same ray one float past the skipped hit's t, so no interval behind it is skipped (as
-// Metal's hardware and software traces resume), at most `exclusion.attempts` traces in all; when they run out, the
-// query reports no hit. A path ray (shadowQuery false) skips the excluded triangle only. outHit.t is in units of
-// ray.direction from ray.origin. Two departures from Metal, both rare because each needs a skipped hit first:
+// One query with trace_scene_hardware's exclusion (visibility.metal): a hit on the excluded triangle is skipped, and the
+// trace resumes on the same ray one float past the skipped hit's t, so no interval behind it is skipped (as Metal's
+// hardware and software traces resume), at most `exclusion.attempts` traces in all; when they run out, the query
+// reports no hit. Shadow and path rays skip the same hits. The old shadow window (a same-mesh hit within
+// kShadowSpawnMinT) is gone, as on Metal. Here it could fire only for a hit at exactly kShadowSpawnMinT: a shadow trace
+// without a precise spawn starts that far out on a unit direction and resumes on the same ray (resume-hw-3), and
+// under source transport the spawn is precise, which turned the window off. outHit.t is in units of ray.direction
+// from ray.origin. Two departures from Metal, both rare because each needs a skipped hit first:
 // - Metal tests spheres and rectangles separately, along the whole ray. Here they share the triangle trace, so one
 //   behind the hits that used up the attempts is not seen.
-// - Metal also skips a same-mesh hit within kShadowSkipStep that its software triangle test cannot reproduce
-//   (hwOnlyNearMeshHit), an artefact of the hardware intersector with no Embree counterpart.
+// - Metal also skips a same-mesh hit within kHardwareOcclusionEpsilon (5 mm) that its software triangle test cannot
+//   reproduce (hwOnlyNearMeshHit), an artefact of the hardware intersector with no Embree counterpart.
 bool IntersectSceneExcludingShaded(const EmbreeSceneData& sceneData,
                                    const Ray& ray,
                                    float minT,
                                    const ShadowExclusion& exclusion,
-                                   HitInfo& outHit,
-                                   bool shadowQuery = true,
-                                   bool preciseSpawn = gSourceTransport.enabled) {
+                                   HitInfo& outHit) {
     const float directionLength = simd::length(ray.direction);
     if (!(directionLength > 0.0f) || !std::isfinite(directionLength)) {
         return false;
@@ -7474,19 +7698,67 @@ bool IntersectSceneExcludingShaded(const EmbreeSceneData& sceneData,
         if (!IntersectScene(sceneData, ray, outHit, currentMinT)) {
             return false;
         }
-        const bool excluded = exclusion.mesh != std::numeric_limits<uint32_t>::max() &&
-                              outHit.primitiveType == GeometryType::Mesh && outHit.meshIndex == exclusion.mesh &&
-                              (outHit.primitiveIndex == exclusion.triangle ||
-                               (!preciseSpawn && shadowQuery && outHit.t * directionLength <= ShadowSpawnMinT()));
-        if (!excluded) {
+        const bool originExcluded = IsOriginTriangle(exclusion, outHit);
+        const bool holeExcluded = exclusion.holeMesh != std::numeric_limits<uint32_t>::max() &&
+                                  outHit.primitiveType == GeometryType::Mesh &&
+                                  outHit.meshIndex == exclusion.holeMesh &&
+                                  outHit.primitiveIndex == exclusion.holeTriangle;
+        if (!originExcluded && !holeExcluded) {
             return true;
         }
-        // Resume one float past the skipped hit on the same ray. The old rule re-spawned the ray kShadowSkipStep
-        // (5 mm) past it, which skipped any geometry in those 5 mm.
+        if (originExcluded && exclusion.originSkips) {
+            exclusion.originSkips->fetch_add(1u, std::memory_order_relaxed);
+        }
+        // Resume one float past the skipped hit on the same ray. The old rule re-spawned the ray 5 mm past it,
+        // which skipped any geometry in those 5 mm.
         currentMinT = std::nextafter(std::max(outHit.t, currentMinT), std::numeric_limits<float>::infinity());
+    }
+    if (exclusion.usedUp) {
+        exclusion.usedUp->fetch_add(1u, std::memory_order_relaxed);
     }
     return false;
 }
+
+// Metal's mneeEnv* statistics (PathtraceStats): the attempts and additions of the bounce environment MNEE (at a delta
+// bounce). They reach the [PBR] log line and the JSON's mnee_env_* fields.
+struct MneeEnvCounters {
+    uint64_t attempt = 0;
+    uint64_t added = 0;
+
+    void add(const MneeEnvCounters& other) {
+        attempt += other.attempt;
+        added += other.added;
+    }
+};
+
+// Metal's specular NEE and bounce MNEE statistics (PathtraceStats specNeeEnvAddedCount, specNeeRectAddedCount,
+// mneeEligibleCount, mneeRectAddedCount and mneeContributionCount), with the megakernel's rules
+// (path_integrators.metal): an addition counts when its contribution is finite, and mneeContribution counts the MNEE
+// additions with a finite positive luminance (stats_add_mnee_luma, closures_eval.metal): the bounce environment and
+// rect connections. Metal's wavefront has no bounce MNEE and fills only the
+// two specular NEE fields. They reach the [PBR] log line and the JSON's spec_nee_* and mnee_* fields.
+struct SpecNeeMneeCounters {
+    uint64_t specNeeEnvAdded = 0;
+    uint64_t specNeeRectAdded = 0;
+    uint64_t mneeEligible = 0;
+    uint64_t mneeRectAdded = 0;
+    uint64_t mneeContribution = 0;
+
+    void countMneeContribution(const simd::float3& contribution) {
+        const float luma = Luminance(contribution);
+        if (std::isfinite(luma) && luma > 0.0f) {
+            ++mneeContribution;
+        }
+    }
+
+    void add(const SpecNeeMneeCounters& other) {
+        specNeeEnvAdded += other.specNeeEnvAdded;
+        specNeeRectAdded += other.specNeeRectAdded;
+        mneeEligible += other.mneeEligible;
+        mneeRectAdded += other.mneeRectAdded;
+        mneeContribution += other.mneeContribution;
+    }
+};
 
 // Metal's source_opacity (material_access.metal): the material's opacity times the first channel of its opacity
 // texture, read at level 0 at uv0 through the source texture transform, saturated; 1 without source opacity. The texture
@@ -7599,16 +7871,16 @@ struct SourceOpacityShadow {
 
 // Metal's trace_scene_hardware_alpha_aware_shadow (path_integrators.metal), the hardware megakernel's shadow trace: the
 // first trace starts kShadowSpawnMinT out and skips the shaded triangle (`exclusion`); after an alpha-cutout hole the
-// next trace starts kShadowSkipStep past the hole along the ray, with the same minimum distance and no exclusion. Up
-// to kShadowAlphaSkips holes are skipped (kShadowAlphaSkipsContinuation once a hole belongs to an
-// AlphaCutoutContinuation or SingleScatterSpecular material), and running out counts as occluded. Metal's
+// next trace resumes one float past the hole on the same ray (rule P1), and the shaded triangle stays excluded
+// (O58). Up to kShadowAlphaSkips
+// holes and source passes are skipped, and running out counts as occluded. Metal's
 // specular-NEE and MNEE rays and its direct-light audit rays skip holes too (its alpha-aware tracers).
 // maxT is in units of ray.direction; outHit.t is the blocker's distance from ray.origin in the same units.
 // A precise spawn (Metal's tMin of the source epsilon or kInterfaceMinT) starts every trace SourceRayEpsilon() out and
 // excludes only the spawning triangle: under source transport, from an interfacePrecision receiver (spawn_ray_min,
 // wavefront_shadow_t_min), and on a source-aware shadow ray in a scene with source opacity (the alpha trace replaces
-// its tMin by source_ray_epsilon). After a source-opacity pass the ray continues on its line; after an alpha-cutout
-// hole it steps kShadowSkipStep past it, unless source transport is on.
+// its tMin by source_ray_epsilon). After a source-opacity pass, and after any pass under source transport, the next
+// trace stays on the same ray and starts SourceForwardMinT past the pass (O65), as Metal's source_forward_min_t.
 bool IntersectSceneSkippingAlpha(const EmbreeSceneData& sceneData,
                                  const Ray& ray,
                                  float maxT,
@@ -7627,16 +7899,20 @@ bool IntersectSceneSkippingAlpha(const EmbreeSceneData& sceneData,
         return false;
     }
     const simd::float3 unitDirection = ray.direction / directionLength;
-    Ray currentRay = ray;
-    float traveled = 0.0f;
-    uint32_t maxSkips = kShadowAlphaSkips;
-    for (uint32_t skip = 0u; skip < maxSkips; ++skip) {
+    // Every trace runs on `ray` itself; minT is where the next one starts (units of ray.direction), so hit.t is the
+    // distance from ray.origin. O65: a pass on the same line used to restart the trace from the hit point, rounded to
+    // a float position. Far from the scene origin one float step of that position is larger than spawnMinT, so the
+    // new origin could sit before the pass and the next trace met the pass's triangle again (its opacity counted
+    // twice). Staying on the ray, as Metal does, cannot meet a hit twice.
+    float minT = spawnMinT;
+    bool pastHole = false;
+    bool pastSource = false;
+    for (uint32_t skip = 0u; skip < kShadowAlphaSkips; ++skip) {
         HitInfo hit;
-        if (!IntersectSceneExcludingShaded(sceneData, currentRay, spawnMinT, exclusion, hit, /*shadowQuery=*/true,
-                                           preciseSpawn)) {
+        if (!IntersectSceneExcludingShaded(sceneData, ray, minT, exclusion, hit)) {
             return false;
         }
-        traveled += hit.t;
+        const float traveled = hit.t;
         if (!(traveled < maxT)) {
             return false;
         }
@@ -7649,11 +7925,9 @@ bool IntersectSceneSkippingAlpha(const EmbreeSceneData& sceneData,
             sourceOpacity->rgb *= pt_shared::source_thin_forward(*hitMaterial, hit.shadingNormal, -unitDirection);
             const simd::float3 rgb = sourceOpacity->rgb;
             if (++sourceOpacity->bounce >= sourceOpacity->maxDepth || !(rgb.x > 0.0f || rgb.y > 0.0f || rgb.z > 0.0f)) {
-                hit.t = traveled;
                 outHit = hit;
                 return true;
             }
-            maxSkips = kShadowAlphaSkipsContinuation;
             sourcePass = true;
         }
         if (sourceOpacity && hitMaterial && pt_shared::source_has_opacity(*hitMaterial)) {
@@ -7663,17 +7937,14 @@ bool IntersectSceneSkippingAlpha(const EmbreeSceneData& sceneData,
                 sourceOpacity->transmission *= 1.0f - SourceOpacity(sceneData, *hitMaterial, hit);
             }
             if (!(sourceOpacity->transmission > 0.0f)) {
-                hit.t = traveled;
                 outHit = hit;
                 return true;
             }
-            maxSkips = kShadowAlphaSkipsContinuation;
             sourcePass = true;
         }
         if (!sourcePass) {
             // Metal alpha-tests shadow hits on triangles only.
             if (!materials || hit.materialIndex >= materialCount || hit.primitiveType != GeometryType::Mesh) {
-                hit.t = traveled;
                 outHit = hit;
                 return true;
             }
@@ -7684,15 +7955,9 @@ bool IntersectSceneSkippingAlpha(const EmbreeSceneData& sceneData,
                                     debugNormalStrengthScale,
                                     0.0f);
             if (!ShadowRayAlphaDiscards(material, referencePunctualShadow, ShadowBlendAlphaSample(hit))) {
-                hit.t = traveled;
                 outHit = hit;
                 return true;
             }
-        }
-        if ((materials[hit.materialIndex].materialFlags &
-             (PathTracerShaderTypes::kMaterialFlagAlphaCutoutContinuation |
-              PathTracerShaderTypes::kMaterialFlagSingleScatterSpecular)) != 0u) {
-            maxSkips = kShadowAlphaSkipsContinuation;
         }
         // Under source transport Metal re-selects the shadow ray's medium at every pass-through
         // (interface_select_medium): an explicit-interior material puts the rest of the ray inside its medium when the
@@ -7708,20 +7973,55 @@ bool IntersectSceneSkippingAlpha(const EmbreeSceneData& sceneData,
             ++sourceOpacity->mediumEventCount;
         }
         outHit = hit;
-        outHit.t = traveled;
         // Under source transport, and past a source-opacity hit with or without it, Metal continues on the same line,
-        // the source epsilon past the hit (source_forward_min_t in the source shadow traversal); otherwise it steps
-        // kShadowSkipStep past the hole.
+        // the source epsilon past the hit (source_forward_min_t in the source shadow traversal).
         const bool sameLine = gSourceTransport.enabled ||
                               (sourceOpacity && hitMaterial && pt_shared::source_has_opacity(*hitMaterial));
-        const float skipStep = sameLine ? 0.0f : kShadowSkipStep;
-        const float minRemaining = sameLine ? SourceRayEpsilon() : kShadowSkipStep;
-        traveled += skipStep / directionLength;
-        if (!((maxT - traveled) * directionLength > minRemaining)) {
+        if (sameLine) {
+            // The next trace starts past the hit on the same ray. O61: the origin's triangle stays excluded past a
+            // source pass, as in Metal's hardware source shadow traversal and, after O59, its software one. Before,
+            // the exclusion was cleared here, and when a pass lay closer than the ray's crossing of its own triangle's
+            // plane, that triangle could be reported as the blocker. The ray meets that plane once, so the exclusion
+            // cannot hide another surface, and a pass is never the origin triangle (the trace skips it). The first
+            // pass of a ray counts the ray; its skips count here unless an alpha hole came first.
+            if (!pastSource) {
+                pastSource = true;
+                gO58Stats.shadowSourceRays.fetch_add(1u, std::memory_order_relaxed);
+                if (!exclusion.originSkips) {
+                    exclusion.originSkips = &gO58Stats.shadowSourceOriginSkips;
+                    exclusion.usedUp = &gO58Stats.shadowSourceUsedUp;
+                }
+            }
+            // Past the later of the pass and this trace's start, as Metal's source shadow traversal (O92): a pass
+            // reported again at or before the start cannot hold the loop in place until its skips run out. Embree's
+            // triangle code does not test the final t against tnear. With the true division of the arm64 build no t
+            // below tnear was found (the Fable review of #367), so here, as on Metal, whose traces report t >= tMin,
+            // the max() changes nothing. It guards a build with an approximate reciprocal (Embree's x86 path).
+            minT = SourceForwardMinT(ray, std::max(hit.t, minT), SourceRayEpsilon());
+            if (!(minT < maxT)) {
+                return false;
+            }
+            continue;
+        }
+        // Past an alpha-cutout hole Metal resumes one float past the hole on the same ray (rule P1), so no geometry
+        // just past the hole is skipped. The hole cannot be reported again: the next trace starts past its t. Metal's
+        // hardware trace excludes the hole's triangle for the same reason; here no exclusion is needed.
+        // O58: the origin's triangle stays excluded past the hole. Before, the exclusion was cleared here, and a ray
+        // whose offset origin lies behind its own triangle's plane (shading and geometric normals of opposite sign
+        // along the ray) could report its own triangle as the blocker. The ray meets that plane once, at the origin,
+        // so the exclusion cannot hide another surface.
+        if (!pastHole) {
+            pastHole = true;
+            gO58Stats.shadowHoleRays.fetch_add(1u, std::memory_order_relaxed);
+            if (!exclusion.originSkips) {
+                exclusion.originSkips = &gO58Stats.shadowOriginSkips;
+                exclusion.usedUp = &gO58Stats.shadowUsedUp;
+            }
+        }
+        minT = std::nextafter(std::max(hit.t, minT), std::numeric_limits<float>::infinity());
+        if (!(minT < maxT)) {
             return false;
         }
-        currentRay.origin = hit.position + unitDirection * skipStep;
-        exclusion = ShadowExclusion{};
     }
     // Exhausting the bounded visibility walk must not clear an unseen blocker.
     return true;
@@ -7763,6 +8063,18 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
     if (!scene.resources) {
         error = "Embree backend requires scene resources";
         return false;
+    }
+    // O97: the scene loader refuses a PBR cutout with a source null (shaders/shared/source_features.h). Embree draws
+    // its opacity, alpha and thin numbers in another order than Metal, so it refuses one that reaches it another way.
+    if (const auto* materials = scene.resources->materialsData()) {
+        for (uint32_t i = 0; i < scene.resources->materialCount(); ++i) {
+            if (pt_shared::pbr_cutout_with_source_null(materials[i])) {
+                error = "Embree backend refuses scene '" + scene.source + "': material '" +
+                        scene.resources->materialName(i) + "' (index " + std::to_string(i) +
+                        ") is a PBR MASK or BLEND cutout with a source null, which is not supported";
+                return false;
+            }
+        }
     }
     // Homogeneous volumes switch off the modes whose state carries no medium, as Metal's UniformBuilder does: ReSTIR DI
     // and the hybrid render as baseline_emissive (MetalDirectLightMode), and ReSTIR GI, ReSTIR PT, path guiding and the
@@ -7864,8 +8176,6 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
         std::cerr << "Embree warning: svgfDenoise is ignored; SVGF reconstruction is not implemented." << std::endl;
     if (settings.mlBackendMode == PathTracer::RenderSettings::MlBackendMode::ReconstructionTiny)
         std::cerr << "Embree warning: mlBackendMode=reconstruction_tiny is ignored; tiny ML reconstruction is not implemented." << std::endl;
-    if (settings.enableMnee && settings.enableMneeSecondary)
-        std::cerr << "Embree warning: enableMneeSecondary is ignored; secondary environment delta chains are not implemented." << std::endl;
     // The RIS modes run Metal's plain RIS (directLightMode=ris) at every non-delta vertex: M = risCandidateCount
     // candidates over the suns and the mesh emitters, resampled by the shared direct-light target, the winner shaded
     // with W and balanced against BSDF hits on mesh emitters as M draws of the proposal (Metal's
@@ -7932,16 +8242,18 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
     }
     if (settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RestirDiRegirHybrid)
         std::cerr << "Embree warning: directLightMode=restir_di_regir_hybrid uses ordinary ReSTIR DI; the ReGIR component is not implemented." << std::endl;
-    // Metal headless switches ReSTIR DI to its explicit screen-space passes when restirDebug is on, unless
+    // Metal headless switches ReSTIR DI to its explicit stage on the wavefront when restirDebug is on, unless
     // PT_RESTIR_DI_VALIDATE_FUSED_REFERENCE is set or a homogeneous volume turns ReSTIR DI off (RenderLoop.mm,
-    // ExplicitRestirDiEnabled and HeadlessFusedRestirDiReferenceEnabled). Embree implements only the fused path.
+    // ExplicitRestirDiEnabled and HeadlessFusedRestirDiReferenceEnabled). Metal refuses explicit restir_di on the
+    // megakernel, and the hybrid there runs its integrated stage either way. Embree implements only the fused path.
     if (settings.restirDebugEnabled &&
         (settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RestirDi ||
          settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::RestirDiRegirHybrid) &&
         settings.volumeTransportMode != PathTracer::RenderSettings::VolumeTransportMode::Homogeneous &&
         !MetalEnvFlagEnabled("PT_RESTIR_DI_VALIDATE_FUSED_REFERENCE"))
-        std::cerr << "Embree warning: restirDebug selects Metal's explicit screen-space ReSTIR DI passes; Embree renders "
-                     "the fused per-sample path (Metal's default) instead, so the two backends can differ." << std::endl;
+        std::cerr << "Embree warning: restirDebug selects Metal's explicit ReSTIR DI stage on the wavefront (Metal "
+                     "refuses explicit restir_di on the megakernel); Embree renders the fused per-sample path (Metal's "
+                     "default) instead, so the two backends can differ." << std::endl;
 
     if (settings.restirPtMode == PathTracer::RenderSettings::RestirPtMode::EnhancedUnbiased ||
         settings.restirPtMode == PathTracer::RenderSettings::RestirPtMode::EnhancedBiased)
@@ -7984,6 +8296,11 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                       << separable << (separable == 1u ? " material takes" : " materials take")
                       << " its Lambert fallback instead." << std::endl;
         }
+    }
+    // Renderer token sssWalkRoulette: Embree runs Metal's walk roulette (SssRandomWalk), so it states the same cap, cap
+    // rule and firefly-clamp effects before the run as a Metal run does (headless prints these lines for Metal only).
+    for (const std::string& line : PathTracer::SubsurfaceWalkRouletteDiagnostics(settings)) {
+        std::cout << "[SSS] " << line << std::endl;
     }
     const auto* rectangles = scene.resources->rectanglesData();
     const uint32_t rectangleCount = scene.resources->rectangleCount();
@@ -8146,7 +8463,11 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
     const bool baselineDirectLight =
         settings.directLightMode == PathTracer::RenderSettings::DirectLightMode::BaselineEmissive;
     const bool sssRandomWalk = settings.sssMode == PathTracer::RenderSettings::SssMode::RandomWalk;
+    // The walk roulette's cap as Metal's sss_walk_roulette_cap computes it from the same settings; 0 with the renderer
+    // token sssWalkRoulette off (sssMaxSteps is then the walks' hard limit).
+    const uint32_t sssWalkRouletteCap = PathTracer::SubsurfaceWalkRouletteCap(settings);
     SssWalkStats sssWalkStats;
+    gO58Stats.reset();
     // UniformBuilder's hardwareExcludeMaxAttempts: how often one trace may skip an excluded hit (a shadow ray's shaded
     // triangle).
     const uint32_t hardwareExcludeAttempts = std::min(settings.hardwareExcludeRetries, 3u) + 1u;
@@ -8224,12 +8545,16 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
     std::atomic<uint64_t> approxShadowRayCount{0};
     std::atomic<uint64_t> volumeScatterEventCount{0};
     std::atomic<uint64_t> spectralCollapseCount{0};
+    // Path-ray alpha holes that used a depth because their trace had passed kPathAlphaHoleTraceLimit holes.
+    std::atomic<uint64_t> alphaHoleLimitCount{0};
     CFAbsoluteTime lastStatsPrint = renderStart;
     uint64_t lastStatsRayCount = 0;
 
     uint64_t throughputNanInfCount = 0;
     uint64_t radianceNanInfCount = 0;
     uint64_t clampEventCount = 0;
+    MneeEnvCounters mneeEnvCounters;
+    SpecNeeMneeCounters specNeeMneeCounters;
     HeadlessRenderOutput::MaterialMrDebugDump materialMrDebug{};
     bool materialMrDebugCaptured = false;
     HeadlessRenderOutput::DirectLightAuditDump directLightAudit{};
@@ -8452,10 +8777,13 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
         uint64_t tileThroughputNanInfCount = 0;
         uint64_t tileRadianceNanInfCount = 0;
         uint64_t tileClampEventCount = 0;
+        MneeEnvCounters tileMneeEnv;
+        SpecNeeMneeCounters tileSpecNeeMnee;
         uint64_t tilePathSegmentCount = 0;
         uint64_t tileShadowRayCount = 0;
         uint64_t tileVolumeScatterCount = 0;
         uint64_t tileSpectralCollapseCount = 0;
+        uint64_t tileAlphaHoleLimitCount = 0;
         uint64_t tileRisReuseVertexCount = 0;
         uint64_t tileRisReuseRejectedInvalidCount = 0;
         uint64_t tileRisReuseRejectedDepthCount = 0;
@@ -8497,6 +8825,9 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                                 rng,
                                                 debugPixel && s == 0);
                     RayCone rayCone = primaryCone;
+                    PrimaryRayDiff rayDiff = primaryRayDiff;
+                    bool rayDiffNormalized = false;
+                    bool pavilionSmoothDifferentials = true;
                     simd::float3 throughput = {1.0f, 1.0f, 1.0f};
                     simd::float3 radiance = {0.0f, 0.0f, 0.0f};
                     // Spectral transport: the path's wavelengths (one RNG draw, spectral mode only); channel j of the
@@ -8516,13 +8847,11 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                     // A delta scatter without a specular connection leaves the emitter hit
                     // or environment miss as the only estimator, so it takes full weight.
                     bool lastDeltaUnpaired = false;
-                    // Where the last real scatter left from, kept across alpha holes (MIS null events): the light
-                    // pdf of the next emitter hit is measured from there, as that vertex's NEE was.
-                    simd::float3 holeMisOrigin = simd_make_float3(0.0f, 0.0f, 0.0f);
-                    bool holeMisOriginValid = false;
-                    // After a source-opacity null the ray keeps its origin: the next trace starts at sourceNullMinT,
-                    // and the medium absorbs from segmentStartT, the null's distance (Metal's sourceOffset).
-                    float sourceNullMinT = -1.0f;
+                    // After an alpha hole or a source-opacity null the ray keeps its origin (rule P1 for holes): the
+                    // next trace starts at sameRayMinT, and the medium absorbs from segmentStartT, the hole's or the
+                    // null's distance (Metal's holeResumeT and sourceOffset). So the last real scatter, whose pdf the
+                    // next emitter hit's MIS measures from, is ray.origin.
+                    float sameRayMinT = -1.0f;
                     float segmentStartT = 0.0f;
                     bool previousMeshNeeEligible = false;
                     // ReSTIR DI estimated the primary vertex's mesh lights along the current
@@ -8578,56 +8907,136 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                     // hole's included (prevRec, compute_exclusion_indices), with trace_scene_hardware's re-trace.
                     HitInfo previousHit;
                     bool previousHitValid = false;
+                    // O58: the ray's origin (previousHit before the current hit), and the triangle of a path-level
+                    // alpha hole (rule P1) or source null that the next trace passes. Past either the next trace
+                    // excludes the origin and that triangle, as Metal's second exclusion slot (the wavefront's re-queue
+                    // serves both); before O58 it excluded the passed triangle alone.
+                    HitInfo rayOriginHit;
+                    bool rayOriginValid = false;
+                    ShadowExclusion pathLevelHole;
+                    bool pathLevelHolePending = false;
                     bool guidePending = true;  // the denoiser guides of this sample are not taken yet
-                    // Metal's camera ray and its PBR alpha pass-through ray keep kEpsilon (1e-3) as tMin under source
-                    // transport too (kernels.metal); bounce rays take the source epsilon.
+                    // Metal's camera ray keeps kEpsilon (1e-3) as tMin under source transport too (kernels.metal);
+                    // bounce rays take the source epsilon.
                     bool legacyRaySpawn = true;
-                    // A precise spawn (Metal's source-epsilon tMin) excludes only the previous triangle: a bounce from an
-                    // interface spawn (InterfaceSpawn), and the continuation of a source null.
+                    // A precise spawn (Metal's source-epsilon tMin): a bounce from an interface spawn (InterfaceSpawn),
+                    // which excludes only the previous triangle, and the continuation of a source null, which excludes
+                    // the ray's origin and the null surface (O58).
                     bool preciseRaySpawn = false;
-                    for (uint32_t depth = 0; depth < settings.maxDepth; ++depth) {
+                    // A path-ray alpha hole uses no depth, as on Metal: the hole's iteration gives its depth back
+                    // through depthAdvance. One limit on every backend (path_integrators.metal, alphaHoleTraceSkips;
+                    // the wavefront's intersect loop): kPathAlphaHoleTraceLimit holes per trace, that is between two
+                    // vertices that use a depth. The continuation loop below and the counted holes share it.
+                    uint32_t alphaHoleTraceSkips = 0u;
+                    uint32_t depthAdvance = 1u;
+                    for (uint32_t depth = 0; depth < settings.maxDepth; depth += depthAdvance) {
+                        if (depthAdvance != 0u) {
+                            alphaHoleTraceSkips = 0u;
+                        }
+                        depthAdvance = 1u;
                         ++tilePathSegmentCount;
                         HitInfo hit;
                         const float legacyPathMinT = kShadowSpawnMinT / std::max(simd::length(ray.direction), 1.0e-8f);
-                        const float pathMinT = sourceNullMinT >= 0.0f ? sourceNullMinT
+                        const float pathMinT = sameRayMinT >= 0.0f ? sameRayMinT
                                              : legacyRaySpawn ? legacyPathMinT
                                                               : (preciseRaySpawn ? SourceRayEpsilon() : kShadowSpawnMinT) /
                                                                     std::max(simd::length(ray.direction), 1.0e-8f);
-                        sourceNullMinT = -1.0f;
-                        bool hasHit = previousHitValid
-                            ? IntersectSceneExcludingShaded(sceneData, ray, pathMinT,
-                                                            ShadedTriangleExclusion(previousHit, hardwareExcludeAttempts),
-                                                            hit, /*shadowQuery=*/false,
-                                                            /*preciseSpawn=*/preciseRaySpawn && !legacyRaySpawn)
-                            : IntersectScene(sceneData, ray, hit, pathMinT);
-                        float intersectionMinT = kEpsilon;
-                        for (uint32_t alphaSkip = 0u; hasHit && alphaSkip < 64u; ++alphaSkip) {
+                        sameRayMinT = -1.0f;
+                        bool hasHit = false;
+                        if (pathLevelHolePending) {
+                            pathLevelHolePending = false;
+                            ShadowExclusion exclusion = previousHitValid
+                                ? ShadedTriangleExclusion(previousHit, hardwareExcludeAttempts)
+                                : ShadowExclusion{};
+                            exclusion.attempts = hardwareExcludeAttempts;
+                            exclusion.holeMesh = pathLevelHole.holeMesh;
+                            exclusion.holeTriangle = pathLevelHole.holeTriangle;
+                            exclusion.originSkips = &gO58Stats.pathOriginSkips;
+                            exclusion.usedUp = &gO58Stats.pathUsedUp;
+                            gO58Stats.pathHoleTraces.fetch_add(1u, std::memory_order_relaxed);
+                            hasHit = IntersectSceneExcludingShaded(sceneData, ray, pathMinT, exclusion, hit);
+                        } else {
+                            hasHit = previousHitValid
+                                ? IntersectSceneExcludingShaded(
+                                      sceneData, ray, pathMinT,
+                                      ShadedTriangleExclusion(previousHit, hardwareExcludeAttempts), hit)
+                                : IntersectScene(sceneData, ray, hit, pathMinT);
+                        }
+                        float intersectionMinT = pathMinT;
+                        // O67: in the global medium the trace also passes every counted hole, MASK and BLEND on a PBR
+                        // triangle, as Metal's megakernels (alpha_hole_in_medium_trace) and wavefront do, so the medium
+                        // takes the full segment to the next real hit and a ray that escapes takes none. A counted hole
+                        // keeps the counted branch's MIS bookkeeping below. A BLEND texel that keeps the surface sets
+                        // blendDecided, so the counted branch keeps the hit without a second draw. A PBR cutout with a
+                        // source null is refused at scene load (O97); this loop leaves one to the counted branch.
+                        bool blendDecided = false;
+                        while (hasHit && alphaHoleTraceSkips < kPathAlphaHoleTraceLimit) {
                             if (!materials || hit.primitiveType != GeometryType::Mesh ||
                                 hit.materialIndex >= materialCount) break;
                             const auto& cutoutMaterial = materials[hit.materialIndex];
-                            if ((cutoutMaterial.materialFlags &
+                            const float cutoutAlphaMode = cutoutMaterial.pbrExtras.w;
+                            const bool continuationCutout =
+                                (cutoutMaterial.materialFlags &
                                  (PathTracerShaderTypes::kMaterialFlagAlphaCutoutContinuation |
-                                  PathTracerShaderTypes::kMaterialFlagSingleScatterSpecular)) == 0u ||
-                                cutoutMaterial.pbrExtras.w <= 0.5f || cutoutMaterial.pbrExtras.w >= 1.5f) break;
-                            if (depth == 0u) {
-                                PopulateFirstHitUvGradients(hit, ray, primaryRayDiff,
-                                    (cutoutMaterial.materialFlags &
-                                     PathTracerShaderTypes::kMaterialFlagSingleScatterSpecular) != 0u);
+                                  PathTracerShaderTypes::kMaterialFlagSingleScatterSpecular)) != 0u &&
+                                cutoutAlphaMode > 0.5f && cutoutAlphaMode < 1.5f;
+                            const bool countedCutout = !continuationCutout && volumeMedium.enabled &&
+                                cutoutAlphaMode > 0.5f &&
+                                static_cast<uint32_t>(cutoutMaterial.typeEta.x) ==
+                                    static_cast<uint32_t>(PathTracerShaderTypes::MaterialType::PbrMetallicRoughness) &&
+                                !pt_shared::pbr_cutout_with_source_null(cutoutMaterial);
+                            if (!continuationCutout && !countedCutout) break;
+                            const bool singleScatterSpecular =
+                                (cutoutMaterial.materialFlags &
+                                 PathTracerShaderTypes::kMaterialFlagSingleScatterSpecular) != 0u;
+                            if (depth == 0u || (pavilionSmoothDifferentials && singleScatterSpecular)) {
+                                PopulateFirstHitUvGradients(hit, ray, rayDiff, singleScatterSpecular);
+                            } else {
+                                hit.hasIgehyGradients0 = false;
+                                hit.hasIgehyGradients1 = false;
                             }
                             const float footprint = SurfaceFootprintFromCone(
                                 RayConeWidthAtDistance(rayCone, hit.t), hit.normal, -ray.direction);
                             const auto resolvedCutout = ShadeMaterialForHit(sceneData, cutoutMaterial, hit,
                                 settings.debugNormalStrengthScale, footprint, settings.normalVarianceRoughness,
                                 settings.textureLodBias);
-                            if (!PathRayAlphaDiscards(resolvedCutout, rng)) break;
-                            // Metal traces again from the hole (advance_pavilion_alpha_visibility_ray) kEpsilon (1e-3)
-                            // past it, under source transport too, so nothing within that distance is reported.
-                            const float nextMinT = hit.t + legacyPathMinT;
-                            if (!std::isfinite(nextMinT) || nextMinT <= intersectionMinT) break;
+                            if (!PathRayAlphaDiscards(resolvedCutout, rng)) {
+                                blendDecided = countedCutout && cutoutAlphaMode >= 1.5f;
+                                break;
+                            }
+                            if (countedCutout && depth == 0u) {
+                                // The counted branch's null event for MIS: a hole before any scatter is unpaired.
+                                lastScatterWasDelta = true;
+                                lastDeltaUnpaired = true;
+                            }
+                            ++alphaHoleTraceSkips;
+                            // As Metal (rule P1), the next trace resumes one float past the hole on the same ray, with
+                            // the hole's triangle excluded, as Metal's intersect loops and shadow rays do. A planar
+                            // triangle meets the ray once, so the exclusion cannot hide a surface; it keeps a repeated
+                            // report of the hole from ending the loop and sending the hole to the counted path.
+                            // O58: the origin's triangle (the first trace's exclusion) stays excluded in the first
+                            // slot, with the hole in the second, so a ray past a hole cannot end on its own triangle.
+                            const float nextMinT = std::nextafter(std::max(hit.t, intersectionMinT),
+                                                                  std::numeric_limits<float>::infinity());
+                            if (!std::isfinite(nextMinT)) {
+                                // As Metal sets pathHit = false: no trace past the hole, so the path takes the miss
+                                // branch below.
+                                hasHit = false;
+                                break;
+                            }
                             intersectionMinT = nextMinT;
+                            ShadowExclusion holeExclusion = previousHitValid
+                                ? ShadedTriangleExclusion(previousHit, hardwareExcludeAttempts)
+                                : ShadowExclusion{};
+                            holeExclusion.attempts = hardwareExcludeAttempts;
+                            holeExclusion.holeMesh = hit.meshIndex;
+                            holeExclusion.holeTriangle = hit.primitiveIndex;
+                            holeExclusion.originSkips = &gO58Stats.pathOriginSkips;
+                            holeExclusion.usedUp = &gO58Stats.pathUsedUp;
+                            gO58Stats.pathHoleTraces.fetch_add(1u, std::memory_order_relaxed);
                             // Preserve origin, t, cone/differentials, depth, PDF,
                             // and RNG: a MASK hole is visibility, not scattering.
-                            hasHit = IntersectScene(sceneData, ray, hit, intersectionMinT);
+                            hasHit = IntersectSceneExcludingShaded(sceneData, ray, intersectionMinT, holeExclusion, hit);
                         }
                         if (!hasHit) {
                             if (showMaterial) break;
@@ -8659,6 +9068,8 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                             addContribution(contribution);
                             break;
                         }
+                        rayOriginHit = previousHit;
+                        rayOriginValid = previousHitValid;
                         previousHit = hit;
                         previousHitValid = true;
 
@@ -8735,16 +9146,17 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                     previousMeshNeeEligible = false;
                                     previousRestirDiCovered = false;
                                     primaryVertexScattered = true;
+                                    pavilionSmoothDifferentials = false;
                                     lastBsdfPdf = std::max(phasePdf, 1.0e-6f);
                                     lastScatterWasVolume = true;
                                     lastVolumeRectNee = volumeRectNee;
                                     legacyRaySpawn = false;
                                     preciseRaySpawn = false;
-                                    holeMisOriginValid = false;
                                     previousHitValid = false;
                                     segmentStartT = 0.0f;
                                     ray.origin = scatterPoint + phaseDir * 1.0e-4f;
                                     ray.direction = phaseDir;
+                                    ray.unnormalizedDirection = phaseDir;
                                     continue;
                                 }
                             }
@@ -8763,10 +9175,14 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                         segmentStartT = 0.0f;
 
                         uint32_t matIndex = std::min(hit.materialIndex, materialCount - 1);
-                        if (depth == 0u) {
-                            PopulateFirstHitUvGradients(hit, ray, primaryRayDiff,
-                                (materials[matIndex].materialFlags &
-                                 PathTracerShaderTypes::kMaterialFlagSingleScatterSpecular) != 0u);
+                        const bool singleScatterSpecular =
+                            (materials[matIndex].materialFlags &
+                             PathTracerShaderTypes::kMaterialFlagSingleScatterSpecular) != 0u;
+                        if (depth == 0u || (pavilionSmoothDifferentials && singleScatterSpecular)) {
+                            PopulateFirstHitUvGradients(hit, ray, rayDiff, singleScatterSpecular);
+                        } else {
+                            hit.hasIgehyGradients0 = false;
+                            hit.hasIgehyGradients1 = false;
                         }
                         float surfaceFootprintWorld =
                             SurfaceFootprintFromCone(RayConeWidthAtDistance(rayCone, hit.t),
@@ -8784,32 +9200,39 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                                 settings.debugDisableOrmTexture,
                                                 &debugMetallic, &debugRoughness, &debugAO);
                         // Metal's source opacity on a path ray (resolve_surface_material, and the wavefront's source
-                        // null in kernels.metal): the ray passes the surface with probability 1 - opacity. As an alpha
-                        // hole, the pass consumes a depth and is a null event for MIS. The ray keeps its origin and line,
-                        // resumes just past the hit (source_forward_min_t) without the hit triangle, and stays in its
-                        // medium, which absorbs from the hit on.
+                        // null in kernels.metal): the ray passes the surface with probability 1 - opacity. Unlike an
+                        // alpha hole, the pass uses a depth; like one, it is a null event for MIS. The ray keeps its
+                        // origin and line, resumes just past the hit (source_forward_min_t) with its origin's triangle
+                        // and the hit triangle excluded (O58, as the wavefront's re-queue of a source null), and stays
+                        // in its medium, which absorbs from the hit on.
                         if (pt_shared::source_has_opacity(materials[matIndex]) &&
                             rng.nextFloat() >= SourceOpacity(sceneData, materials[matIndex], hit)) {
                             if (depth == 0u) {
                                 lastScatterWasDelta = true;
                                 lastDeltaUnpaired = true;
                             }
-                            if (!holeMisOriginValid) {
-                                holeMisOrigin = ray.origin;
-                                holeMisOriginValid = true;
-                            }
-                            sourceNullMinT = SourceForwardMinT(ray, hit.t, SourceRayEpsilon());
+                            sameRayMinT = SourceForwardMinT(ray, hit.t, SourceRayEpsilon());
                             segmentStartT = hit.t;
                             legacyRaySpawn = false;
                             preciseRaySpawn = true;
+                            // O58: the next trace keeps the ray's origin excluded, with the null surface's triangle in
+                            // the second slot (none for a sphere or rectangle, as compute_exclusion_indices).
+                            previousHit = rayOriginHit;
+                            previousHitValid = rayOriginValid;
+                            pathLevelHole.holeMesh = hit.primitiveType == GeometryType::Mesh
+                                ? hit.meshIndex : std::numeric_limits<uint32_t>::max();
+                            pathLevelHole.holeTriangle = hit.primitiveType == GeometryType::Mesh
+                                ? hit.primitiveIndex : std::numeric_limits<uint32_t>::max();
+                            pathLevelHolePending = true;
                             continue;
                         }
-                        // Metal alpha-tests path rays on PBR triangles only.
+                        // Metal alpha-tests path rays on PBR triangles only. A BLEND texel that the trace in the medium
+                        // kept (blendDecided) is kept without a second draw.
                         if (hit.primitiveType == GeometryType::Mesh &&
                             static_cast<uint32_t>(material.typeEta.x) ==
                                 static_cast<uint32_t>(PathTracerShaderTypes::MaterialType::PbrMetallicRoughness) &&
-                            PathRayAlphaDiscards(material, rng)) {
-                            // As on Metal, the hole consumes a depth but is a null event for MIS: the last real
+                            !blendDecided && PathRayAlphaDiscards(material, rng)) {
+                            // As on Metal, the hole is a null event for MIS: the last real
                             // vertex's BSDF pdf, delta flags and origin stay, so the next emitter hit or miss takes the
                             // BSDF side of the balance heuristic whose light side that vertex's NEE (its alpha-aware
                             // shadow ray passes the same MASK hole, and a BLEND texel with the path's probability
@@ -8818,12 +9241,27 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                 lastScatterWasDelta = true;
                                 lastDeltaUnpaired = true;
                             }
-                            if (!holeMisOriginValid) {
-                                holeMisOrigin = ray.origin;
-                                holeMisOriginValid = true;
+                            // A hole is visibility, not a vertex (rule P1, as on Metal): the path resumes one float
+                            // past it on the same ray, with its cone and differential, so the next hit's t and texture
+                            // footprint count from the last real vertex, and the medium absorbs from the hole on.
+                            sameRayMinT = std::nextafter(hit.t, std::numeric_limits<float>::infinity());
+                            segmentStartT = hit.t;
+                            // O58: the next trace keeps the ray's origin excluded, with this hole in the second slot.
+                            previousHit = rayOriginHit;
+                            previousHitValid = rayOriginValid;
+                            pathLevelHole.holeMesh = hit.meshIndex;
+                            pathLevelHole.holeTriangle = hit.primitiveIndex;
+                            pathLevelHolePending = true;
+                            // A hole is not a scattering event, so it uses no depth: the path keeps all its bounces,
+                            // and the hit behind a hole at the camera stays at depth 0. The hole past the trace's
+                            // kPathAlphaHoleTraceLimit uses a depth, is counted, and starts the count again, so the
+                            // loop stays bounded. A path that reaches the limit loses that bounce: a bias, reported.
+                            if (alphaHoleTraceSkips < kPathAlphaHoleTraceLimit) {
+                                ++alphaHoleTraceSkips;
+                                depthAdvance = 0u;
+                            } else {
+                                ++tileAlphaHoleLimitCount;
                             }
-                            ray.origin = LegacyOffsetRayOrigin(hit, ray.direction);
-                            legacyRaySpawn = true;
                             continue;
                         }
                         if ((material.materialFlags & PathTracerShaderTypes::kMaterialFlagBlackBackFace) != 0u &&
@@ -8837,7 +9275,14 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                             else radiance = simd_make_float3(debugAO, debugAO, debugAO);
                             break;
                         }
-                        if (settings.debugDisableAO) material.pbrParams.z = 1.0f;
+                        // The glTF occlusion texture scales the PBR diffuse lobe at every vertex except the camera hit
+                        // under debugAoIndirectOnly (on by default), as Metal's diffuseOcclusion: the megakernel's two
+                        // trace paths (path_integrators.metal, after the occlusion sample) and the wavefront
+                        // (material_access.metal). A subsurface walk's exit vertex is Lambertian or plastic here and
+                        // never reads it, as Metal's diffuseOcclusion = 1 there.
+                        if (settings.debugDisableAO || (settings.debugAoIndirectOnly && depth == 0u)) {
+                            material.pbrParams.z = 1.0f;
+                        }
                         RegularizeDielectricMaterial(material, hit.frontFace, pathMaxRoughness);
                         uint32_t type = static_cast<uint32_t>(material.typeEta.x);
                         // Metal marks a double-sided PBR triangle two-sided when it shades it (path_integrators.metal,
@@ -8906,14 +9351,19 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                     lastScatterWasDelta = true;
                                     lastDeltaUnpaired = true;
                                 }
-                                if (!holeMisOriginValid) {
-                                    holeMisOrigin = ray.origin;
-                                    holeMisOriginValid = true;
-                                }
-                                sourceNullMinT = SourceForwardMinT(ray, hit.t, SourceRayEpsilon());
+                                sameRayMinT = SourceForwardMinT(ray, hit.t, SourceRayEpsilon());
                                 segmentStartT = hit.t;
                                 legacyRaySpawn = false;
                                 preciseRaySpawn = true;
+                                // O58: as the source-opacity pass above, the next trace keeps the ray's origin
+                                // excluded, with the sheet's triangle in the second slot.
+                                previousHit = rayOriginHit;
+                                previousHitValid = rayOriginValid;
+                                pathLevelHole.holeMesh = hit.primitiveType == GeometryType::Mesh
+                                    ? hit.meshIndex : std::numeric_limits<uint32_t>::max();
+                                pathLevelHole.holeTriangle = hit.primitiveType == GeometryType::Mesh
+                                    ? hit.primitiveIndex : std::numeric_limits<uint32_t>::max();
+                                pathLevelHolePending = true;
                                 continue;
                             }
                             material.sourceFresnel.z = 2.0f;
@@ -8989,6 +9439,7 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                             directLightAudit.baseColor = MaterialBaseColor(material);
                             directLightAudit.roughness = MaterialRoughness(material);
                             directLightAudit.baseColorTextureIndex = material.textureIndices0.x;
+                            directLightAudit.baseColorLodAvailable = true;
                             directLightAudit.baseColorLod = 0.0f;
                             auto baseTexIt = sceneData.materialTextures.find(material.textureIndices0.x);
                             if (baseTexIt != sceneData.materialTextures.end() && hit.hasUv) {
@@ -8997,16 +9448,44 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                                                   material.textureUvSet0.x,
                                                                   material.textureTransform0,
                                                                   material.textureTransform1);
-                                directLightAudit.baseColorLod =
-                                    ((material.materialFlags & PathTracerShaderTypes::kMaterialFlagForceBaseColorMip0) != 0u)
-                                        ? 0.0f
-                                        : TextureLodWithFallback(baseTexIt->second,
-                                                                 baseCtx.hasIgehyGradients,
-                                                                 baseCtx.dUVdx,
-                                                                 baseCtx.dUVdy,
-                                                                 baseCtx.uvPerWorld,
-                                                                 surfaceFootprintWorld,
-                                                                 settings.textureLodBias);
+                                constexpr uint32_t kPbrMaterialType =
+                                    static_cast<uint32_t>(PathTracerShaderTypes::MaterialType::PbrMetallicRoughness);
+                                const bool baseColorCoverageAtMip0 =
+                                    static_cast<uint32_t>(material.typeEta.x) == kPbrMaterialType &&
+                                    material.pbrExtras.w > 0.5f;
+                                const bool forceBaseColorMip0 =
+                                    (material.materialFlags & PathTracerShaderTypes::kMaterialFlagForceBaseColorMip0) != 0u;
+                                // The level the shading reads: mip 0 where no ray differentials exist, when the sampler
+                                // has no mip filtering, and for PBR MASK or BLEND base colour (see the base-colour
+                                // sample in the shading). Under kMaterialFlagForceBaseColorMip0 the fallback LOD is 0,
+                                // but when gradients are active and anisotropy is enabled SampleCpuTextureAnisotropic
+                                // still takes the gradient sample first.
+                                if (!baseCtx.hasIgehyGradients ||
+                                    baseColorCoverageAtMip0 ||
+                                    CpuTextureMipModeFor(baseTexIt->second) == CpuTextureMipMode::None) {
+                                    directLightAudit.baseColorLod = 0.0f;
+                                } else if (forceBaseColorMip0) {
+                                    float gradientLod = 0.0f;
+                                    const float gradScale = std::exp2(settings.textureLodBias);
+                                    if (CpuTextureAnisotropyEnabled(baseTexIt->second) &&
+                                        TextureLodFromGradients(baseTexIt->second,
+                                                                baseCtx.dUVdx * gradScale,
+                                                                baseCtx.dUVdy * gradScale,
+                                                                gradientLod)) {
+                                        directLightAudit.baseColorLod = gradientLod;
+                                    } else {
+                                        directLightAudit.baseColorLod = 0.0f;
+                                    }
+                                } else {
+                                    directLightAudit.baseColorLod =
+                                        TextureLodWithFallback(baseTexIt->second,
+                                                               baseCtx.hasIgehyGradients,
+                                                               baseCtx.dUVdx,
+                                                               baseCtx.dUVdy,
+                                                               baseCtx.uvPerWorld,
+                                                               surfaceFootprintWorld,
+                                                               settings.textureLodBias);
+                                }
                             }
                             directLightAudit.entries.clear();
                             directLightAudit.entries.reserve(rectLightCount);
@@ -9218,7 +9697,7 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                             emission = MaterialBaseColor(material) * 16.0f;
                         }
 
-                        const simd::float3 misOrigin = holeMisOriginValid ? holeMisOrigin : ray.origin;
+                        const simd::float3 misOrigin = ray.origin;
                         if ((simd::dot(emission, emission) > 0.0f) && (hit.frontFace || hit.twoSided)) {
                             if (type == static_cast<uint32_t>(PathTracerShaderTypes::MaterialType::DiffuseLight)) {
                                 float misWeight = 1.0f;
@@ -9394,8 +9873,11 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                             if (runWalk) {
                                 HitInfo exitHit;
                                 simd::float3 walkWeight = Splat3(0.0f);
+                                // An exit's weight carries the roulette's n / K into the throughput, as on Metal, so
+                                // ClampPathThroughput acts on it at the bounce as clamp_path_throughput does.
                                 const SssWalkOutcome outcome =
-                                    SssRandomWalk(sceneData, material, hit, settings.sssMaxSteps, rng, exitHit, walkWeight);
+                                    SssRandomWalk(sceneData, material, hit, settings.sssMaxSteps, sssWalkRouletteCap,
+                                                  rng, exitHit, walkWeight);
                                 sssWalkStats.note(matIndex, outcome);
                                 if (outcome != SssWalkOutcome::Exit) {
                                     break;
@@ -9473,9 +9955,10 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                         // ReSTIR DI at the primary surface (the first one the path scatters from, so one reached
                         // through alpha cutouts too), as Metal renders it by default: the fused shader path, which
                         // headless and GUI runs use unless restirDebug or PT_ENABLE_INTERACTIVE_EXPLICIT_RESTIR_DI
-                        // selects the explicit screen-space passes (RenderLoop.mm). One reservoir over the sun and the
-                        // mesh lights (Metal's emissive primitives; rect lights and the environment keep their own
-                        // NEE, restir_di_make_provider_set) at this sample's own hit; its winner is shaded with
+                        // selects the wavefront's explicit stage (RenderLoop.mm; the hybrid on the megakernel runs its
+                        // integrated stage either way). One reservoir over the sun and the mesh lights (Metal's
+                        // emissive primitives; rect lights and the environment keep their own NEE,
+                        // restir_di_make_provider_set) at this sample's own hit; its winner is shaded with
                         // W = wSum / (M * p_hat) and one shadow ray (path_integrators.metal, RIS winner shading).
                         // Plain RIS (the RIS modes) runs the same reservoir and winner shading at every non-delta
                         // vertex, with the plain-RIS MIS weight against BSDF hits on mesh emitters.
@@ -10015,7 +10498,7 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                 envShadowRay.direction = envSample.direction;
                                 HitInfo envShadowHit;
                                 SourceOpacityShadow opacityShadow{.transmission = 1.0f, .bounce = depth + 1u, .maxDepth = settings.maxDepth};
-                                if (!IntersectSceneSkippingAlpha(sceneData,
+                                bool envConnected = !IntersectSceneSkippingAlpha(sceneData,
                                                                  envShadowRay,
                                                                  std::numeric_limits<float>::infinity(),
                                                                  materials,
@@ -10023,22 +10506,17 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                                                  settings.debugNormalStrengthScale,
                                                                  ShadedTriangleExclusion(hit, hardwareExcludeAttempts),
                                                                  envShadowHit, false,
-                                SourceShadowActive() ? &opacityShadow : nullptr, &material)) {
+                                SourceShadowActive() ? &opacityShadow : nullptr, &material);
+                                if (envConnected) {
+                                    BsdfEval bsdfEval = EvaluateBsdf(material, hit.position, shadingNormal, wo, envSample.direction, clampParams);
+                                    bool cutoutBackLightUnsampled = ApplyTwoSidedAlphaCutoutDiffuseFallback(material, hit, shadingNormal,
+                                                                                                            envSample.direction, bsdfEval);
                                     simd::float3 envRadiance = SpectralRadianceToChannels(
                                         SampleEnvironment(*envPtr,
                                                           envSample.direction,
                                                           settings.environmentRotation,
                                                           settings.environmentIntensity),
                                         spectral);
-                                BsdfEval bsdfEval = EvaluateBsdf(material,
-                                                                 hit.position,
-                                                                 shadingNormal,
-                                                                 wo,
-                                                                 envSample.direction,
-                                                                 clampParams);
-                                const bool cutoutBackLightUnsampled =
-                                    ApplyTwoSidedAlphaCutoutDiffuseFallback(material, hit, shadingNormal, envSample.direction,
-                                                                            bsdfEval);
                                     if (!bsdfEval.isDelta && bsdfEval.pdf > 0.0f) {
                                         float weight = envSample.pdf / (envSample.pdf + NeeMisBsdfPdf(bsdfEval, cutoutBackLightUnsampled));
                                         if ((material.materialFlags & (PathTracerShaderTypes::kMaterialFlagSingleScatterSpecular |
@@ -10419,10 +10897,14 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                            bsdfSample.mediumEvent <= 0 &&
                                            specDirectionValid &&
                                            !mneeEligible;
+                    if (mneeEligible) {
+                        ++tileSpecNeeMnee.mneeEligible;  // Metal's mneeEligibleCount
+                    }
 
                     // The four delta-direction visibility rays below pass no shadow exclusion. After a transmission
-                    // Metal excludes the shaded mesh without its triangle, which skips at most a hit within kEpsilon
-                    // (1e-3) of the origin, and its 1e-3 minimum distance leaves no such hit.
+                    // Metal passes the shaded mesh without its triangle. Since #253 that exclusion skips no hit; only
+                    // the hardware-only near-mesh rejection reads it (visibility.metal), and that rule has no Embree
+                    // counterpart (it makes hardware tracing match software tracing).
                     if (specNeeEligible && envSampling) {
                         simd::float3 neeDir = simd::normalize(bsdfSample.direction);
                         Ray neeVisibilityRay;
@@ -10454,6 +10936,9 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                             // light strategy's MIS share and the continuation's environment miss
                             // takes bsdfPdf / (bsdfPdf + envPdf), so the two sum to one.
                             simd::float3 neeContribution = bsdfSample.weight * envColor * misWeight;
+                            if (IsFinite(neeContribution)) {
+                                ++tileSpecNeeMnee.specNeeEnvAdded;
+                            }
                             addContribution(neeContribution);
                         }
                     }
@@ -10492,12 +10977,16 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                 simd::float3 neeContribution = bsdfSample.weight * rectHit.emission * misWeight;
                                 // Delta-direction connection to a rect light: transmittance over the connection.
                                 neeContribution *= VolumeSurfaceNeeTransmittance(volumeMedium, lightHit.t, false);
+                                if (IsFinite(neeContribution)) {
+                                    ++tileSpecNeeMnee.specNeeRectAdded;
+                                }
                                 addContribution(neeContribution);
                             }
                         }
                     }
 
                     if (mneeEligible && envSampling) {
+                        ++tileMneeEnv.attempt;  // Metal's mneeEnvAttemptCount at the delta bounce
                         simd::float3 mneeDir = simd::normalize(bsdfSample.direction);
                         ++tileShadowRayCount;
 	                        Ray mneeVisibilityRay;
@@ -10527,6 +11016,10 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                             // Delta direction, not an environment sample: MIS share only, no
                             // 1/envPdf (the continuation's environment miss takes the complement).
                             simd::float3 mneeContribution = bsdfSample.weight * envColor * misWeight;
+                            if (IsFinite(mneeContribution)) {
+                                ++tileMneeEnv.added;
+                                tileSpecNeeMnee.countMneeContribution(mneeContribution);
+                            }
                             addContribution(mneeContribution);
                         }
                     }
@@ -10565,6 +11058,10 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                                 // (the continuation's emitter hit takes the complement).
                                 simd::float3 mneeContribution = bsdfSample.weight * rectHit.emission * misWeight;
                                 mneeContribution *= VolumeSurfaceNeeTransmittance(volumeMedium, lightHit.t, false);
+                                if (IsFinite(mneeContribution)) {
+                                    ++tileSpecNeeMnee.mneeRectAdded;
+                                    tileSpecNeeMnee.countMneeContribution(mneeContribution);
+                                }
                                 addContribution(mneeContribution);
                             }
                         }
@@ -10641,10 +11138,14 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
 
                         legacyRaySpawn = false;
                         preciseRaySpawn = InterfaceSpawn(&material);
-                        holeMisOriginValid = false;
                         lastScatterWasVolume = false;
+                        if (pavilionSmoothDifferentials) {
+                            pavilionSmoothDifferentials = PropagatePavilionPlanarDeltaDifferentials(
+                                rayDiff, rayDiffNormalized, ray, hit, material, bsdfSample);
+                        }
                         ray.origin = SpawnOrigin(hit, bsdfSample.direction, &material);
                         ray.direction = bsdfSample.direction;
+                        ray.unnormalizedDirection = bsdfSample.direction;
 
                         if (settings.enableRussianRoulette && depth >= 5) {
                             float rrProb = std::clamp(maxComp, 0.05f, 0.95f);
@@ -10712,10 +11213,13 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
             throughputNanInfCount += tileThroughputNanInfCount;
             radianceNanInfCount += tileRadianceNanInfCount;
             clampEventCount += tileClampEventCount;
+            mneeEnvCounters.add(tileMneeEnv);
+            specNeeMneeCounters.add(tileSpecNeeMnee);
             approxPathSegmentCount.fetch_add(tilePathSegmentCount, std::memory_order_relaxed);
             approxShadowRayCount.fetch_add(tileShadowRayCount, std::memory_order_relaxed);
             volumeScatterEventCount.fetch_add(tileVolumeScatterCount, std::memory_order_relaxed);
             spectralCollapseCount.fetch_add(tileSpectralCollapseCount, std::memory_order_relaxed);
+            alphaHoleLimitCount.fetch_add(tileAlphaHoleLimitCount, std::memory_order_relaxed);
             risReuseVertexCount.fetch_add(tileRisReuseVertexCount, std::memory_order_relaxed);
             risReuseRejectedInvalidCount.fetch_add(tileRisReuseRejectedInvalidCount, std::memory_order_relaxed);
             risReuseRejectedDepthCount.fetch_add(tileRisReuseRejectedDepthCount, std::memory_order_relaxed);
@@ -10798,6 +11302,18 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
                   << (volumeMedium.nee ? "on" : "off") << ")" << std::endl;
     }
 
+    {
+        const auto n = [](const std::atomic<uint64_t>& c) { return c.load(std::memory_order_relaxed); };
+        std::cout << "[EmbreeO58] origin kept excluded past alpha holes and source nulls: path traces past a hole "
+                  << n(gO58Stats.pathHoleTraces) << ", origin skips " << n(gO58Stats.pathOriginSkips)
+                  << ", attempts used up " << n(gO58Stats.pathUsedUp) << "; shadow rays past a hole "
+                  << n(gO58Stats.shadowHoleRays) << ", origin skips " << n(gO58Stats.shadowOriginSkips)
+                  << ", attempts used up " << n(gO58Stats.shadowUsedUp) << std::endl;
+        std::cout << "[EmbreeO61] origin kept excluded past source passes: shadow rays past a source pass "
+                  << n(gO58Stats.shadowSourceRays) << ", origin skips " << n(gO58Stats.shadowSourceOriginSkips)
+                  << ", attempts used up " << n(gO58Stats.shadowSourceUsedUp) << std::endl;
+    }
+
     CFAbsoluteTime renderEnd = CFAbsoluteTimeGetCurrent();
 
     out.linearRGB = std::move(linearRGB);
@@ -10814,6 +11330,9 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
     out.performance.integrationDispatchCount = targetSamples;
     out.performance.totalComputeDispatchCount = out.performance.integrationDispatchCount;
     out.performance.sssMaxSteps = settings.sssMaxSteps;
+    // As MetalRenderer::runtimeStatsSnapshot: the token and its cap, for the sss_walk metadata and the [SSS] lines.
+    out.performance.sssWalkRoulette = settings.sssWalkRoulette;
+    out.performance.sssWalkRouletteCap = sssWalkRouletteCap;
     for (uint32_t m = 0; m < PathTracerShaderTypes::kMaxMaterials; ++m) {
         const size_t base = static_cast<size_t>(m) * PathTracerShaderTypes::kSssWalkStatCount;
         if (sssWalkStats.counts[base + PathTracerShaderTypes::kSssWalkStatWalks].load() == 0u) {
@@ -10831,7 +11350,15 @@ bool EmbreeHeadlessRenderer::render(const HeadlessScene& scene,
     out.pbrMetrics.throughputNanInfCount = throughputNanInfCount;
     out.pbrMetrics.radianceNanInfCount = radianceNanInfCount;
     out.pbrMetrics.clampEventCount = clampEventCount;
+    out.pbrMetrics.mneeEnvAttemptCount = mneeEnvCounters.attempt;
+    out.pbrMetrics.mneeEnvAddedCount = mneeEnvCounters.added;
+    out.pbrMetrics.specNeeEnvAddedCount = specNeeMneeCounters.specNeeEnvAdded;
+    out.pbrMetrics.specNeeRectAddedCount = specNeeMneeCounters.specNeeRectAdded;
+    out.pbrMetrics.mneeEligibleCount = specNeeMneeCounters.mneeEligible;
+    out.pbrMetrics.mneeRectAddedCount = specNeeMneeCounters.mneeRectAdded;
+    out.pbrMetrics.mneeContributionCount = specNeeMneeCounters.mneeContribution;
     out.pbrMetrics.restirGiCandidateCount = restirGiCandidateCount.load(std::memory_order_relaxed);
+    out.pbrMetrics.alphaHoleLimitCount = alphaHoleLimitCount.load(std::memory_order_relaxed);
     out.pbrMetrics.restirGiReservoirUpdateCount =
         restirGiReservoirUpdateCount.load(std::memory_order_relaxed);
     out.pbrMetrics.restirGiAcceptCount = restirGiAcceptCount.load(std::memory_order_relaxed);

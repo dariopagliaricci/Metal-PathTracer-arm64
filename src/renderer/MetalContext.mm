@@ -11,12 +11,15 @@ bool MetalContext::initialize(NSWindowHandle window, bool headless) {
     m_window = window;
 
     // Create Metal device
+    // This file is built without ARC. Both calls return +1 references: the context owns the device (released in
+    // shutdown), and the device array is released once its first device is retained.
     m_device = MTLCreateSystemDefaultDevice();
     if (!m_device) {
         NSArray<id<MTLDevice>>* devices = MTLCopyAllDevices();
         if ([devices count] > 0) {
-            m_device = devices[0];
+            m_device = [devices[0] retain];
         }
+        [devices release];
         if (!m_device) {
             NSLog(@"Metal is not supported on this device");
             return false;
@@ -130,7 +133,10 @@ void MetalContext::shutdown() {
         m_view = nil;
     }
 
+    // +1 references from newCommandQueue and from initialize; nil alone leaked one queue per renderer.
+    [m_queue release];
     m_queue = nil;
+    [m_device release];
     m_device = nil;
     m_window = nil;
     m_supportsRaytracing = false;

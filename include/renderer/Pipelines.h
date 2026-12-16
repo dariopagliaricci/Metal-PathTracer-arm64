@@ -16,6 +16,12 @@ class MetalContext;
 /// sources from ..."), or empty before the first shader load.
 std::string ResolvedShaderDirectory();
 
+/// Test only: the software megakernel samples per frame that PT_TEST_SWRT_SAMPLES_PER_FRAME asks for, 0 when it is
+/// unset or not a number (read once). RenderLoop::encodeIntegration runs min(requested, this) software samples per
+/// frame (one when 0; headless batches the same number), and the software integrate pipeline compiles its sample loop
+/// only when this is above 1 (function constant 3, shaders/tracing/integrator_kernels.metal).
+uint32_t TestSoftwareMegakernelSamplesPerFrame();
+
 /// Manages all Metal pipeline states and shader compilation
 /// Handles shader source loading, compilation, and pipeline state object creation
 class Pipelines {
@@ -50,7 +56,8 @@ public:
     };
 
     Pipelines() = default;
-    ~Pipelines() = default;
+    // Defined in Pipelines.mm: stops a background build that outlives this object (cancelBackgroundBuild).
+    ~Pipelines();
     
     // Non-copyable
     Pipelines(const Pipelines&) = delete;
@@ -96,6 +103,43 @@ public:
     /// calls it once a frame is on screen), so a later executor or feature switch finds them ready. Starts once; with
     /// wavefrontFirst (also on a later call), the shade pipelines come before the integrate ones still left.
     void buildIntegrateVariantsInBackground(bool wavefrontFirst = false) const;
+    /// Which shade pipeline the background build takes first when it takes the shade pipelines first: the
+    /// default-features direct-surface one (a direct-surface frame with every research and debug gate off needs only
+    /// it), or the general ones (gates on, or the resolved surface shaded). The latest call wins, before or after the
+    /// build has started.
+    void preferDefaultFeaturesShade(bool preferDefault) const;
+    /// Whether a megakernel integrate variant (0 software, 1 hardware, 2 hardware with default features: the numbers
+    /// RenderLoop selects them by) is not built yet and can still be built, without building it: fetching it now
+    /// would wait for its compile. False once it is built, when its build failed (fetching it then logs the error and
+    /// stops the run, as before) or when the device cannot run it.
+    bool integrateVariantPending(int variant) const;
+    /// Whether any megakernel integrate variant is pending (integrateVariantPending), without choosing one. When none
+    /// is, a megakernel frame has nothing to wait for, so the window skips selecting its variant, which builds the
+    /// frame's uniforms once more (RenderLoop::megakernelIntegrateVariant).
+    bool integrateVariantsPending() const;
+    /// Whether the build of this megakernel integrate variant failed (its error is logged). A frame that fetches it
+    /// logs the error again and stops the run.
+    bool integrateVariantFailed(int variant) const;
+    /// The background build takes this integrate variant next, after the variant compiling now, and starts if it has
+    /// not. The window calls it instead of fetching a pending variant, so that its thread never waits for a compile
+    /// (it shows the UI meanwhile). The latest call wins.
+    void buildIntegrateVariantFirst(int variant) const;
+    /// Withdraws the request of buildIntegrateVariantFirst: the background build goes on in its default order. The
+    /// window calls it when a frame waits on no integrate variant (a shade wait, or a path frame), so that an
+    /// earlier frame's request does not keep the loop picking that variant first.
+    void clearPreferredIntegrate() const;
+    /// The integrate variant's name in the pipeline logs, with its Pipelines object and library.
+    std::string integrateVariantLabel(int variant) const;
+    /// Pauses or resumes the background build between two variants (a variant compiling now finishes first). The
+    /// window has two Pipelines objects; it pauses the one its scene does not use while the other one still has
+    /// variants to build, so the two background builds do not compete for the compiler. Logged on each change.
+    void setBackgroundBuildPaused(bool paused) const;
+    /// True when no integrate or shade variant this device supports is left to build (each is built or failed).
+    bool backgroundBuildComplete() const;
+    /// True once buildIntegrateVariantsInBackground has been called. That call starts the background build, or starts
+    /// none when every variant this device supports is already built. From then on the wavefront shade fetches that
+    /// do not wait (wavefrontShadeDefaultFeatures, wavefrontShadeResolvedDefaultFeatures) never compile.
+    bool backgroundBuildStarted() const;
     MTLComputePipelineStateHandle wavefrontReset() const { return m_wavefrontResetPipeline; }
     MTLComputePipelineStateHandle wavefrontBuildDispatchArgs() const { return m_wavefrontBuildDispatchArgsPipeline; }
     MTLComputePipelineStateHandle wavefrontCompactQueue() const { return m_wavefrontCompactQueuePipeline; }
@@ -122,7 +166,13 @@ public:
     /// folded to 0, as the hardware megakernel's): built on first use without waiting on another build; nil when that
     /// build is busy or failed (the caller keeps the general shade pipeline).
     MTLComputePipelineStateHandle wavefrontShadeDefaultFeatures() const;
+    /// Whether the default-features direct-surface shade pipeline is built, or failed to build, without building it.
+    bool wavefrontShadeDefaultFeaturesReady() const;
+    bool wavefrontShadeDefaultFeaturesFailed() const;
     MTLComputePipelineStateHandle wavefrontShadeResolvedDefaultFeatures() const;
+    /// Whether the default-features resolved-surface shade pipeline is built, or failed to build, without building it.
+    bool wavefrontShadeResolvedDefaultFeaturesReady() const;
+    bool wavefrontShadeResolvedDefaultFeaturesFailed() const;
     MTLComputePipelineStateHandle wavefrontShadeIndirectProbe() const { return m_wavefrontShadeIndirectProbePipeline; }
     MTLComputePipelineStateHandle wavefrontShadeSurfaceProbe() const { return m_wavefrontShadeSurfaceProbePipeline; }
     MTLComputePipelineStateHandle wavefrontShadeMetadataProbe() const { return m_wavefrontShadeMetadataProbePipeline; }
@@ -143,15 +193,6 @@ public:
     MTLComputePipelineStateHandle svgfAtrous() const { return m_svgfAtrousPipeline; }
     MTLComputePipelineStateHandle svgfCompositeSplit() const { return m_svgfCompositeSplitPipeline; }
     MTLComputePipelineStateHandle mlReconstructionTiny() const { return m_mlReconstructionTinyPipeline; }
-    MTLComputePipelineStateHandle restirDiInitializeReservoirs() const { return m_restirDiInitializeReservoirsPipeline; }
-    MTLComputePipelineStateHandle restirDiInitialCandidates() const { return m_restirDiInitialCandidatesPipeline; }
-    MTLComputePipelineStateHandle restirDiInitialCandidatesHardware() const { return m_restirDiInitialCandidatesHardwarePipeline; }
-    MTLComputePipelineStateHandle restirDiTemporalReuse() const { return m_restirDiTemporalReusePipeline; }
-    MTLComputePipelineStateHandle restirDiSpatialReuse() const { return m_restirDiSpatialReusePipeline; }
-    MTLComputePipelineStateHandle restirDiVisibility() const { return m_restirDiVisibilityPipeline; }
-    MTLComputePipelineStateHandle restirDiVisibilityHardware() const { return m_restirDiVisibilityHardwarePipeline; }
-    MTLComputePipelineStateHandle restirDiApplyLighting() const { return m_restirDiApplyLightingPipeline; }
-    MTLComputePipelineStateHandle restirDiDebugAov() const { return m_restirDiDebugAovPipeline; }
     MTLComputePipelineStateHandle clear() const { return m_clearPipeline; }
     MTLRenderPipelineStateHandle display() const { return m_displayPipeline; }
     MTLLibraryHandle library() const { return m_library; }
@@ -171,6 +212,10 @@ public:
     }
     
 private:
+    /// Tells the background build loop of the current lazy state to stop and wakes it if it waits or is paused. Does
+    /// nothing without a lazy state.
+    void cancelBackgroundBuild();
+
     MTLDeviceHandle m_device = nullptr;
     MTLLibraryHandle m_library = nullptr;
     
@@ -210,15 +255,6 @@ private:
     MTLComputePipelineStateHandle m_svgfAtrousPipeline = nullptr;
     MTLComputePipelineStateHandle m_svgfCompositeSplitPipeline = nullptr;
     MTLComputePipelineStateHandle m_mlReconstructionTinyPipeline = nullptr;
-    MTLComputePipelineStateHandle m_restirDiInitializeReservoirsPipeline = nullptr;
-    MTLComputePipelineStateHandle m_restirDiInitialCandidatesPipeline = nullptr;
-    MTLComputePipelineStateHandle m_restirDiInitialCandidatesHardwarePipeline = nullptr;
-    MTLComputePipelineStateHandle m_restirDiTemporalReusePipeline = nullptr;
-    MTLComputePipelineStateHandle m_restirDiSpatialReusePipeline = nullptr;
-    MTLComputePipelineStateHandle m_restirDiVisibilityPipeline = nullptr;
-    MTLComputePipelineStateHandle m_restirDiVisibilityHardwarePipeline = nullptr;
-    MTLComputePipelineStateHandle m_restirDiApplyLightingPipeline = nullptr;
-    MTLComputePipelineStateHandle m_restirDiDebugAovPipeline = nullptr;
     MTLComputePipelineStateHandle m_clearPipeline = nullptr;
     MTLArgumentEncoderHandle m_materialResourcesArgumentEncoder = nullptr;
     MTLBinaryArchiveHandle m_binaryArchive = nullptr;

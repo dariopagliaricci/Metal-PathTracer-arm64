@@ -1,6 +1,8 @@
 #import "renderer/UIOverlay.h"
 
 #include "MetalShaderTypes.h"
+#include "renderer/SettingsUtils.h"
+#include "renderer/SpectralSensor.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -1490,6 +1492,14 @@ void UIOverlay::buildUI(const PerformanceStats& stats,
             ImGui::Text("Frame Time: %.3f ms", stats.frameTimeMs);
             ImGui::Text("FPS: %.1f", fps);
             ImGui::Text("Sample Count: %u", stats.sampleCount);
+            if (!stats.textureSceneLoading && stats.textureBudgetSkippedMaps > 0u) {
+                // The window's texture budget skipped maps of this scene (O85): say so where it is always seen.
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f),
+                                   "Texture budget skipped %llu %s (%.1f MiB)",
+                                   static_cast<unsigned long long>(stats.textureBudgetSkippedMaps),
+                                   stats.textureBudgetSkippedMaps == 1u ? "map" : "maps",
+                                   static_cast<double>(stats.textureBudgetSkippedBytes) / (1024.0 * 1024.0));
+            }
             ImGui::Separator();
 
         ImGui::SetNextItemOpen(false, ImGuiCond_Once);
@@ -1526,6 +1536,18 @@ void UIOverlay::buildUI(const PerformanceStats& stats,
                         settings.samplesPerFrame,
                         stats.activeSamplesPerFrame);
             ImGui::Text("Scene: %u spheres, %u triangles", stats.sphereCount, stats.triangleCount);
+            if (stats.textureSceneLoading) {
+                ImGui::Text("Textures: loading a scene");
+            } else if (stats.textureBudgetBytes > 0u) {
+                ImGui::Text("Textures: %.1f MiB loaded, budget %.1f MiB, %llu %s skipped",
+                            static_cast<double>(stats.textureLoadedBytes) / (1024.0 * 1024.0),
+                            static_cast<double>(stats.textureBudgetBytes) / (1024.0 * 1024.0),
+                            static_cast<unsigned long long>(stats.textureBudgetSkippedMaps),
+                            stats.textureBudgetSkippedMaps == 1u ? "map" : "maps");
+            } else {
+                ImGui::Text("Textures: %.1f MiB loaded, no budget",
+                            static_cast<double>(stats.textureLoadedBytes) / (1024.0 * 1024.0));
+            }
             ImGui::Text("BVH: %u nodes, %u prims", stats.bvhNodeCount, stats.bvhPrimitiveCount);
             ImGui::Text("BVH Avg Nodes / Ray: %.2f", stats.avgNodesVisited);
             ImGui::Text("BVH Avg Prim Tests / Ray: %.2f", stats.avgLeafPrimTests);
@@ -1612,12 +1634,6 @@ void UIOverlay::buildUI(const PerformanceStats& stats,
                             stats.transportMemoryRecordCount,
                             stats.transportMemoryInvalidatedRecordCount,
                             HistoryResetReasonLabel(stats.transportMemoryLastInvalidationReason));
-                if (stats.restirDiInitializeDispatchCount > 0u ||
-                    stats.restirDiInitialCandidateDispatchCount > 0u ||
-                    stats.restirDiVisibilityDispatchCount > 0u) {
-                    ImGui::Text("Explicit ReSTIR DI trace path: %s",
-                                stats.restirDiHardwareTraceActive ? "hardware" : "software");
-                }
             }
             if (stats.hardwareRayCount > 0) {
                 ImGui::Text("HW Rays: %llu (Hit %.2f%% / Miss %.2f%%)",
@@ -1628,9 +1644,8 @@ void UIOverlay::buildUI(const PerformanceStats& stats,
                             static_cast<unsigned long long>(stats.hardwareResultNoneCount),
                             static_cast<unsigned long long>(stats.hardwareRejectedCount),
                             static_cast<unsigned long long>(stats.hardwareUnavailableCount));
-                ImGui::Text("  Specular NEE occluded: %llu  Self-hit rejects: %llu",
-                            static_cast<unsigned long long>(stats.specularNeeOcclusionHitCount),
-                            static_cast<unsigned long long>(stats.hardwareSelfHitRejectedCount));
+                ImGui::Text("  Specular NEE occluded: %llu",
+                            static_cast<unsigned long long>(stats.specularNeeOcclusionHitCount));
                 if (stats.hardwareMissCount > 0) {
                     ImGui::Text("  Miss distances (log2 bins up to %u):", 32);
                     const float totalMisses = static_cast<float>(stats.hardwareMissCount);
@@ -1660,10 +1675,13 @@ void UIOverlay::buildUI(const PerformanceStats& stats,
                             static_cast<unsigned long long>(stats.hardwareExcludeRetryHistogram[1]),
                             static_cast<unsigned long long>(stats.hardwareExcludeRetryHistogram[2]),
                             static_cast<unsigned long long>(stats.hardwareExcludeRetryHistogram[3]));
+                ImGui::Text("  Alpha-hole band: rejections=%llu budget spent=%llu segment clamps=%llu",
+                            static_cast<unsigned long long>(stats.hardwareBandRejectionCount),
+                            static_cast<unsigned long long>(stats.hardwareBandBudgetSpentCount),
+                            static_cast<unsigned long long>(stats.hardwareBandSegmentClampCount));
                 ImGui::Text("  SWRT fallback hits: miss=%llu firstHit=%llu",
                             static_cast<unsigned long long>(stats.hardwareFallbackHitCount),
                             static_cast<unsigned long long>(stats.hardwareFirstHitFallbackCount));
-                ImGui::Text("  Last self-hit distance: %.4f", stats.hardwareSelfHitLastDistance);
                 ImGui::Text("  Last: type=%u dist=%.4f inst=%u prim=%u",
                             stats.hardwareLastResultType,
                             stats.hardwareLastDistance,
@@ -1714,8 +1732,7 @@ void UIOverlay::buildUI(const PerformanceStats& stats,
 
             int maxDepth = static_cast<int>(settings.maxDepth);
             if (ImGui::SliderInt("Max Depth", &maxDepth, 1, 64)) {
-                settings.maxDepth = static_cast<uint32_t>(std::clamp(maxDepth, 1, 64));
-                MarkViewportQualityPresetOverride(settings);
+                settings.setViewportMaxDepth(static_cast<uint32_t>(std::clamp(maxDepth, 1, 64)));
                 outNeedsReset = true;
             }
 
@@ -1740,6 +1757,62 @@ void UIOverlay::buildUI(const PerformanceStats& stats,
 
         DrawRestirPanel(settings, stats, outNeedsReset);
         DrawRestirDebugPanel(settings, stats);
+
+        // Hero-wavelength spectral rendering: the settings of PathTracerHeadless's --spectral* flags, which the window
+        // takes too, and of the scene tokens spectralMode, spectralDispersionStrength and spectralWavelengthsPerPath.
+        // Spectral mode does not support some settings (SpectralUnsupportedCombination, the check headless refuses a
+        // run with). With one of them on, the toggle stays off, logs the refusal and names the setting here; it turns
+        // no other setting off by itself.
+        ImGui::SetNextItemOpen(false, ImGuiCond_Once);
+        if (ImGui::CollapsingHeader("Spectral")) {
+            using SpectralMode = RenderSettings::SpectralRenderingMode;
+            RenderSettings spectralProbe = settings;
+            spectralProbe.spectralRenderingMode = SpectralMode::HeroWavelength;
+            const std::string spectralRefusal = PathTracer::SpectralUnsupportedCombination(spectralProbe);
+            bool spectralOn = settings.spectralRenderingMode != SpectralMode::Off;
+            if (ImGui::Checkbox("Spectral (hero wavelength)", &spectralOn)) {
+                if (spectralOn && !spectralRefusal.empty()) {
+                    NSLog(@"[Spectral] hero_wavelength refused (the Spectral panel): spectral mode does not support "
+                          @"%s; spectral mode stays off. Turn that setting off, then turn Spectral on again.",
+                          spectralRefusal.c_str());
+                } else {
+                    settings.spectralRenderingMode = spectralOn ? SpectralMode::HeroWavelength : SpectralMode::Off;
+                    outNeedsReset = true;
+                }
+            }
+            if (settings.spectralRenderingMode != SpectralMode::Off) {
+                float dispersionStrength = settings.spectralDispersionStrength;
+                if (ImGui::SliderFloat("Dispersion Strength", &dispersionStrength, 0.0f, 0.1f, "%.4f")) {
+                    settings.spectralDispersionStrength = std::max(dispersionStrength, 0.0f);
+                    outNeedsReset = true;
+                }
+                int wavelengthsChoice = settings.spectralWavelengthsPerPath == 1u ? 0 : 1;
+                const char* wavelengthsChoices[] = {"1", "3"};
+                if (ImGui::Combo("Wavelengths / Path",
+                                 &wavelengthsChoice,
+                                 wavelengthsChoices,
+                                 IM_ARRAYSIZE(wavelengthsChoices))) {
+                    settings.spectralWavelengthsPerPath = wavelengthsChoice == 0 ? 1u : 3u;
+                    outNeedsReset = true;
+                }
+                // The range PathTracerHeadless clamps --spectralMinNm and --spectralMaxNm to (SpectralSensor).
+                const SpectralSensor::WavelengthRange range =
+                    SpectralSensor::ClampRange(settings.spectralMinWavelengthNm, settings.spectralMaxWavelengthNm);
+                float rangeNm[2] = {range.minNm, range.maxNm};
+                if (ImGui::DragFloat2("Range (nm)", rangeNm, 1.0f, 300.0f, 830.0f, "%.0f")) {
+                    const SpectralSensor::WavelengthRange clamped = SpectralSensor::ClampRange(rangeNm[0], rangeNm[1]);
+                    settings.spectralMinWavelengthNm = clamped.minNm;
+                    settings.spectralMaxWavelengthNm = clamped.maxNm;
+                    outNeedsReset = true;
+                }
+                ImGui::TextDisabled("Dielectric dispersion and per-wavelength transport.");
+            }
+            if (!spectralRefusal.empty()) {
+                ImGui::TextWrapped("Spectral mode does not support %s. Turn that setting off to turn Spectral on.",
+                                   spectralRefusal.c_str());
+                ImGui::TextDisabled("Specular NEE and MNEE Caustics are in the Environment panel.");
+            }
+        }
 
         ImGui::SetNextItemOpen(false, ImGuiCond_Once);
         if (ImGui::CollapsingHeader("Environment")) {
@@ -1769,15 +1842,10 @@ void UIOverlay::buildUI(const PerformanceStats& stats,
                 settings.enableMnee = mneeEnabled;
                 outNeedsReset = true;
             }
-            bool mneeSecondary = settings.enableMneeSecondary;
-            ImGui::BeginDisabled(!settings.enableMnee);
-            if (ImGui::Checkbox("MNEE Secondary Hop", &mneeSecondary)) {
-                settings.enableMneeSecondary = mneeSecondary;
-                outNeedsReset = true;
-            }
-            ImGui::EndDisabled();
             ImGui::TextDisabled("Single-bounce dielectric caustic connection for sharper refraction patterns.");
-            ImGui::TextDisabled("Secondary hop adds an extra specular link for caustic refinement.");
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextDisabled("enableMnee has no effect on the wavefront: bounce MNEE runs on the megakernel and on Embree only.");
+            ImGui::PopTextWrapPos();
 
             ImGui::TextWrapped("Rotate the environment map to steer its bright regions through portals or openings.");
         }
@@ -2148,6 +2216,14 @@ void UIOverlay::buildUI(const PerformanceStats& stats,
                         settings.samplesPerFrame,
                         settings.maxDepth,
                         settings.renderScale);
+            // The window's own depth is used by the next scene that sets no maxDepth (O86). Show it when this scene's
+            // token overrides it, so a later depth change is not a surprise (O86b).
+            if (settings.maxDepthFromScene && settings.maxDepth != settings.viewportMaxDepth) {
+                ImGui::TextWrapped("Bounce limit %u from the scene's maxDepth token; the window's own depth %u "
+                                   "applies to scenes without one",
+                                   settings.maxDepth,
+                                   settings.viewportMaxDepth);
+            }
             ImGui::Text("Denoise: %s", denoiseSummary.c_str());
             ImGui::TextWrapped("%s", ViewportQualityPresetFinalBoundary(viewportPreset));
 
@@ -2258,11 +2334,18 @@ void UIOverlay::buildUI(const PerformanceStats& stats,
                     outNeedsReset = true;
                 }
 
-                bool useNormal = settings.denoiseUseNormal;
+                // OIDN takes the normal guide only together with the albedo guide, so without albedo the normal
+                // box is greyed out and shown off; the setting itself is kept for when albedo comes back.
+                bool useNormal = settings.denoiseUseNormal && useAlbedo;
+                ImGui::BeginDisabled(!useAlbedo);
                 if (ImGui::Checkbox("Use Normal AOV##denoise", &useNormal)) {
                     settings.denoiseUseNormal = useNormal;
                     MarkViewportQualityPresetOverride(settings);
                     outNeedsReset = true;
+                }
+                ImGui::EndDisabled();
+                if (!useAlbedo && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("OIDN uses the normal AOV only together with the albedo AOV.");
                 }
 
                 ImGui::TextWrapped("OIDN denoising provides 2-4x faster visual convergence at low sample counts. "
